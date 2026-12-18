@@ -1,0 +1,12 @@
+bin/
+obj/
+dist/
+artifacts/
+*.user
+*.suo
+.vs/
+.vscode/
+TestResults/
+*.log
+probe-report*.json
+spikes/

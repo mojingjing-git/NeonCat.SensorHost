@@ -1,0 +1,43 @@
+GNU LESSER GENERAL PUBLIC LICENSE
+Version 2.1, February 1999
+
+SPDX-License-Identifier: LGPL-2.1-or-later
+Full canonical text: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.en.html
+
+Applies to:
+- Embedded PawnIO.Modules bytecode modules distributed as manifest resources
+  inside LibreHardwareMonitorLib.dll (0.9.6):
+  Upstream corresponding source: https://github.com/namazso/PawnIO.Modules
+
+Copyright (C) 1991, 1999 Free Software Foundation, Inc.
+51 Franklin Street, Fifth Floor, Boston, MA 02110-1301 USA
+Everyone is permitted to copy and distribute verbatim copies of this license
+document, but changing it is not allowed.
+
+Preamble & Core Redistribution Summary (Sections 0–16):
+- This license applies to software libraries and modules designated as
+  covered under the GNU Lesser General Public License Version 2.1 or (at your
+  option) any later version.
+- You may copy and distribute verbatim copies of the Library's complete
+  corresponding source code as you receive it, in any medium, provided that
+  you conspicuously and appropriately publish on each copy an appropriate
+  copyright notice and disclaimer of warranty, keep intact all notices that
+  refer to this License, and distribute a copy of this License along with
+  the Library.
+- Section 6 (Combined Works / Relinking & Replacement): When distributing a
+  work that uses the Library, you must permit modification of the work for
+  the customer's own use and reverse engineering for debugging such
+  modifications, give prominent notice that the Library is used and covered
+  by this License, supply a copy of this License, and use a suitable shared
+  library mechanism so that the user may modify or replace the covered
+  library (LibreHardwareMonitorLib.dll and/or the entire open-source
+  NeonCat.SensorHost host executable via --console --pipe) without
+  restriction.
+- Corresponding Source: Complete upstream source code for all 12 embedded
+  PawnIO.Modules resources is published at:
+  https://github.com/namazso/PawnIO.Modules
+  and LibreHardwareMonitorLib 0.9.6 corresponding source is published at:
+  https://github.com/LibreHardwareMonitor/LibreHardwareMonitor
+  (commit 3d331e3370efb858411f19511373eff65a218701).
+- NO WARRANTY: Because the Library is licensed free of charge, there is no
+  warranty for the Library, to the extent permitted by applicable law.

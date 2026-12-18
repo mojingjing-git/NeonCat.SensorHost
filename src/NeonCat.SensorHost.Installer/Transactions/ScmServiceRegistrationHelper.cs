@@ -1,0 +1,815 @@
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text.Json;
+using Microsoft.Win32;
+using NeonCat.SensorHost.Installer.Security;
+
+namespace NeonCat.SensorHost.Installer.Transactions;
+
+public sealed record ServiceDaclAceAudit(string SidString, byte AceType, uint AccessMask);
+
+public sealed record ServiceDaclAuditReport(bool DaclProtected, IReadOnlyList<ServiceDaclAceAudit> Aces);
+
+public sealed class NativeSecurityDescriptorBox : IDisposable
+{
+    private readonly List<nint> _allocations = [];
+    private bool _disposed;
+
+    public nint Pointer { get; }
+
+    internal NativeSecurityDescriptorBox(nint ptr, IEnumerable<nint> allocations)
+    {
+        Pointer = ptr;
+        _allocations.AddRange(allocations);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        foreach (nint ptr in _allocations)
+        {
+            if (ptr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(ptr);
+            }
+        }
+        _allocations.Clear();
+    }
+}
+
+public interface IServiceControllerAdapter
+{
+    ServiceRegistrationRecord? ReadRegistration();
+    void StopService(string serviceName);
+    ServiceRegistrationRecord RegisterOrSwitchService(
+        string serviceName,
+        string displayName,
+        string version,
+        long monotonicVersion,
+        string versionDirectory,
+        ServiceAccountMode accountMode);
+    ServiceRegistrationRecord DisableService(string serviceName);
+    void DeleteService(string serviceName);
+}
+
+public interface IUninstallRegistryStore
+{
+    AddRemoveProgramsEntry? ReadEntry(string keyName);
+    void WriteEntry(AddRemoveProgramsEntry entry);
+    void DeleteEntry(string keyName);
+}
+
+public interface IPawnIoPresenceChecker
+{
+    bool IsPawnIoPresent();
+}
+
+public sealed class WindowsPawnIoPresenceChecker : IPawnIoPresenceChecker
+{
+    public bool IsPawnIoPresent()
+    {
+        try
+        {
+            using RegistryKey? key = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\PawnIO", writable: false);
+            return key is not null;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+}
+
+/// <summary>
+/// Hardened Windows Service Control Manager (SCM) &amp; Add/Remove Programs helper.
+/// Builds quoted binary paths, SE_DACL_PROTECTED service DACLs, restricted service account settings,
+/// Add/Remove Programs entries, and enforces clean 3-state disable/uninstall without ever uninstalling shared PawnIO.
+/// </summary>
+public static unsafe class ScmServiceRegistrationHelper
+{
+    public const string DefaultServiceName = "NeonCatSensorHost";
+    public const string DefaultDisplayName = "NeonCat Open Sensor Host";
+    public const string DefaultUninstallKeyName = "NeonCat.SensorHost";
+    public const string DefaultServiceDescription =
+        "Independent open-source read-only hardware sensor and optional ETW FPS telemetry host for NeonCat.OpenSensors.v1.";
+
+    public static string GetDefaultProgramFilesInstallRoot() =>
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NeonCat.SensorHost");
+
+    /// <summary>
+    /// Formats a strictly quoted service command line:
+    /// "&lt;versionDirectory&gt;\NeonCat.SensorHost.exe" --service
+    /// Rejects any embedded quote, newline, or control characters to prevent unquoted path hijacking.
+    /// </summary>
+    public static string FormatQuotedServiceCommandLine(string versionDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(versionDirectory))
+        {
+            throw new ArgumentException("Version directory must not be empty.", nameof(versionDirectory));
+        }
+
+        string fullDir = Path.GetFullPath(versionDirectory);
+        string exePath = Path.Combine(fullDir, "NeonCat.SensorHost.exe");
+        if (exePath.Any(c => c == '"' || char.IsControl(c)))
+        {
+            throw new SecurityRejectionException("UNSAFE_SERVICE_BINARY_PATH", $"Rejected unsafe characters in service path '{exePath}'.");
+        }
+
+        return $"\"{exePath}\" --service";
+    }
+
+    public static (string ServiceAccountName, uint ServiceSidType) ResolveAccountConfiguration(ServiceAccountMode mode) =>
+        mode switch
+        {
+            ServiceAccountMode.RestrictedLocalService => (@"NT AUTHORITY\LocalService", Win32InstallerInterop.ServiceSidTypeRestricted),
+            ServiceAccountMode.LocalSystemWithServiceSid => ("LocalSystem", Win32InstallerInterop.ServiceSidTypeUnrestricted),
+            _ => throw new ArgumentOutOfRangeException(nameof(mode))
+        };
+
+    public static AddRemoveProgramsEntry BuildAddRemoveProgramsEntry(
+        string installRoot,
+        string version,
+        string installerExecutablePath)
+    {
+        string fullInstallRoot = Path.GetFullPath(installRoot);
+        string fullInstaller = Path.GetFullPath(installerExecutablePath);
+        if (fullInstaller.Any(c => c == '"' || char.IsControl(c)))
+        {
+            throw new SecurityRejectionException("UNSAFE_UNINSTALL_PATH", "Uninstall executable path contains unsafe characters.");
+        }
+
+        return new AddRemoveProgramsEntry(
+            RegistryKeyName: DefaultUninstallKeyName,
+            DisplayName: "NeonCat Open Sensor Host",
+            DisplayVersion: version,
+            Publisher: "NeonCat Project",
+            InstallLocation: fullInstallRoot,
+            QuotedUninstallCommand: $"\"{fullInstaller}\" --uninstall --install-root \"{fullInstallRoot}\"",
+            NoModify: true,
+            NoRepair: true);
+    }
+
+    /// <summary>
+    /// Builds an explicit SE_DACL_PROTECTED Win32 SECURITY_DESCRIPTOR for the SCM service object:
+    /// - LocalSystem (S-1-5-18): SERVICE_ALL_ACCESS (0x000F01FF)
+    /// - Builtin Administrators (S-1-5-32-544): SERVICE_ALL_ACCESS (0x000F01FF)
+    /// - Authenticated Users (S-1-5-11): read-only SERVICE_QUERY_CONFIG | SERVICE_QUERY_STATUS | SERVICE_INTERROGATE | READ_CONTROL (0x00020085)
+    /// </summary>
+    public static NativeSecurityDescriptorBox BuildHardenedServiceSecurityDescriptor()
+    {
+        SecurityIdentifier systemSid = new(WellKnownSidType.LocalSystemSid, null);
+        SecurityIdentifier adminsSid = new(WellKnownSidType.BuiltinAdministratorsSid, null);
+        SecurityIdentifier authUsersSid = new(WellKnownSidType.AuthenticatedUserSid, null);
+
+        (SecurityIdentifier Sid, uint Mask)[] aces =
+        [
+            (systemSid, Win32InstallerInterop.ServiceAllAccess),
+            (adminsSid, Win32InstallerInterop.ServiceAllAccess),
+            (authUsersSid, Win32InstallerInterop.ServiceReadOnlyAuditMask)
+        ];
+
+        List<nint> allocations = [];
+        try
+        {
+            nint pSd = Marshal.AllocHGlobal(64);
+            allocations.Add(pSd);
+            new Span<byte>((void*)pSd, 64).Clear();
+
+            if (!Win32InstallerInterop.InitializeSecurityDescriptor(pSd, Win32InstallerInterop.SecurityDescriptorRevision))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), "InitializeSecurityDescriptor failed.");
+            }
+
+            int aclSize = 8;
+            List<(nint SidPtr, uint Mask)> nativeAces = [];
+            foreach ((SecurityIdentifier sid, uint mask) in aces)
+            {
+                byte[] sidBytes = new byte[sid.BinaryLength];
+                sid.GetBinaryForm(sidBytes, 0);
+                nint pSid = Marshal.AllocHGlobal(sidBytes.Length);
+                allocations.Add(pSid);
+                Marshal.Copy(sidBytes, 0, pSid, sidBytes.Length);
+                nativeAces.Add((pSid, mask));
+                aclSize += 8 + sidBytes.Length;
+            }
+            aclSize = (aclSize + 3) & ~3;
+
+            nint pAcl = Marshal.AllocHGlobal(aclSize);
+            allocations.Add(pAcl);
+            new Span<byte>((void*)pAcl, aclSize).Clear();
+
+            if (!Win32InstallerInterop.InitializeAcl(pAcl, (uint)aclSize, Win32InstallerInterop.AclRevision))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), "InitializeAcl failed.");
+            }
+
+            foreach ((nint pSid, uint mask) in nativeAces)
+            {
+                if (!Win32InstallerInterop.AddAccessAllowedAce(pAcl, Win32InstallerInterop.AclRevision, mask, pSid))
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), "AddAccessAllowedAce failed.");
+                }
+            }
+
+            if (!Win32InstallerInterop.SetSecurityDescriptorDacl(pSd, bDaclPresent: true, pAcl, bDaclDefaulted: false))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetSecurityDescriptorDacl failed.");
+            }
+
+            if (!Win32InstallerInterop.SetSecurityDescriptorControl(
+                    pSd,
+                    Win32InstallerInterop.SeDaclProtected,
+                    Win32InstallerInterop.SeDaclProtected))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetSecurityDescriptorControl(SE_DACL_PROTECTED) failed.");
+            }
+
+            return new NativeSecurityDescriptorBox(pSd, allocations);
+        }
+        catch
+        {
+            foreach (nint ptr in allocations)
+            {
+                if (ptr != nint.Zero)
+                {
+                    Marshal.FreeHGlobal(ptr);
+                }
+            }
+            throw;
+        }
+    }
+
+    public static ServiceDaclAuditReport AuditServiceSecurityDescriptor(NativeSecurityDescriptorBox sdBox)
+    {
+        if (!Win32InstallerInterop.GetSecurityDescriptorControl(sdBox.Pointer, out ushort control, out _))
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "GetSecurityDescriptorControl failed.");
+        }
+
+        if (!Win32InstallerInterop.GetSecurityDescriptorDacl(sdBox.Pointer, out bool daclPresent, out nint pAcl, out _) ||
+            !daclPresent || pAcl == nint.Zero)
+        {
+            throw new InvalidOperationException("Service security descriptor has no explicit DACL.");
+        }
+
+        if (!Win32InstallerInterop.GetAclInformation(
+                pAcl,
+                out Win32InstallerInterop.AclSizeInformation aclInfo,
+                (uint)Marshal.SizeOf<Win32InstallerInterop.AclSizeInformation>(),
+                Win32InstallerInterop.AclSizeInformationClass))
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "GetAclInformation failed.");
+        }
+
+        List<ServiceDaclAceAudit> aces = new((int)aclInfo.AceCount);
+        for (uint i = 0; i < aclInfo.AceCount; i++)
+        {
+            if (!Win32InstallerInterop.GetAce(pAcl, i, out nint pAce))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), $"GetAce({i}) failed.");
+            }
+
+            Win32InstallerInterop.AccessAllowedAcePrefix prefix =
+                Marshal.PtrToStructure<Win32InstallerInterop.AccessAllowedAcePrefix>(pAce);
+            nint pSid = pAce + 8;
+            if (!Win32InstallerInterop.ConvertSidToStringSid(pSid, out nint pStr))
+            {
+                throw new Win32Exception(Marshal.GetLastPInvokeError(), "ConvertSidToStringSidW failed.");
+            }
+
+            string sidStr;
+            try
+            {
+                sidStr = Marshal.PtrToStringUni(pStr) ?? string.Empty;
+            }
+            finally
+            {
+                Win32InstallerInterop.LocalFree(pStr);
+            }
+
+            aces.Add(new ServiceDaclAceAudit(sidStr, prefix.Header.AceType, prefix.Mask));
+        }
+
+        bool daclProtected = (control & Win32InstallerInterop.SeDaclProtected) != 0;
+        return new ServiceDaclAuditReport(daclProtected, aces);
+    }
+}
+
+/// <summary>
+/// Live Windows SCM adapter used during elevated installation and service management.
+/// </summary>
+public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
+{
+    private readonly string _stateFilePath;
+
+    public WindowsScmServiceAdapter(string stateFilePath)
+    {
+        _stateFilePath = stateFilePath;
+    }
+
+    public ServiceRegistrationRecord? ReadRegistration()
+    {
+        if (!File.Exists(_stateFilePath))
+        {
+            return null;
+        }
+
+        return JsonSerializer.Deserialize(File.ReadAllBytes(_stateFilePath), InstallJsonContext.Default.ServiceRegistrationRecord);
+    }
+
+    public void StopService(string serviceName)
+    {
+        nint scm = Win32InstallerInterop.OpenSCManager(null, null, Win32InstallerInterop.ScManagerConnect);
+        if (scm == nint.Zero)
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "OpenSCManagerW failed.");
+        }
+
+        try
+        {
+            nint svc = Win32InstallerInterop.OpenService(
+                scm,
+                serviceName,
+                Win32InstallerInterop.ServiceStop | Win32InstallerInterop.ServiceQueryStatus);
+            if (svc == nint.Zero)
+            {
+                int err = Marshal.GetLastPInvokeError();
+                if (err == Win32InstallerInterop.ErrorServiceDoesNotExist)
+                {
+                    return;
+                }
+                throw new Win32Exception(err, $"OpenServiceW('{serviceName}') failed.");
+            }
+
+            try
+            {
+                if (!Win32InstallerInterop.ControlService(svc, Win32InstallerInterop.ServiceControlStop, out _))
+                {
+                    int err = Marshal.GetLastPInvokeError();
+                    if (err != Win32InstallerInterop.ErrorServiceNotActive)
+                    {
+                        throw new Win32Exception(err, $"ControlService(STOP, '{serviceName}') failed.");
+                    }
+                }
+
+                WaitForServiceState(svc, Win32InstallerInterop.ServiceStopped, timeoutMs: 15_000);
+            }
+            finally
+            {
+                Win32InstallerInterop.CloseServiceHandle(svc);
+            }
+        }
+        finally
+        {
+            Win32InstallerInterop.CloseServiceHandle(scm);
+        }
+    }
+
+    public ServiceRegistrationRecord RegisterOrSwitchService(
+        string serviceName,
+        string displayName,
+        string version,
+        long monotonicVersion,
+        string versionDirectory,
+        ServiceAccountMode accountMode)
+    {
+        string quotedCmd = ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine(versionDirectory);
+        (string accountName, uint sidType) = ScmServiceRegistrationHelper.ResolveAccountConfiguration(accountMode);
+        string? scmAccountParam = accountMode == ServiceAccountMode.LocalSystemWithServiceSid ? null : accountName;
+
+        nint scm = Win32InstallerInterop.OpenSCManager(null, null, Win32InstallerInterop.ScManagerAllAccess);
+        if (scm == nint.Zero)
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "OpenSCManagerW(ALL_ACCESS) failed.");
+        }
+
+        try
+        {
+            nint svc = Win32InstallerInterop.OpenService(scm, serviceName, Win32InstallerInterop.ServiceAllAccess);
+            if (svc == nint.Zero)
+            {
+                svc = Win32InstallerInterop.CreateService(
+                    scm,
+                    serviceName,
+                    displayName,
+                    Win32InstallerInterop.ServiceAllAccess,
+                    Win32InstallerInterop.ServiceWin32OwnProcess,
+                    Win32InstallerInterop.ServiceDemandStart,
+                    Win32InstallerInterop.ServiceErrorNormal,
+                    quotedCmd,
+                    null,
+                    nint.Zero,
+                    null,
+                    scmAccountParam,
+                    null);
+
+                if (svc == nint.Zero)
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), $"CreateServiceW('{serviceName}') failed.");
+                }
+            }
+            else
+            {
+                if (!Win32InstallerInterop.ChangeServiceConfig(
+                        svc,
+                        Win32InstallerInterop.ServiceWin32OwnProcess,
+                        Win32InstallerInterop.ServiceDemandStart,
+                        Win32InstallerInterop.ServiceErrorNormal,
+                        quotedCmd,
+                        null,
+                        nint.Zero,
+                        null,
+                        scmAccountParam,
+                        null,
+                        displayName))
+                {
+                    int err = Marshal.GetLastPInvokeError();
+                    Win32InstallerInterop.CloseServiceHandle(svc);
+                    throw new Win32Exception(err, $"ChangeServiceConfigW('{serviceName}') failed.");
+                }
+            }
+
+            try
+            {
+                Win32InstallerInterop.ServiceSidInfo sidInfo = new() { ServiceSidType = sidType };
+                Win32InstallerInterop.ChangeServiceConfig2(svc, Win32InstallerInterop.ServiceConfigServiceSidInfo, (nint)(&sidInfo));
+
+                nint descStr = Marshal.StringToHGlobalUni(ScmServiceRegistrationHelper.DefaultServiceDescription);
+                try
+                {
+                    Win32InstallerInterop.ServiceDescription desc = new() { Description = descStr };
+                    Win32InstallerInterop.ChangeServiceConfig2(svc, Win32InstallerInterop.ServiceConfigDescription, (nint)(&desc));
+                }
+                finally
+                {
+                    Marshal.FreeHGlobal(descStr);
+                }
+
+                using NativeSecurityDescriptorBox sdBox = ScmServiceRegistrationHelper.BuildHardenedServiceSecurityDescriptor();
+                if (!Win32InstallerInterop.SetServiceObjectSecurity(
+                        svc,
+                        Win32InstallerInterop.DaclSecurityInformation | Win32InstallerInterop.ProtectedDaclSecurityInformation,
+                        sdBox.Pointer))
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetServiceObjectSecurity failed.");
+                }
+
+                if (!Win32InstallerInterop.StartService(svc, 0, nint.Zero))
+                {
+                    int err = Marshal.GetLastPInvokeError();
+                    if (err != Win32InstallerInterop.ErrorServiceAlreadyRunning)
+                    {
+                        throw new Win32Exception(err, $"StartServiceW('{serviceName}') failed.");
+                    }
+                }
+
+                WaitForServiceState(svc, Win32InstallerInterop.ServiceRunning, timeoutMs: 15_000);
+            }
+            finally
+            {
+                Win32InstallerInterop.CloseServiceHandle(svc);
+            }
+        }
+        finally
+        {
+            Win32InstallerInterop.CloseServiceHandle(scm);
+        }
+
+        ServiceRegistrationRecord rec = new(
+            ServiceName: serviceName,
+            DisplayName: displayName,
+            ActiveVersion: version,
+            ActiveMonotonicVersion: monotonicVersion,
+            QuotedBinaryCommandLine: quotedCmd,
+            ServiceAccount: accountName,
+            ServiceSidType: sidType,
+            ScmDaclHardened: true,
+            LifecycleState: SensorHostInstallLifecycleState.Active,
+            RuntimeState: "Running",
+            UpdatedAtUtc: DateTimeOffset.UtcNow.ToString("O"));
+
+        SaveRecord(rec);
+        return rec;
+    }
+
+    public ServiceRegistrationRecord DisableService(string serviceName)
+    {
+        StopService(serviceName);
+        nint scm = Win32InstallerInterop.OpenSCManager(null, null, Win32InstallerInterop.ScManagerConnect);
+        if (scm == nint.Zero)
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "OpenSCManagerW failed.");
+        }
+
+        try
+        {
+            nint svc = Win32InstallerInterop.OpenService(scm, serviceName, Win32InstallerInterop.ServiceChangeConfig);
+            if (svc != nint.Zero)
+            {
+                try
+                {
+                    if (!Win32InstallerInterop.ChangeServiceConfig(
+                            svc,
+                            Win32InstallerInterop.ServiceNoChange,
+                            Win32InstallerInterop.ServiceDisabled,
+                            Win32InstallerInterop.ServiceNoChange,
+                            null, null, nint.Zero, null, null, null, null))
+                    {
+                        throw new Win32Exception(Marshal.GetLastPInvokeError(), "ChangeServiceConfigW(SERVICE_DISABLED) failed.");
+                    }
+                }
+                finally
+                {
+                    Win32InstallerInterop.CloseServiceHandle(svc);
+                }
+            }
+        }
+        finally
+        {
+            Win32InstallerInterop.CloseServiceHandle(scm);
+        }
+
+        ServiceRegistrationRecord? existing = ReadRegistration();
+        ServiceRegistrationRecord updated = (existing ?? new ServiceRegistrationRecord(
+            serviceName, ScmServiceRegistrationHelper.DefaultDisplayName, "unknown", 0, string.Empty,
+            @"NT AUTHORITY\LocalService", Win32InstallerInterop.ServiceSidTypeRestricted, true,
+            SensorHostInstallLifecycleState.Disabled, "Stopped", DateTimeOffset.UtcNow.ToString("O"))) with
+        {
+            LifecycleState = SensorHostInstallLifecycleState.Disabled,
+            RuntimeState = "Stopped",
+            UpdatedAtUtc = DateTimeOffset.UtcNow.ToString("O")
+        };
+
+        SaveRecord(updated);
+        return updated;
+    }
+
+    public void DeleteService(string serviceName)
+    {
+        StopService(serviceName);
+        nint scm = Win32InstallerInterop.OpenSCManager(null, null, Win32InstallerInterop.ScManagerConnect);
+        if (scm == nint.Zero)
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "OpenSCManagerW failed.");
+        }
+
+        try
+        {
+            nint svc = Win32InstallerInterop.OpenService(scm, serviceName, Win32InstallerInterop.Delete);
+            if (svc != nint.Zero)
+            {
+                try
+                {
+                    if (!Win32InstallerInterop.DeleteService(svc))
+                    {
+                        throw new Win32Exception(Marshal.GetLastPInvokeError(), $"DeleteService('{serviceName}') failed.");
+                    }
+                }
+                finally
+                {
+                    Win32InstallerInterop.CloseServiceHandle(svc);
+                }
+            }
+        }
+        finally
+        {
+            Win32InstallerInterop.CloseServiceHandle(scm);
+        }
+
+        if (File.Exists(_stateFilePath))
+        {
+            File.Delete(_stateFilePath);
+        }
+    }
+
+    private static void WaitForServiceState(nint svc, uint desiredState, int timeoutMs)
+    {
+        long deadline = Environment.TickCount64 + timeoutMs;
+        while (Environment.TickCount64 < deadline)
+        {
+            if (Win32InstallerInterop.QueryServiceStatusEx(
+                    svc,
+                    Win32InstallerInterop.ScStatusProcessInfo,
+                    out Win32InstallerInterop.ServiceStatusProcess ssp,
+                    (uint)Marshal.SizeOf<Win32InstallerInterop.ServiceStatusProcess>(),
+                    out _) &&
+                ssp.CurrentState == desiredState)
+            {
+                return;
+            }
+            Thread.Sleep(100);
+        }
+    }
+
+    private void SaveRecord(ServiceRegistrationRecord rec)
+    {
+        string? dir = Path.GetDirectoryName(_stateFilePath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+        File.WriteAllBytes(_stateFilePath, JsonSerializer.SerializeToUtf8Bytes(rec, InstallJsonContext.Default.ServiceRegistrationRecord));
+    }
+}
+
+/// <summary>
+/// Isolated file-backed SCM adapter for non-elevated self-test and unit testing.
+/// Validates quoted command lines and builds real SE_DACL_PROTECTED Win32 service DACLs on every registration.
+/// </summary>
+public sealed class FileBackedServiceAdapter : IServiceControllerAdapter
+{
+    private readonly string _configPath;
+
+    public FileBackedServiceAdapter(string configPath)
+    {
+        _configPath = configPath;
+    }
+
+    public ServiceRegistrationRecord? ReadRegistration()
+    {
+        if (!File.Exists(_configPath))
+        {
+            return null;
+        }
+
+        return JsonSerializer.Deserialize(File.ReadAllBytes(_configPath), InstallJsonContext.Default.ServiceRegistrationRecord);
+    }
+
+    public void StopService(string serviceName)
+    {
+        ServiceRegistrationRecord? prev = ReadRegistration();
+        if (prev is not null)
+        {
+            WriteAtomic(prev with { RuntimeState = "Stopped", UpdatedAtUtc = DateTimeOffset.UtcNow.ToString("O") });
+        }
+    }
+
+    public ServiceRegistrationRecord RegisterOrSwitchService(
+        string serviceName,
+        string displayName,
+        string version,
+        long monotonicVersion,
+        string versionDirectory,
+        ServiceAccountMode accountMode)
+    {
+        string quotedCmd = ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine(versionDirectory);
+        (string accountName, uint sidType) = ScmServiceRegistrationHelper.ResolveAccountConfiguration(accountMode);
+
+        // Construct and validate the real Win32 SE_DACL_PROTECTED service security descriptor in-memory.
+        using NativeSecurityDescriptorBox sdBox = ScmServiceRegistrationHelper.BuildHardenedServiceSecurityDescriptor();
+        ServiceDaclAuditReport audit = ScmServiceRegistrationHelper.AuditServiceSecurityDescriptor(sdBox);
+        if (!audit.DaclProtected)
+        {
+            throw new InvalidOperationException("Hardened SCM security descriptor must set SE_DACL_PROTECTED.");
+        }
+
+        ServiceRegistrationRecord rec = new(
+            ServiceName: serviceName,
+            DisplayName: displayName,
+            ActiveVersion: version,
+            ActiveMonotonicVersion: monotonicVersion,
+            QuotedBinaryCommandLine: quotedCmd,
+            ServiceAccount: accountName,
+            ServiceSidType: sidType,
+            ScmDaclHardened: true,
+            LifecycleState: SensorHostInstallLifecycleState.Active,
+            RuntimeState: "Running",
+            UpdatedAtUtc: DateTimeOffset.UtcNow.ToString("O"));
+
+        WriteAtomic(rec);
+        return rec;
+    }
+
+    public ServiceRegistrationRecord DisableService(string serviceName)
+    {
+        ServiceRegistrationRecord? existing = ReadRegistration();
+        ServiceRegistrationRecord updated = (existing ?? new ServiceRegistrationRecord(
+            serviceName, ScmServiceRegistrationHelper.DefaultDisplayName, "0.0.0", 0, string.Empty,
+            @"NT AUTHORITY\LocalService", Win32InstallerInterop.ServiceSidTypeRestricted, true,
+            SensorHostInstallLifecycleState.Disabled, "Stopped", DateTimeOffset.UtcNow.ToString("O"))) with
+        {
+            LifecycleState = SensorHostInstallLifecycleState.Disabled,
+            RuntimeState = "Stopped",
+            UpdatedAtUtc = DateTimeOffset.UtcNow.ToString("O")
+        };
+        WriteAtomic(updated);
+        return updated;
+    }
+
+    public void DeleteService(string serviceName)
+    {
+        if (File.Exists(_configPath))
+        {
+            File.Delete(_configPath);
+        }
+    }
+
+    private void WriteAtomic(ServiceRegistrationRecord rec)
+    {
+        string? dir = Path.GetDirectoryName(_configPath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        string tmp = $"{_configPath}.tmp.{Guid.NewGuid():N}";
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(rec, InstallJsonContext.Default.ServiceRegistrationRecord);
+        using (FileStream fs = new(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        {
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush(flushToDisk: true);
+        }
+        File.Move(tmp, _configPath, overwrite: true);
+    }
+}
+
+public sealed class WindowsUninstallRegistryStore : IUninstallRegistryStore
+{
+    private const string UninstallRootPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall";
+
+    public AddRemoveProgramsEntry? ReadEntry(string keyName)
+    {
+        using RegistryKey? key = Registry.LocalMachine.OpenSubKey($@"{UninstallRootPath}\{keyName}", writable: false);
+        if (key is null)
+        {
+            return null;
+        }
+
+        return new AddRemoveProgramsEntry(
+            RegistryKeyName: keyName,
+            DisplayName: key.GetValue("DisplayName") as string ?? string.Empty,
+            DisplayVersion: key.GetValue("DisplayVersion") as string ?? string.Empty,
+            Publisher: key.GetValue("Publisher") as string ?? string.Empty,
+            InstallLocation: key.GetValue("InstallLocation") as string ?? string.Empty,
+            QuotedUninstallCommand: key.GetValue("UninstallString") as string ?? string.Empty,
+            NoModify: key.GetValue("NoModify") is int nm && nm != 0,
+            NoRepair: key.GetValue("NoRepair") is int nr && nr != 0);
+    }
+
+    public void WriteEntry(AddRemoveProgramsEntry entry)
+    {
+        using RegistryKey key = Registry.LocalMachine.CreateSubKey($@"{UninstallRootPath}\{entry.RegistryKeyName}", writable: true);
+        key.SetValue("DisplayName", entry.DisplayName, RegistryValueKind.String);
+        key.SetValue("DisplayVersion", entry.DisplayVersion, RegistryValueKind.String);
+        key.SetValue("Publisher", entry.Publisher, RegistryValueKind.String);
+        key.SetValue("InstallLocation", entry.InstallLocation, RegistryValueKind.String);
+        key.SetValue("UninstallString", entry.QuotedUninstallCommand, RegistryValueKind.String);
+        key.SetValue("NoModify", entry.NoModify ? 1 : 0, RegistryValueKind.DWord);
+        key.SetValue("NoRepair", entry.NoRepair ? 1 : 0, RegistryValueKind.DWord);
+    }
+
+    public void DeleteEntry(string keyName)
+    {
+        Registry.LocalMachine.DeleteSubKeyTree($@"{UninstallRootPath}\{keyName}", throwOnMissingSubKey: false);
+    }
+}
+
+public sealed class FileBackedUninstallRegistryStore : IUninstallRegistryStore
+{
+    private readonly string _filePath;
+
+    public FileBackedUninstallRegistryStore(string filePath)
+    {
+        _filePath = filePath;
+    }
+
+    public AddRemoveProgramsEntry? ReadEntry(string keyName)
+    {
+        if (!File.Exists(_filePath))
+        {
+            return null;
+        }
+
+        AddRemoveProgramsEntry? entry = JsonSerializer.Deserialize(
+            File.ReadAllBytes(_filePath),
+            InstallJsonContext.Default.AddRemoveProgramsEntry);
+        return entry is not null && string.Equals(entry.RegistryKeyName, keyName, StringComparison.Ordinal)
+            ? entry
+            : null;
+    }
+
+    public void WriteEntry(AddRemoveProgramsEntry entry)
+    {
+        string? dir = Path.GetDirectoryName(_filePath);
+        if (!string.IsNullOrEmpty(dir))
+        {
+            Directory.CreateDirectory(dir);
+        }
+
+        File.WriteAllBytes(_filePath, JsonSerializer.SerializeToUtf8Bytes(entry, InstallJsonContext.Default.AddRemoveProgramsEntry));
+    }
+
+    public void DeleteEntry(string keyName)
+    {
+        if (File.Exists(_filePath))
+        {
+            File.Delete(_filePath);
+        }
+    }
+}

@@ -1,0 +1,263 @@
+using LibreHardwareMonitor.Hardware;
+using NeonCat.Contracts;
+using NeonCat.SensorHost.Providers;
+using NeonCat.SensorHost.Server;
+using Xunit;
+
+namespace NeonCat.SensorHost.Tests;
+
+public sealed class ProviderAndIdleSleepTests
+{
+    [Fact]
+    public void PawnIoDetector_HandlesMissingWinget_Reboot3010_AndHvciWithoutWeakeningSecurity()
+    {
+        PawnIoDetector missingWithWinget = new(new FakePawnIoBackend(installed: false, hvci: true, winget: true));
+        PawnIoDetectionResult r1 = missingWithWinget.Detect();
+        Assert.False(r1.DriverInstalled);
+        Assert.True(r1.HvciEnabled);
+        Assert.Equal(PawnIoDetector.OfficialWingetCommand, r1.Guidance.WingetCommand);
+        Assert.Equal(PawnIoDetector.OfficialDownloadUrl, r1.Guidance.OfficialDownloadUrl);
+        Assert.Equal("INSTALL_PAWNIO_VIA_WINGET_OR_OFFICIAL_SITE", r1.Guidance.RecommendedActionCode);
+        Assert.Contains("Keep Core Isolation, HVCI", r1.Guidance.SecurityNote);
+        Assert.DoesNotContain("disable HVCI", r1.Guidance.SecurityNote, StringComparison.OrdinalIgnoreCase);
+
+        PawnIoDetector missingNoWinget = new(new FakePawnIoBackend(installed: false, hvci: true, winget: false));
+        PawnIoDetectionResult r2 = missingNoWinget.Detect();
+        Assert.Equal("DOWNLOAD_OFFICIAL_PAWNIO_INSTALLER", r2.Guidance.RecommendedActionCode);
+        Assert.False(r2.Guidance.WingetAvailable);
+
+        PawnIoGuidanceDescriptor reboot3010 = PawnIoDetector.EvaluateGuidance(
+            driverInstalled: false,
+            serviceStatus: PawnIoServiceStatus.NotInstalled,
+            wingetAvailable: true,
+            hvciEnabled: true,
+            lastWingetExitCode: 3010);
+        Assert.True(reboot3010.RebootRequired);
+        Assert.Equal("REBOOT_REQUIRED_AFTER_PAWNIO_INSTALL", reboot3010.RecommendedActionCode);
+    }
+
+    [Fact]
+    public void LhmSensorProvider_ReturnsExplicitUnavailable_NeverFakingZero_AndMapsAllHardwareGroups()
+    {
+        // Case 1: PawnIO absent -> explicit Unavailable with Value == null (never 0)
+        using (LhmSensorProvider absentProvider = new(
+            new PawnIoDetector(new FakePawnIoBackend(installed: false)),
+            new FakeLhmReader([])))
+        {
+            Assert.False(absentProvider.IsAvailable);
+            ProviderSampleSnapshot snap = absentProvider.ReadSamples(
+                [SensorMetricCatalog.CpuTemperaturePackage, SensorMetricCatalog.FanCpuRpm],
+                monotonicTimestampMs: 12345);
+
+            Assert.All(snap.Samples, s =>
+            {
+                Assert.Null(s.Value);
+                Assert.Equal(SampleQuality.Missing, s.Quality);
+                Assert.Equal(MetricAvailability.Unavailable, s.Availability);
+                Assert.Equal("PAWNIO_DRIVER_NOT_INSTALLED", s.Reason);
+                Assert.Equal(12345, s.MonotonicTimestampMs);
+            });
+        }
+
+        // Case 2: PawnIO present -> maps real values accurately, returns Unavailable for missing/NaN sensors
+        RawHardwareSensorReading[] readings =
+        [
+            new(HardwareType.Cpu, "AMD Ryzen 9 7950X", "/cpu/0", SensorType.Temperature, "Core (Tctl/Tdie)", 62.25f),
+            new(HardwareType.Cpu, "AMD Ryzen 9 7950X", "/cpu/0", SensorType.Power, "Package", 88.4f),
+            new(HardwareType.Motherboard, "ASUS ROG X670E", "/lpc/0", SensorType.Temperature, "Motherboard", 37.0f),
+            new(HardwareType.SuperIO, "Nuvoton NCT6798D", "/lpc/0", SensorType.Temperature, "VRM MOS", 48.5f),
+            new(HardwareType.SuperIO, "Nuvoton NCT6798D", "/lpc/0", SensorType.Fan, "CPU Fan", 1240.0f),
+            new(HardwareType.SuperIO, "Nuvoton NCT6798D", "/lpc/0", SensorType.Fan, "Chassis Fan #1", 910.0f),
+            new(HardwareType.Cooler, "Corsair iCUE H150i", "/cooler/0", SensorType.Fan, "AIO Pump", 2450.0f),
+            new(HardwareType.Cooler, "Corsair iCUE H150i", "/cooler/0", SensorType.Temperature, "Coolant Temp", 31.8f),
+            new(HardwareType.Cooler, "Corsair iCUE H150i", "/cooler/0", SensorType.Flow, "Water Flow", float.NaN)
+        ];
+
+        using LhmSensorProvider provider = new(
+            new PawnIoDetector(new FakePawnIoBackend(installed: true)),
+            new FakeLhmReader(readings),
+            hasElevatedDriverPrivilege: () => true);
+
+        ProviderSampleSnapshot result = provider.ReadSamples(
+            [
+                SensorMetricCatalog.CpuTemperaturePackage,
+                SensorMetricCatalog.CpuPowerPackage,
+                SensorMetricCatalog.MotherboardTemperaturePrimary,
+                SensorMetricCatalog.MotherboardTemperatureVrm,
+                SensorMetricCatalog.MotherboardTemperatureChipset, // Missing on board
+                SensorMetricCatalog.FanCpuRpm,
+                SensorMetricCatalog.FanCaseRpm,
+                SensorMetricCatalog.FanAioPumpRpm,
+                SensorMetricCatalog.LiquidTemperatureCoolant,
+                SensorMetricCatalog.LiquidFlowRate // NaN must map to Unavailable, NEVER 0
+            ],
+            monotonicTimestampMs: 55_000);
+
+        MetricSample ById(string id) => result.Samples.Single(s => s.MetricId == id);
+
+        Assert.Equal(62.25, ById(SensorMetricCatalog.CpuTemperaturePackage).Value);
+        Assert.Equal(88.4, ById(SensorMetricCatalog.CpuPowerPackage).Value);
+        Assert.Equal(37.0, ById(SensorMetricCatalog.MotherboardTemperaturePrimary).Value);
+        Assert.Equal(48.5, ById(SensorMetricCatalog.MotherboardTemperatureVrm).Value);
+        Assert.Equal(1240.0, ById(SensorMetricCatalog.FanCpuRpm).Value);
+        Assert.Equal(910.0, ById(SensorMetricCatalog.FanCaseRpm).Value);
+        Assert.Equal(2450.0, ById(SensorMetricCatalog.FanAioPumpRpm).Value);
+        Assert.Equal(31.8, ById(SensorMetricCatalog.LiquidTemperatureCoolant).Value);
+
+        // Missing sensor & NaN sensor MUST be Unavailable with Value == null
+        Assert.Null(ById(SensorMetricCatalog.MotherboardTemperatureChipset).Value);
+        Assert.Equal(MetricAvailability.Unavailable, ById(SensorMetricCatalog.MotherboardTemperatureChipset).Availability);
+        Assert.Null(ById(SensorMetricCatalog.LiquidFlowRate).Value);
+        Assert.Equal(MetricAvailability.Unavailable, ById(SensorMetricCatalog.LiquidFlowRate).Availability);
+
+        // Case 3: Non-elevated LHM 0.0f sentinel on CPU temp/power must NEVER report fake 0.0 Good/Available
+        RawHardwareSensorReading[] zeroSentinels =
+        [
+            new(HardwareType.Cpu, "AMD Ryzen", "/cpu/0", SensorType.Temperature, "CPU Package", 0.0f),
+            new(HardwareType.Cpu, "AMD Ryzen", "/cpu/0", SensorType.Power, "CPU Package", 0.0f)
+        ];
+        using LhmSensorProvider unprivileged = new(
+            new PawnIoDetector(new FakePawnIoBackend(installed: true)),
+            new FakeLhmReader(zeroSentinels),
+            hasElevatedDriverPrivilege: () => false);
+        ProviderSampleSnapshot deniedSnap = unprivileged.ReadSamples(
+            [SensorMetricCatalog.CpuTemperaturePackage, SensorMetricCatalog.CpuPowerPackage],
+            monotonicTimestampMs: 60_000);
+        Assert.All(deniedSnap.Samples, s =>
+        {
+            Assert.Null(s.Value);
+            Assert.Equal(SampleQuality.Missing, s.Quality);
+            Assert.Equal(MetricAvailability.PermissionDenied, s.Availability);
+            Assert.Equal("ELEVATION_REQUIRED_FOR_PAWNIO_SENSORS", s.Reason);
+        });
+    }
+
+    [Fact]
+    public void PresentMonFpsProvider_IsIndependentFromPawnIo_FiltersInteractiveSession_LeaksZeroPaths_AndSupportsInstantDisable()
+    {
+        long nowMs = 10_000;
+        FakeEtwController etw = new();
+        FakePresentMonRunner runner = new(binaryAvailable: true);
+        WindowsInteractiveSessionFilter sessionFilter = new(
+            pidToSessionResolver: pid => pid switch
+            {
+                400 => (true, 0u), // Session 0 service (must be excluded)
+                500 => (true, 1u), // Interactive shell dwm.exe (must be excluded)
+                777 => (true, 1u), // Interactive game process (must be accepted)
+                _ => (false, 0u)
+            },
+            activeInteractiveSessionResolver: () => 1u);
+
+        // Notice: zero PawnIO dependency anywhere in PresentMonFpsProvider!
+        using PresentMonFpsProvider fps = new(
+            etwFpsAuthorized: true,
+            presentMonExecutablePath: @"C:\fake\PresentMon.exe",
+            etwController: etw,
+            sessionFilter: sessionFilter,
+            processRunner: runner,
+            monotonicClockMs: () => nowMs,
+            hostProcessId: 4242);
+
+        Assert.Equal("NeonCatFps_4242", fps.EtwSessionName);
+        Assert.True(fps.TryEnsureCaptureStarted());
+        Assert.Equal(1, fps.ActivationCount);
+        Assert.Single(etw.OrphanCleanupCalls);
+        Assert.Equal("NeonCatFps_4242", runner.LastSessionName);
+
+        // Feed PresentMon CSV header + Session 0 process + dwm.exe + interactive game with sensitive path
+        runner.LastLineCallback!("Application,ProcessID,SwapChainAddress,Runtime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,Dropped,MsBetweenPresents");
+        runner.LastLineCallback!(@"C:\Windows\System32\svchost.exe,400,0x1,DXGI,0,0,1,Hardware: Independent Flip,0,16.66");
+        runner.LastLineCallback!("dwm.exe,500,0x2,DXGI,1,0,0,Composed: Flip,0,16.66");
+        runner.LastLineCallback!(@"D:\SecretUserFolder\TopSecretGame.exe --token=abc123,777,0x3,DXGI,0,0,1,Hardware: Independent Flip,0,8.0");
+        runner.LastLineCallback!(@"D:\SecretUserFolder\TopSecretGame.exe --token=abc123,777,0x3,DXGI,0,0,1,Hardware: Independent Flip,0,8.0");
+
+        ProviderSampleSnapshot snap = fps.ReadSamples(
+            [SensorMetricCatalog.GameFps, SensorMetricCatalog.GameFrameTimeMs, SensorMetricCatalog.GameFrameTimeP99Ms],
+            nowMs);
+
+        Assert.Equal(125.0, snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GameFps).Value);
+        Assert.Equal(8.0, snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GameFrameTimeMs).Value);
+
+        // Verify ZERO path, filename, or command-line leakage in samples or devices
+        foreach (DeviceDescriptor d in snap.Devices)
+        {
+            Assert.DoesNotContain("SecretUserFolder", d.Name, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("TopSecretGame", d.Name, StringComparison.OrdinalIgnoreCase);
+            Assert.DoesNotContain("token=abc123", d.Name, StringComparison.OrdinalIgnoreCase);
+        }
+        foreach (MetricSample s in snap.Samples)
+        {
+            Assert.Equal("game:foreground", s.DeviceId);
+            Assert.DoesNotContain("SecretUserFolder", s.Reason ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+        }
+
+        // Instant one-click disable for anti-cheat compatibility
+        fps.DisableImmediately();
+        Assert.False(fps.EtwFpsAuthorized);
+        Assert.False(fps.IsCaptureActive);
+        Assert.True(runner.LastHandle!.Terminated);
+        Assert.Contains("NeonCatFps_4242", etw.StoppedSessions);
+
+        // Subsequent start attempt after instant disable must fail
+        Assert.False(fps.TryEnsureCaptureStarted());
+        ProviderSampleSnapshot afterDisable = fps.ReadSamples([SensorMetricCatalog.GameFps], nowMs + 100);
+        Assert.Equal(MetricAvailability.PermissionDenied, afterDisable.Samples[0].Availability);
+        Assert.Equal("ETW_FPS_DISABLED_FOR_ANTICHEAT", afterDisable.Samples[0].Reason);
+    }
+
+    [Fact]
+    public void IdleSleepController_EntersZeroPollSleepAfterExactly15Seconds_AndWakesImmediatelyOnSubscribe()
+    {
+        long clockMs = 1_000;
+        IdleSleepController idle = new(idleThresholdMs: 15_000, monotonicClockMs: () => clockMs);
+        FakeLhmReader fakeReader = new([]);
+        using LhmSensorProvider lhm = new(new PawnIoDetector(new FakePawnIoBackend(installed: true)), fakeReader);
+
+        Assert.False(idle.IsIdleSleeping);
+        Assert.False(idle.ShouldPollNow());
+
+        // Add subscriber -> active polling allowed
+        idle.OnSubscriberAdded();
+        Assert.True(idle.ShouldPollNow());
+        lhm.ReadSamples([SensorMetricCatalog.CpuTemperaturePackage], clockMs);
+        Assert.Equal(1, lhm.PollCount);
+        Assert.True(fakeReader.IsOpen);
+
+        // Advance 30s while subscribed -> must NOT sleep
+        clockMs += 30_000;
+        Assert.False(idle.EvaluateIdleTransition());
+        Assert.False(idle.IsIdleSleeping);
+
+        // Unsubscribe -> idle timer starts at clockMs = 31_000
+        idle.OnSubscriberRemoved();
+        Assert.Equal(0, idle.ActiveSubscribers);
+
+        // At +14,999ms -> still NOT sleeping
+        clockMs += 14_999;
+        Assert.False(idle.EvaluateIdleTransition());
+        Assert.False(idle.IsIdleSleeping);
+
+        // At +15,000ms -> edge transition into idle zero-poll sleep
+        clockMs += 1;
+        Assert.True(idle.EvaluateIdleTransition());
+        Assert.True(idle.IsIdleSleeping);
+        Assert.False(idle.ShouldPollNow());
+        lhm.EnterIdleSleep();
+        Assert.True(lhm.IsIdleSleeping);
+        Assert.False(fakeReader.IsOpen);
+        int pollsAtSleep = lhm.PollCount;
+
+        // Advance another 60s idle -> zero extra transitions or polls
+        clockMs += 60_000;
+        Assert.False(idle.EvaluateIdleTransition());
+        Assert.Equal(pollsAtSleep, lhm.PollCount);
+
+        // New subscriber arrives -> wakes immediately
+        bool woke = idle.OnSubscriberAdded();
+        Assert.True(woke);
+        Assert.False(idle.IsIdleSleeping);
+        Assert.True(idle.ShouldPollNow());
+        Assert.Equal(1, idle.SleepTransitionCount);
+        Assert.Equal(1, idle.WakeTransitionCount);
+    }
+}

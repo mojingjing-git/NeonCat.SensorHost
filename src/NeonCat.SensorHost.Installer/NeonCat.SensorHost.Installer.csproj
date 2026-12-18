@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <AssemblyName>NeonCat.SensorHost.Installer</AssemblyName>
+    <RootNamespace>NeonCat.SensorHost.Installer</RootNamespace>
+    <Description>ECDSA P-256 signed, TOCTOU-hardened transactional installer and service manager for NeonCat.SensorHost.</Description>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="NeonCat.Contracts" Version="[0.1.0]" />
+    <PackageReference Include="NeonCat.Protocol" Version="[0.1.0]" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="NeonCat.SensorHost.Tests" />
+  </ItemGroup>
+</Project>

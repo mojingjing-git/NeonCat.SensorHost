@@ -1,0 +1,226 @@
+{
+  "bomFormat": "NeonCat-Compliance-SBOM",
+  "specVersion": "1.0.0",
+  "generatedAtUtc": "2026-12-18T21:40:21.1055227+00:00",
+  "component": {
+    "name": "NeonCat.SensorHost",
+    "version": "0.1.0",
+    "license": "MIT",
+    "repository": "NeonCat.SensorHost"
+  },
+  "buildOutputDirectory": "src\\NeonCat.SensorHost\\bin\\Release\\net10.0-windows",
+  "verificationPassed": true,
+  "summary": {
+    "verifiedRuntimeDllsCount": 5,
+    "verifiedPawnIoModulesCount": 12,
+    "verifiedEmbeddedDatasetsCount": 2,
+    "bundledKernelDriversCount": 0,
+    "failureCount": 0
+  },
+  "runtimeDependencies": [
+    {
+      "id": "LibreHardwareMonitorLib",
+      "version": "0.9.6",
+      "licenseSpdx": "MPL-2.0",
+      "fileName": "LibreHardwareMonitorLib.dll",
+      "sizeBytes": 1214976,
+      "sha256": "984b539048880d37257a5edeab36378152c54943069f400d68a34565292d35da",
+      "upstreamRepository": "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor",
+      "upstreamCommit": "3d331e3370efb858411f19511373eff65a218701",
+      "matchedLedger": true
+    },
+    {
+      "id": "DiskInfoToolkit",
+      "version": "1.1.2",
+      "licenseSpdx": "MPL-2.0",
+      "fileName": "DiskInfoToolkit.dll",
+      "sizeBytes": 904192,
+      "sha256": "f3e9030740e6351fd3586d38b72bdeb21d530cd7ccde5d18743c25d28584226d",
+      "upstreamRepository": "https://github.com/Blacktempel/DiskInfoToolkit",
+      "upstreamCommit": "25319eae5781e75bcf141e844ceab2afe94d40ea",
+      "matchedLedger": true
+    },
+    {
+      "id": "RAMSPDToolkit-NDD",
+      "version": "1.4.2",
+      "licenseSpdx": "MPL-2.0",
+      "fileName": "RAMSPDToolkit-NDD.dll",
+      "sizeBytes": 237056,
+      "sha256": "42c1ccaf90592542ec64e801ae599ed803bb98f4039b2abb7119cb8ea2087cba",
+      "upstreamRepository": "https://github.com/Blacktempel/RAMSPDToolkit",
+      "upstreamCommit": "3b47b960e0830fef344624ad5e389675d5f0a1ce",
+      "matchedLedger": true
+    },
+    {
+      "id": "BlackSharp.Core",
+      "version": "1.0.7",
+      "licenseSpdx": "MPL-2.0",
+      "fileName": "BlackSharp.Core.dll",
+      "sizeBytes": 32768,
+      "sha256": "fbacd3ae711be82f35edbf0dd1da00d01cc2629e19d3cbf24a1b5eadcd9d4872",
+      "upstreamRepository": "https://github.com/Blacktempel/BlackSharp",
+      "upstreamCommit": "c70b735c6cec123ee8a046ac4a0bc6c606f52cf0",
+      "matchedLedger": true
+    },
+    {
+      "id": "HidSharp",
+      "version": "2.6.4",
+      "licenseSpdx": "Apache-2.0",
+      "fileName": "HidSharp.dll",
+      "sizeBytes": 239616,
+      "sha256": "79f2bc8ddff102e6dbede84b2c211a3aea2ed675bf762fa0f02ecb65f61ee812",
+      "upstreamRepository": "https://software.seekye.com/hidsharp",
+      "upstreamCommit": null,
+      "matchedLedger": true
+    }
+  ],
+  "embeddedPawnIoModules": [
+    {
+      "moduleName": "AMDFamily0F",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.AMDFamily0F.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 8404,
+      "sha256": "1788550c02100ad6bbc91604399ed6e055058ea0f6c0c828c02d9b01a09ad27f",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "AMDFamily10",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.AMDFamily10.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 16836,
+      "sha256": "79be1396621aa44eb149c5dc6d1bab4519b9cfa49a32af5e022cb9f9ca887658",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "AMDFamily17",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.AMDFamily17.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 9300,
+      "sha256": "099dc01d6db97ea997fec4a461e191cc64b9d7ce47c9d2153c451c56c2adcf50",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "IntelMSR",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.IntelMSR.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 4068,
+      "sha256": "ed41a0d0de082f4668a9caccb9681ebbad97a8ed3452c41918dda1eb454b77a9",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "IsaBridgeEC",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.IsaBridgeEC.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 51628,
+      "sha256": "7218c633384bd019cce09e8df91f74996f980765ac44dde0f22b0b5318c20f03",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "LpcACPIEC",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.LpcACPIEC.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 2612,
+      "sha256": "c38fd116e7aff4d1fdb0a494e296be0a6708e5a22fc72f14587442fb7f8f7906",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "LpcCrOSEC",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.LpcCrOSEC.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 19692,
+      "sha256": "277ed6ce6b5f647d5dae9b06c83ed39e904974b06f95598d49f4737237974776",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "LpcIO",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.LpcIO.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 17172,
+      "sha256": "3dcf8b2bc80ff642d97c4608511a818642b5bf315ff53df3df393d043e71d101",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "RyzenSMU",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.RyzenSMU.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 38036,
+      "sha256": "0cf0fe1296c5c38f4bee0f96352b35f14d32ab97cb58fd17600646d98507d8aa",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "SmbusI801",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.SmbusI801.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 40788,
+      "sha256": "76b082a144027244fe7bbf3ca0e987e7dfa279aa87e0ccc2a6a918e10e2038e1",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "SmbusNCT6793",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.SmbusNCT6793.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 17548,
+      "sha256": "385bd1b229faa44aefe2eb1f938ac629f6d897f1a4931dab5341b18b3bd432c1",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    },
+    {
+      "moduleName": "SmbusPIIX4",
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.SmbusPIIX4.bin",
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "sizeBytes": 37260,
+      "sha256": "3f8b44c93eb030d59fb68c6fdc6857c61313eab2b6aa0ed64595396d71bf3ea3",
+      "upstreamRepository": "https://github.com/namazso/PawnIO.Modules",
+      "matchedLedger": true
+    }
+  ],
+  "embeddedHardwareDatasets": [
+    {
+      "resourceName": "DiskInfoToolkit.Resources.pci.ids.gz",
+      "datasetVersion": "2025.11.16",
+      "electedLicenseSpdx": "BSD-3-Clause",
+      "upstreamLicense": "GPL-2.0-or-later OR BSD-3-Clause",
+      "sizeBytes": 367833,
+      "sha256": "719b15819752a579f9b365be229d3e09c4d0a3eca83600f95bc8f37275c5864b",
+      "matchedLedger": true
+    },
+    {
+      "resourceName": "DiskInfoToolkit.Resources.usb.ids.gz",
+      "datasetVersion": "2025.09.15",
+      "electedLicenseSpdx": "BSD-3-Clause",
+      "upstreamLicense": "GPL-2.0-or-later OR BSD-3-Clause",
+      "sizeBytes": 262947,
+      "sha256": "6262e2af5a3f99cf91f8c7d93a0a6ab6a23eef0f92b86ba61320ad1ef3906955",
+      "matchedLedger": true
+    }
+  ],
+  "optionalExternalHelpers": [
+    {
+      "name": "PresentMon",
+      "version": "1.9.2",
+      "licenseSpdx": "MIT",
+      "upstreamRepository": "https://github.com/GameTechDev/PresentMon",
+      "bundledByDefault": false
+    }
+  ],
+  "externalPrerequisites": [
+    {
+      "name": "PawnIO",
+      "licenseSpdx": "GPL-2.0-or-later",
+      "officialSite": "https://pawnio.eu/",
+      "upstreamRepository": "https://github.com/namazso/PawnIO",
+      "bundled": false
+    }
+  ],
+  "failures": []
+}

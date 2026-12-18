@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "dependencies": {
+    "net10.0-windows7.0": {
+      "NeonCat.Contracts": {
+        "type": "Direct",
+        "requested": "[0.1.0, 0.1.0]",
+        "resolved": "0.1.0",
+        "contentHash": "nOg/6ucUfBwlbu+PXNRrzAoMx/sLbBIAnIilpZM+Qw6S1a7ypEAeCWeKju+7cJk1ItpDCpL2aEK/5pPuyXELyg=="
+      },
+      "NeonCat.Protocol": {
+        "type": "Direct",
+        "requested": "[0.1.0, 0.1.0]",
+        "resolved": "0.1.0",
+        "contentHash": "89l7BO1JVggPUIkHNGRvLorFTyNkkL3Gnw9hAZolvXGG6T8gLhdNTf7vljRSiIBanXSGjSpESwBwn2cfdTKAJQ==",
+        "dependencies": {
+          "NeonCat.Contracts": "0.1.0"
+        }
+      }
+    }
+  }
+}

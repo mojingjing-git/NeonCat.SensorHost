@@ -1,0 +1,1378 @@
+{
+  "schemaVersion": "1.0.0",
+  "generatedAtUtc": "2026-12-18T19:34:11Z",
+  "targetComponent": "NeonCat.SensorHost",
+  "targetFramework": "net10.0",
+  "targetRuntime": "win-x64",
+  "nugetSource": "https://api.nuget.org/v3/index.json",
+  "summary": {
+    "totalNuGetNodesAudited": 31,
+    "activeWinX64Net10NuGetPackages": 11,
+    "embeddedPawnIoModulesCount": 12,
+    "otherEmbeddedDataResourcesCount": 2,
+    "bundledThirdPartyExecutablesAudited": 1,
+    "externalOptionalKernelDriverPrerequisites": 1
+  },
+  "nugetDependencies": [
+    {
+      "id": "LibreHardwareMonitorLib",
+      "version": "0.9.6",
+      "relationship": "root",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Active resolved dependency on net10.0 win-x64.",
+      "referencedBy": [],
+      "cachedLocally": true,
+      "licenseSpdx": "MPL-2.0",
+      "licenseSource": "nuspec <license type='expression'>MPL-2.0</license>",
+      "licenseUrl": "https://licenses.nuget.org/MPL-2.0",
+      "authors": "LibreHardwareMonitorLib",
+      "copyright": "LibreHardwareMonitor",
+      "projectUrl": "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor",
+      "upstreamRepositoryUrl": "https://github.com/LibreHardwareMonitor/LibreHardwareMonitor",
+      "upstreamCommit": "3d331e3370efb858411f19511373eff65a218701",
+      "nupkgSizeBytes": 7161119,
+      "nupkgSha256": "60db5e0d9135f4658b385cae139d3b9eaeac0a8e867d322d20b5dbe4c4039197",
+      "primaryRuntimeDll": {
+        "relativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+        "sizeBytes": 1214976,
+        "sha256": "984b539048880d37257a5edeab36378152c54943069f400d68a34565292d35da"
+      },
+      "embeddedResourcesCount": 12,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": [
+        {
+          "id": "DiskInfoToolkit",
+          "version": "1.1.2"
+        },
+        {
+          "id": "HidSharp",
+          "version": "2.6.4"
+        },
+        {
+          "id": "Mono.Posix.NETStandard",
+          "version": "1.0.0"
+        },
+        {
+          "id": "RAMSPDToolkit-NDD",
+          "version": "1.4.2"
+        },
+        {
+          "id": "System.IO.FileSystem.AccessControl",
+          "version": "5.0.0"
+        },
+        {
+          "id": "System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "System.Management",
+          "version": "10.0.2"
+        }
+      ]
+    },
+    {
+      "id": "DiskInfoToolkit",
+      "version": "1.1.2",
+      "relationship": "direct",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Active resolved dependency on net10.0 win-x64.",
+      "referencedBy": [
+        "LibreHardwareMonitorLib@0.9.6"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MPL-2.0",
+      "licenseSource": "nuspec <license type='expression'>MPL-2.0</license>",
+      "licenseUrl": "https://licenses.nuget.org/MPL-2.0",
+      "authors": "DiskInfoToolkit",
+      "copyright": "Florian K.",
+      "projectUrl": "https://github.com/Blacktempel/DiskInfoToolkit",
+      "upstreamRepositoryUrl": "https://github.com/Blacktempel/DiskInfoToolkit",
+      "upstreamCommit": "25319eae5781e75bcf141e844ceab2afe94d40ea",
+      "nupkgSizeBytes": 4333121,
+      "nupkgSha256": "a997f0b3701e20b2ab9296e07ee4f74f877e75015277fb6bd314ade1e2c4db13",
+      "primaryRuntimeDll": {
+        "relativePath": "lib/net10.0/DiskInfoToolkit.dll",
+        "sizeBytes": 904192,
+        "sha256": "f3e9030740e6351fd3586d38b72bdeb21d530cd7ccde5d18743c25d28584226d"
+      },
+      "embeddedResourcesCount": 2,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": [
+        {
+          "id": "BlackSharp.Core",
+          "version": "1.0.7"
+        }
+      ]
+    },
+    {
+      "id": "BlackSharp.Core",
+      "version": "1.0.7",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Active resolved dependency on net10.0 win-x64.",
+      "referencedBy": [
+        "DiskInfoToolkit@1.1.2"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MPL-2.0",
+      "licenseSource": "nuspec <license type='expression'>MPL-2.0</license>",
+      "licenseUrl": "https://licenses.nuget.org/MPL-2.0",
+      "authors": "BlackSharp.Core",
+      "copyright": "Florian K.",
+      "projectUrl": "https://github.com/Blacktempel/BlackSharp",
+      "upstreamRepositoryUrl": "https://github.com/Blacktempel/BlackSharp",
+      "upstreamCommit": "c70b735c6cec123ee8a046ac4a0bc6c606f52cf0",
+      "nupkgSizeBytes": 167241,
+      "nupkgSha256": "4f713fe18ee7c85a7c49f28309adaa815714333326aa81fd4d4a81619ecaa0ab",
+      "primaryRuntimeDll": {
+        "relativePath": "lib/net10.0/BlackSharp.Core.dll",
+        "sizeBytes": 32768,
+        "sha256": "fbacd3ae711be82f35edbf0dd1da00d01cc2629e19d3cbf24a1b5eadcd9d4872"
+      },
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "HidSharp",
+      "version": "2.6.4",
+      "relationship": "direct",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Active resolved dependency on net10.0 win-x64.",
+      "referencedBy": [
+        "LibreHardwareMonitorLib@0.9.6"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "Apache-2.0",
+      "licenseSource": "Cached LICENSE.txt inside hidsharp.2.6.4.nupkg (Apache License, Version 2.0)",
+      "licenseUrl": "https://aka.ms/deprecateLicenseUrl",
+      "authors": "James F. Bellinger",
+      "copyright": "Copyright 2010-2025 James Bellinger",
+      "projectUrl": "https://software.seekye.com/hidsharp",
+      "upstreamRepositoryUrl": "https://software.seekye.com/hidsharp",
+      "upstreamCommit": null,
+      "nupkgSizeBytes": 1175217,
+      "nupkgSha256": "cf55d4b4d7b42dc1d8496b7b592ba00d1ecd48a70bc07bd8dabd3e9976d108e7",
+      "primaryRuntimeDll": {
+        "relativePath": "lib/netstandard2.0/HidSharp.dll",
+        "sizeBytes": 239616,
+        "sha256": "79f2bc8ddff102e6dbede84b2c211a3aea2ed675bf762fa0f02ecb65f61ee812"
+      },
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "Mono.Posix.NETStandard",
+      "version": "1.0.0",
+      "relationship": "direct",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Declared in LibreHardwareMonitorLib 0.9.6 net10.0 nuspec group for cross-platform POSIX compatibility; unused on Windows runtime paths.",
+      "referencedBy": [
+        "LibreHardwareMonitorLib@0.9.6"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "Microsoft fwlink 869050 / upstream dotnet/mono.posix MIT License",
+      "licenseUrl": "https://go.microsoft.com/fwlink/?linkid=869050",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://go.microsoft.com/fwlink/?linkid=869051",
+      "upstreamRepositoryUrl": "https://github.com/mono/mono.posix",
+      "upstreamCommit": null,
+      "nupkgSizeBytes": 2841603,
+      "nupkgSha256": "fc5eb593b318fdfbb615c7d6ec29328ee52ba0ac256005cf40555e0ecd509276",
+      "primaryRuntimeDll": {
+        "relativePath": "runtimes/linux-arm/lib/netstandard2.0/Mono.Posix.NETStandard.dll",
+        "sizeBytes": 189504,
+        "sha256": "12f262fdc0bca01596b5fb65a02c780bf9570dc3e3c65e1a626e2c9fa8e864a6"
+      },
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/linux-arm/native/libMonoPosixHelper.so",
+          "sizeBytes": 183240,
+          "sha256": "791292539296d3454306ee83009eb8567b07d199cf485a292f01065e3fe8bddd"
+        },
+        {
+          "relativePath": "runtimes/linux-arm64/native/libMonoPosixHelper.so",
+          "sizeBytes": 246736,
+          "sha256": "8b3af0cffe76bc4d7f4d784905281f29495a08cbc6e960193c82a1b024ab64ed"
+        },
+        {
+          "relativePath": "runtimes/linux-armel/native/libMonoPosixHelper.so",
+          "sizeBytes": 236480,
+          "sha256": "7e73fadeb94d9ef0e3378e2cd4d6ce0ddde2e99d7efc45cbfe5fa527e0c9e5f4"
+        },
+        {
+          "relativePath": "runtimes/linux-x64/native/libMonoPosixHelper.so",
+          "sizeBytes": 920882,
+          "sha256": "bc83c8f9a8b800bb8732a5233f0df736432cefe058c82035d72cc597f825afd9"
+        },
+        {
+          "relativePath": "runtimes/linux-x86/native/libMonoPosixHelper.so",
+          "sizeBytes": 766620,
+          "sha256": "6820f01ab46bb4355adadca2636fe2491c23d45af8fc8ed52be522e0af2f3e2e"
+        },
+        {
+          "relativePath": "runtimes/osx/native/libMonoPosixHelper.dylib",
+          "sizeBytes": 535888,
+          "sha256": "ee31a36d6f7527755819ca5448ce800d87678210aa966329dd50e812e991f0aa"
+        },
+        {
+          "relativePath": "runtimes/win-x64/native/libMonoPosixHelper.dll",
+          "sizeBytes": 1495800,
+          "sha256": "b16f77c155a36559a44da32e17e0bf63d899db0bb48c6590bc8eba7bb0ff87a8"
+        },
+        {
+          "relativePath": "runtimes/win-x64/native/MonoPosixHelper.dll",
+          "sizeBytes": 87600,
+          "sha256": "a57141b26d6ea3326b165bdcb15ca2bcd34737370f52358e12ffc8df41b92c62"
+        },
+        {
+          "relativePath": "runtimes/win-x86/native/libMonoPosixHelper.dll",
+          "sizeBytes": 1256296,
+          "sha256": "5bcccd0a8580fb65680ddc738d27cff6b1a775b287470f1804bbca0737c3d397"
+        },
+        {
+          "relativePath": "runtimes/win-x86/native/MonoPosixHelper.dll",
+          "sizeBytes": 400120,
+          "sha256": "d055d79a9566d8515cbac31022e7975c1b8c7be5a1e76c192f69f7bec4010dd2"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "RAMSPDToolkit-NDD",
+      "version": "1.4.2",
+      "relationship": "direct",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Active resolved dependency on net10.0 win-x64.",
+      "referencedBy": [
+        "LibreHardwareMonitorLib@0.9.6"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MPL-2.0",
+      "licenseSource": "nuspec <license type='expression'>MPL-2.0</license>",
+      "licenseUrl": "https://licenses.nuget.org/MPL-2.0",
+      "authors": "RAMSPDToolkit-NDD",
+      "copyright": "Florian K.",
+      "projectUrl": "https://github.com/Blacktempel/RAMSPDToolkit",
+      "upstreamRepositoryUrl": "https://github.com/Blacktempel/RAMSPDToolkit",
+      "upstreamCommit": "3b47b960e0830fef344624ad5e389675d5f0a1ce",
+      "nupkgSizeBytes": 543375,
+      "nupkgSha256": "57c893824a68c71538055f242586616d4205a671c300897c21b2a6f88270ce64",
+      "primaryRuntimeDll": {
+        "relativePath": "lib/net10.0/RAMSPDToolkit-NDD.dll",
+        "sizeBytes": 237056,
+        "sha256": "42c1ccaf90592542ec64e801ae599ed803bb98f4039b2abb7119cb8ea2087cba"
+      },
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": [
+        {
+          "id": "BlackSharp.Core",
+          "version": "1.0.4"
+        },
+        {
+          "id": "System.Management",
+          "version": "10.0.0"
+        }
+      ]
+    },
+    {
+      "id": "BlackSharp.Core",
+      "version": "1.0.4",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Declared by RAMSPDToolkit-NDD 1.4.2; unified by NuGet to BlackSharp.Core 1.0.7 (required by DiskInfoToolkit 1.1.2).",
+      "referencedBy": [
+        "RAMSPDToolkit-NDD@1.4.2"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MPL-2.0",
+      "licenseSource": "nuspec <license type='expression'>MPL-2.0</license>",
+      "licenseUrl": "https://licenses.nuget.org/MPL-2.0",
+      "authors": "BlackSharp.Core",
+      "copyright": "Florian K.",
+      "projectUrl": "https://github.com/Blacktempel/BlackSharp",
+      "upstreamRepositoryUrl": "https://github.com/Blacktempel/BlackSharp",
+      "upstreamCommit": "1aded1badeba275f0eab429d2a1959391d04de92",
+      "nupkgSizeBytes": 156071,
+      "nupkgSha256": "6d1bb863efe7b50e18a96e99ddce18175f3de6eb8afbc791c50ffbde176c4ed7",
+      "primaryRuntimeDll": {
+        "relativePath": "lib/net10.0/BlackSharp.Core.dll",
+        "sizeBytes": 30720,
+        "sha256": "5e0389d23a436dc94f11cabf47cd777bb0caa48cfffd0aac53e09c95286c859d"
+      },
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "System.Management",
+      "version": "10.0.0",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Declared by RAMSPDToolkit-NDD 1.4.2; unified by NuGet to System.Management 10.0.2 (required by LibreHardwareMonitorLib 0.9.6).",
+      "referencedBy": [
+        "RAMSPDToolkit-NDD@1.4.2"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "b0f34d51fccc69fd334253924abd8d6853fad7aa",
+      "nupkgSizeBytes": 801637,
+      "nupkgSha256": "361dca3a5b2fe80c4692b5a21e1bae4db46e222dada75dcdadb07081080ab928",
+      "primaryRuntimeDll": {
+        "relativePath": "runtimes/win/lib/net10.0/System.Management.dll",
+        "sizeBytes": 314632,
+        "sha256": "9282fc156602b206e0d46a64b8acb465776dfb67ad1694a2df7237d9eece120a"
+      },
+      "embeddedResourcesCount": 2,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": [
+        {
+          "id": "System.CodeDom",
+          "version": "10.0.0"
+        }
+      ]
+    },
+    {
+      "id": "System.CodeDom",
+      "version": "10.0.0",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Declared by System.Management 10.0.0; unified by NuGet to System.CodeDom 10.0.2 (required by System.Management 10.0.2); 10.0.0 not cached locally.",
+      "referencedBy": [
+        "System.Management@10.0.0"
+      ],
+      "cachedLocally": false,
+      "licenseSpdx": "MIT",
+      "licenseSource": "Microsoft .NET Runtime MIT License",
+      "licenseUrl": null,
+      "authors": null,
+      "copyright": null,
+      "projectUrl": null,
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": null,
+      "nupkgSizeBytes": null,
+      "nupkgSha256": null,
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "System.IO.FileSystem.AccessControl",
+      "version": "5.0.0",
+      "relationship": "direct",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Declared in LibreHardwareMonitorLib 0.9.6 net10.0 nuspec group; satisfied inbox by .NET 10 runtime shared framework and not present in local NuGet cache.",
+      "referencedBy": [
+        "LibreHardwareMonitorLib@0.9.6"
+      ],
+      "cachedLocally": false,
+      "licenseSpdx": "MIT",
+      "licenseSource": "Microsoft .NET Runtime MIT License (inbox in .NET 10 Microsoft.NETCore.App; not cached as standalone nupkg)",
+      "licenseUrl": null,
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/runtime",
+      "upstreamCommit": null,
+      "nupkgSizeBytes": null,
+      "nupkgSha256": null,
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "direct",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Active resolved dependency on net10.0 win-x64.",
+      "referencedBy": [
+        "LibreHardwareMonitorLib@0.9.6"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 423907,
+      "nupkgSha256": "89f0d0dba1f964831c12d0d05da84cc80821568c8af682bcfc2647393e9dac0a",
+      "primaryRuntimeDll": {
+        "relativePath": "runtimes/win/lib/net10.0/System.IO.Ports.dll",
+        "sizeBytes": 89400,
+        "sha256": "331ff3528809bf54382461fdf0fbdfdcb6c221d770da7c755ef531801a80554a"
+      },
+      "embeddedResourcesCount": 2,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": [
+        {
+          "id": "runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        }
+      ]
+    },
+    {
+      "id": "runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Active resolved dependency on net10.0 win-x64.",
+      "referencedBy": [
+        "System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 44515,
+      "nupkgSha256": "1e0dd52c841574b4de3d1027c794727ddee536836fdc5dac4c2b65d2411aaf4e",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": [
+        {
+          "id": "runtime.android-arm.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.android-arm64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.android-x64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.android-x86.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.linux-arm.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.linux-arm64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.linux-bionic-arm64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.linux-bionic-x64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.linux-musl-arm.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.linux-musl-arm64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.linux-musl-x64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.linux-x64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.maccatalyst-arm64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.maccatalyst-x64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.osx-arm64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        },
+        {
+          "id": "runtime.osx-x64.runtime.native.System.IO.Ports",
+          "version": "10.0.3"
+        }
+      ]
+    },
+    {
+      "id": "runtime.android-arm.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 51509,
+      "nupkgSha256": "0a8b1a2f06b724e5d5602ee3edb67182703f68d0005fc7cb8fbf390c850937f0",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/android-arm/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 9436,
+          "sha256": "c5993de3524a7bdc9177932759950c866fc90bb4e025b0bb36286012d548d42e"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.android-arm64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 52566,
+      "nupkgSha256": "17aaff1f630e8de6d89cb4a32cf6c7075738bca6f1a19629f98ad322ad2b2e9f",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/android-arm64/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 13552,
+          "sha256": "8db5f2a1ee19ae4db57b1ded3108ac809576a31a3a8884373464a3574c95a80c"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.android-x64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 52828,
+      "nupkgSha256": "a20e9c5e662e3ae864c28e9f41adfba2c682fdcffaf2cc4d838b02c571667556",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/android-x64/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 14720,
+          "sha256": "134a6a156edb26c590a790e8aff13fb56ba3ffc581a5a4bb556505884404e2da"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.android-x86.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 52800,
+      "nupkgSha256": "621e5129b3907361204695ac6dad682f66f37386e8859ad2a8c8c5fb898dfbd4",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/android-x86/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 12648,
+          "sha256": "6cf595b800ce5d9f3c38c8c85f4474437d02f846d07a60de7f77c0cff2a22f17"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.linux-arm.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 51546,
+      "nupkgSha256": "b871a7cd2b774f0ead6f7bb10b9a109dc3b4f516195d03f370ff930c861c65e2",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/linux-arm/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 9812,
+          "sha256": "c49be7e73d34852f8010b03b5e9d64a963d944878e4cb169ad427ae27d92bff7"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.linux-arm64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 52597,
+      "nupkgSha256": "aa9dd706457f28e1ae1a4e25db7df51174e5cdda49553b2376c55a885411f0b5",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/linux-arm64/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 14488,
+          "sha256": "a6a2fe81457fcb244246fe67b754f5e8983e82fab094c8d91991327d0c192534"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.linux-bionic-arm64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 52594,
+      "nupkgSha256": "61316cd25a8f50e84beb960a79f15de0b330d3c3538f25cb0f6fe9597b35c372",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/linux-bionic-arm64/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 13552,
+          "sha256": "0f6ba8c42257d6ec9a164279d746757f728ca23c70e70babbf53ac0df999e42c"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.linux-bionic-x64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 52848,
+      "nupkgSha256": "cc2d813ae36fabcc09463d1faf81195b63029c8bd79af48d43f333629adc9370",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/linux-bionic-x64/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 14720,
+          "sha256": "40f63969eb295b734dcbd14ac2bb91c4eaf2576666c2e9bc6a24d7b0b73ae46f"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.linux-musl-arm.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 51487,
+      "nupkgSha256": "3001737d92ef5843c001a4c2b06ead81ad07ccbc0a37f1cd17702e1010527afe",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/linux-musl-arm/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 9612,
+          "sha256": "f5a4633e785c3ad5ee72b5dcd75b72a31e379294fbc4125ed93c9c665e21aab4"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.linux-musl-arm64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 52643,
+      "nupkgSha256": "06f67d5a24e91baafcb351b27561964dca3a470f7ed7f4e5aea1dca5de4bbd99",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/linux-musl-arm64/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 14464,
+          "sha256": "9d4f06c6f510416fd803ab39613c3d5e443330f57d624f60e1a7f32f02158d9d"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.linux-musl-x64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 52805,
+      "nupkgSha256": "6f9c21e2b91a9ea193e2f3d311016862199f677bd6939c9022e25e82a4e954ea",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/linux-musl-x64/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 14936,
+          "sha256": "b9aed255a69edc1fde6ecd36d7dc50cc7f70b78818b52cf5b65b1ab8a9bcda3e"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.linux-x64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 52801,
+      "nupkgSha256": "8987add3544e011bf6923e3dacd2b6cb8a642fb3e39d9f4d65086780cead507d",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/linux-x64/native/libSystem.IO.Ports.Native.so",
+          "sizeBytes": 15096,
+          "sha256": "60b5b0893c8920b7d8c009fe03d0fbbe1c3985d0631d57e42b739cd2fe47fc05"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.maccatalyst-arm64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 57171,
+      "nupkgSha256": "3753382a067728fd60e8e392f91b4e7f17209e6a10093e2e8ee21941ed7eca39",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/maccatalyst-arm64/native/libSystem.IO.Ports.Native.dylib",
+          "sizeBytes": 85552,
+          "sha256": "5ecb779b820af5f31498d575a7bf290e25e9c3e396b186856db41e8d87fceaba"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.maccatalyst-x64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 57192,
+      "nupkgSha256": "0d2f08b5fd92fe8a199d413b565617969ed325188ce51aff1e37d71619a565f2",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/maccatalyst-x64/native/libSystem.IO.Ports.Native.dylib",
+          "sizeBytes": 56656,
+          "sha256": "5b0651628b6f577b6da9745ce94c9c13926757ddd8f54374af9eb213d9523928"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.osx-arm64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 57133,
+      "nupkgSha256": "7a19cebd630b7734d0317eb2438fda348dbcc328e3077b8824781305f2454d91",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/osx-arm64/native/libSystem.IO.Ports.Native.dylib",
+          "sizeBytes": 85552,
+          "sha256": "80b8405bc77a94e6af269a4cbbc8a4699973b4191b0929f01833ee2994343f0a"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "runtime.osx-x64.runtime.native.System.IO.Ports",
+      "version": "10.0.3",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Non-Windows RID native package referenced by runtime.native.System.IO.Ports; excluded from win-x64 publish output.",
+      "referencedBy": [
+        "runtime.native.System.IO.Ports@10.0.3"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 57160,
+      "nupkgSha256": "b2f0b56f001ce9069150f47e7e804aef8fea3ce31fab2a3ce82662d117e8449a",
+      "primaryRuntimeDll": null,
+      "embeddedResourcesCount": 0,
+      "nativeRuntimeAssets": [
+        {
+          "relativePath": "runtimes/osx-x64/native/libSystem.IO.Ports.Native.dylib",
+          "sizeBytes": 56656,
+          "sha256": "209a7832e14a29d60332e4372a73898f9cbfccc580c0f7f984c9333bb94129bc"
+        }
+      ],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "System.Management",
+      "version": "10.0.2",
+      "relationship": "direct",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Active resolved dependency on net10.0 win-x64.",
+      "referencedBy": [
+        "LibreHardwareMonitorLib@0.9.6"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "44525024595742ebe09023abe709df51de65009b",
+      "nupkgSizeBytes": 801592,
+      "nupkgSha256": "bb40e7e33254bd2a5fb66b6f476e1e9ea28f0f1c403172696afdbfb1f8b06221",
+      "primaryRuntimeDll": {
+        "relativePath": "runtimes/win/lib/net10.0/System.Management.dll",
+        "sizeBytes": 314680,
+        "sha256": "7e84191a217de1647d75e3f7bf52d09b85bf14a303c30a3974cc47266819f468"
+      },
+      "embeddedResourcesCount": 2,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": [
+        {
+          "id": "System.CodeDom",
+          "version": "10.0.2"
+        }
+      ]
+    },
+    {
+      "id": "System.CodeDom",
+      "version": "10.0.2",
+      "relationship": "transitive",
+      "activeOnWinX64Net10": true,
+      "resolutionNote": "Active resolved dependency on net10.0 win-x64.",
+      "referencedBy": [
+        "System.Management@10.0.2"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "44525024595742ebe09023abe709df51de65009b",
+      "nupkgSizeBytes": 514051,
+      "nupkgSha256": "30028b346c7b99ccdc484ea7edbdc7bd038b3c2f007e4e4cbfa3d45768651c2d",
+      "primaryRuntimeDll": {
+        "relativePath": "lib/net10.0/System.CodeDom.dll",
+        "sizeBytes": 185096,
+        "sha256": "4601240981dae4637ad8bd2e731dd18aa69298e83d61e9b1b67bd679e401eeeb"
+      },
+      "embeddedResourcesCount": 2,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": []
+    },
+    {
+      "id": "System.Threading.AccessControl",
+      "version": "10.0.3",
+      "relationship": "other_tfm_direct",
+      "activeOnWinX64Net10": false,
+      "resolutionNote": "Declared in LibreHardwareMonitorLib 0.9.6 net8.0/net9.0/netstandard2.0 groups (not in net10.0 group; included for cross-TFM completeness).",
+      "referencedBy": [
+        "LibreHardwareMonitorLib@0.9.6(net8.0/net9.0)"
+      ],
+      "cachedLocally": true,
+      "licenseSpdx": "MIT",
+      "licenseSource": "nuspec <license type='expression'>MIT</license>",
+      "licenseUrl": "https://licenses.nuget.org/MIT",
+      "authors": "Microsoft",
+      "copyright": "© Microsoft Corporation. All rights reserved.",
+      "projectUrl": "https://dot.net/",
+      "upstreamRepositoryUrl": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "nupkgSizeBytes": 232426,
+      "nupkgSha256": "9f4f28238e13c6cc47b789a4a1d5647997747594dfcfd45c1526f9b671cde073",
+      "primaryRuntimeDll": {
+        "relativePath": "runtimes/win/lib/net10.0/System.Threading.AccessControl.dll",
+        "sizeBytes": 42248,
+        "sha256": "dd0f92dd988c89ae9275d543306cbd4ad3c3bd0a6eec71579f4f403ffdd46827"
+      },
+      "embeddedResourcesCount": 2,
+      "nativeRuntimeAssets": [],
+      "dependenciesNet10": []
+    }
+  ],
+  "embeddedPawnIoModules": [
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.AMDFamily0F.bin",
+      "moduleName": "AMDFamily0F",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 8404,
+      "sha256": "1788550c02100ad6bbc91604399ed6e055058ea0f6c0c828c02d9b01a09ad27f",
+      "headerHex8": "00 02 00 00 A5 90 7D F4",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.AMDFamily10.bin",
+      "moduleName": "AMDFamily10",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 16836,
+      "sha256": "79be1396621aa44eb149c5dc6d1bab4519b9cfa49a32af5e022cb9f9ca887658",
+      "headerHex8": "00 02 00 00 09 6F 6A 79",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.AMDFamily17.bin",
+      "moduleName": "AMDFamily17",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 9300,
+      "sha256": "099dc01d6db97ea997fec4a461e191cc64b9d7ce47c9d2153c451c56c2adcf50",
+      "headerHex8": "00 02 00 00 A5 EB 00 85",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.IntelMSR.bin",
+      "moduleName": "IntelMSR",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 4068,
+      "sha256": "ed41a0d0de082f4668a9caccb9681ebbad97a8ed3452c41918dda1eb454b77a9",
+      "headerHex8": "00 02 00 00 3D A7 41 1A",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.IsaBridgeEC.bin",
+      "moduleName": "IsaBridgeEC",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 51628,
+      "sha256": "7218c633384bd019cce09e8df91f74996f980765ac44dde0f22b0b5318c20f03",
+      "headerHex8": "00 02 00 00 A5 5D 8D A3",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.LpcACPIEC.bin",
+      "moduleName": "LpcACPIEC",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 2612,
+      "sha256": "c38fd116e7aff4d1fdb0a494e296be0a6708e5a22fc72f14587442fb7f8f7906",
+      "headerHex8": "00 02 00 00 0B ED 20 3F",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.LpcCrOSEC.bin",
+      "moduleName": "LpcCrOSEC",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 19692,
+      "sha256": "277ed6ce6b5f647d5dae9b06c83ed39e904974b06f95598d49f4737237974776",
+      "headerHex8": "00 02 00 00 48 52 E6 1B",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.LpcIO.bin",
+      "moduleName": "LpcIO",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 17172,
+      "sha256": "3dcf8b2bc80ff642d97c4608511a818642b5bf315ff53df3df393d043e71d101",
+      "headerHex8": "00 02 00 00 3A 49 2E AD",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.RyzenSMU.bin",
+      "moduleName": "RyzenSMU",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 38036,
+      "sha256": "0cf0fe1296c5c38f4bee0f96352b35f14d32ab97cb58fd17600646d98507d8aa",
+      "headerHex8": "00 02 00 00 43 4D 57 AB",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.SmbusI801.bin",
+      "moduleName": "SmbusI801",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 40788,
+      "sha256": "76b082a144027244fe7bbf3ca0e987e7dfa279aa87e0ccc2a6a918e10e2038e1",
+      "headerHex8": "00 02 00 00 0E D4 BF A6",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.SmbusNCT6793.bin",
+      "moduleName": "SmbusNCT6793",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 17548,
+      "sha256": "385bd1b229faa44aefe2eb1f938ac629f6d897f1a4931dab5341b18b3bd432c1",
+      "headerHex8": "00 02 00 00 3C 8E D1 E9",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    },
+    {
+      "resourceName": "LibreHardwareMonitor.Resources.PawnIo.SmbusPIIX4.bin",
+      "moduleName": "SmbusPIIX4",
+      "hostPackage": "LibreHardwareMonitorLib@0.9.6",
+      "hostDllRelativePath": "runtimes/win-x64/lib/net10.0/LibreHardwareMonitorLib.dll",
+      "sizeBytes": 37260,
+      "sha256": "3f8b44c93eb030d59fb68c6fdc6857c61313eab2b6aa0ed64595396d71bf3ea3",
+      "headerHex8": "00 02 00 00 15 2C E7 A7",
+      "identicalAcrossWinX64Net8Net10AndArm64": true,
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO.Modules",
+      "complianceNote": "Embedded PawnIO bytecode module compiled from namazso/PawnIO.Modules; redistribution inside LibreHardwareMonitorLib.dll carries LGPL-2.1-or-later attribution and corresponding source link obligations."
+    }
+  ],
+  "otherEmbeddedDataResources": [
+    {
+      "resourceName": "DiskInfoToolkit.Resources.pci.ids.gz",
+      "hostPackage": "DiskInfoToolkit@1.1.2",
+      "hostDllRelativePath": "lib/net10.0/DiskInfoToolkit.dll",
+      "datasetVersion": "2025.11.16",
+      "sizeBytes": 367833,
+      "sha256": "719b15819752a579f9b365be229d3e09c4d0a3eca83600f95bc8f37275c5864b",
+      "licenseSpdx": "GPL-2.0-or-later OR BSD-3-Clause",
+      "upstreamRepositoryUrl": "https://pci-ids.ucw.cz/",
+      "complianceNote": "Verified from decompressed header inside DiskInfoToolkit.dll; elect BSD-3-Clause terms when redistributing."
+    },
+    {
+      "resourceName": "DiskInfoToolkit.Resources.usb.ids.gz",
+      "hostPackage": "DiskInfoToolkit@1.1.2",
+      "hostDllRelativePath": "lib/net10.0/DiskInfoToolkit.dll",
+      "datasetVersion": "2025.09.15",
+      "sizeBytes": 262947,
+      "sha256": "6262e2af5a3f99cf91f8c7d93a0a6ab6a23eef0f92b86ba61320ad1ef3906955",
+      "licenseSpdx": "GPL-2.0-or-later OR BSD-3-Clause",
+      "upstreamRepositoryUrl": "http://www.linux-usb.org/usb-ids.html",
+      "complianceNote": "Verified from decompressed header inside DiskInfoToolkit.dll (Linux USB IDs database)."
+    }
+  ],
+  "bundledThirdPartyBinaries": [
+    {
+      "name": "PresentMon",
+      "componentRole": "Optional ETW frame-time and FPS telemetry helper (not bundled by default)",
+      "version": "1.9.2",
+      "architecture": "x64",
+      "sizeBytes": 377856,
+      "sha256": "ee4eba300a521b16291b7ace14d95efb9fa149b0ef1d31b15df4ee345c4e002b",
+      "embeddedPdbFingerprint": "PresentMon\\build\\Release\\PresentMon-1.9.2-x64.pdb",
+      "authenticodeStatus": "NotSigned",
+      "licenseSpdx": "MIT",
+      "upstreamRepositoryUrl": "https://github.com/GameTechDev/PresentMon",
+      "upstreamReleaseTag": "v1.9.2",
+      "copyright": "Copyright (C) 2017-2023 Intel Corporation",
+      "redistributionPolicy": "Obtain or build official upstream Intel GameTechDev/PresentMon release with MIT LICENSE notice and sign under release certificate when redistributed."
+    }
+  ],
+  "externalOptionalPrerequisites": [
+    {
+      "name": "PawnIO Kernel Driver Installer",
+      "bundledInSensorHost": false,
+      "componentRole": "Optional signed Windows kernel driver providing sandboxed MSR/SMBus/SuperIO/EC register access for LibreHardwareMonitorLib",
+      "version": "2.2.0.0",
+      "sizeBytes": 3410960,
+      "sha256": "1f519a22e47187f70a1379a48ca604981c4fcf694f4e65b734aaa74a9fba3032",
+      "authenticodeStatus": "Valid",
+      "authenticodeSigner": "E=admin@namazso.eu, CN=namazso.eu, O=namazso, L=Debrecen, C=HU",
+      "licenseSpdx": "GPL-2.0-or-later",
+      "licenseNotes": "GNU GPL v2.0 or later with explicit IOCTL/LGPL combination exception.",
+      "upstreamRepositoryUrl": "https://github.com/namazso/PawnIO",
+      "redistributionPolicy": "External user-installed prerequisite (install via winget or https://pawnio.eu/); never bundled inside NeonCat.SensorHost."
+    }
+  ],
+  "licenseComplianceObligations": [
+    {
+      "licenseSpdx": "MPL-2.0",
+      "components": [
+        "LibreHardwareMonitorLib@0.9.6",
+        "DiskInfoToolkit@1.1.2",
+        "RAMSPDToolkit-NDD@1.4.2",
+        "BlackSharp.Core@1.0.7"
+      ],
+      "obligation": "File-level weak copyleft: include MPL-2.0 license text, preserve copyright notices, and publish source for any modifications to MPL-2.0-covered files. Unmodified NuGet DLLs may be combined with proprietary/closed-source NeonCat assemblies in a Larger Work."
+    },
+    {
+      "licenseSpdx": "LGPL-2.1-or-later",
+      "components": [
+        "12 embedded PawnIO.Modules .bin resources inside LibreHardwareMonitorLib.dll"
+      ],
+      "obligation": "Include LGPL-2.1 license notice and link/offer for corresponding PawnIO.Modules source code (https://github.com/namazso/PawnIO.Modules); keep LibreHardwareMonitorLib.dll dynamically replaceable (non-static-linked) in NeonCat.SensorHost."
+    },
+    {
+      "licenseSpdx": "Apache-2.0",
+      "components": [
+        "HidSharp@2.6.4"
+      ],
+      "obligation": "Include Apache-2.0 license text and preserve copyright notice (James F. Bellinger)."
+    },
+    {
+      "licenseSpdx": "MIT",
+      "components": [
+        "PresentMon@1.9.2",
+        "System.Management@10.0.2",
+        "System.CodeDom@10.0.2",
+        "System.IO.Ports@10.0.3",
+        "runtime.native.System.IO.Ports@10.0.3",
+        "Mono.Posix.NETStandard@1.0.0",
+        "System.IO.FileSystem.AccessControl@5.0.0"
+      ],
+      "obligation": "Include MIT license texts and copyright notices in THIRD-PARTY-NOTICES."
+    },
+    {
+      "licenseSpdx": "GPL-2.0-or-later OR BSD-3-Clause",
+      "components": [
+        "DiskInfoToolkit.Resources.pci.ids.gz (2025.11.16)",
+        "DiskInfoToolkit.Resources.usb.ids.gz (2025.09.15)"
+      ],
+      "obligation": "Elect BSD-3-Clause license option and retain attribution notices for PCI ID Project and Linux USB IDs."
+    },
+    {
+      "licenseSpdx": "GPL-2.0-or-later (external prerequisite)",
+      "components": [
+        "PawnIO Kernel Driver (PawnIO_setup.exe 2.2.0.0)"
+      ],
+      "obligation": "Do not bundle inside NeonCat.SensorHost without full GPL-2.0 source offer; communicate via standard DeviceIoControl interface as an optional separately installed driver."
+    }
+  ]
+}
