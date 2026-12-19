@@ -293,12 +293,19 @@ public sealed class OfficialPresentMonProcessRunner : IPresentMonProcessRunner
             throw new InvalidOperationException("Failed to start PresentMon ETW helper process.");
         }
 
+        Win32JobObject? jobObject = Win32JobObject.TryCreateKillOnClose(out _);
+        if (jobObject is not null && !jobObject.TryAssignProcess(proc, out _))
+        {
+            jobObject.Dispose();
+            jobObject = null;
+        }
+
         proc.BeginOutputReadLine();
         proc.BeginErrorReadLine();
-        return new ProcessBackedPresentMonHandle(proc);
+        return new ProcessBackedPresentMonHandle(proc, jobObject);
     }
 
-    private sealed class ProcessBackedPresentMonHandle(Process process) : IPresentMonProcessHandle
+    private sealed class ProcessBackedPresentMonHandle(Process process, Win32JobObject? jobObject) : IPresentMonProcessHandle
     {
         private bool _disposed;
 
@@ -350,6 +357,7 @@ public sealed class OfficialPresentMonProcessRunner : IPresentMonProcessRunner
 
             _disposed = true;
             TerminateImmediately();
+            jobObject?.Dispose();
             process.Dispose();
         }
     }
@@ -365,9 +373,8 @@ public sealed class OfficialPresentMonProcessRunner : IPresentMonProcessRunner
 public sealed class PresentMonFpsProvider : ISensorProvider
 {
     public const string SessionNamePrefix = "NeonCatFps_";
+    public const long CrashRestartBackoffMs = 30_000;
     private const string ProviderSource = "NeonCat.SensorHost.PresentMonEtw";
-    private const long StaleWindowMs = 3000;
-    private const int RollingWindowCapacity = 240;
 
     private static readonly string[] SupportedMetrics =
     [
@@ -381,15 +388,21 @@ public sealed class PresentMonFpsProvider : ISensorProvider
     private readonly IInteractiveSessionFilter _sessionFilter;
     private readonly IPresentMonProcessRunner _processRunner;
     private readonly Func<long> _monotonicClockMs;
+    private readonly EtwFpsFrameAggregator _aggregator;
+    private readonly INativeEtwFpsBackend _nativeFallback;
+    private readonly bool _ownsNativeFallback;
     private readonly object _sync = new();
 
-    private readonly Queue<PresentMonFrameEvent> _recentFrames = new();
     private IPresentMonProcessHandle? _activeProcess;
     private bool _etwFpsAuthorized;
     private bool _instantlyDisabled;
     private bool _captureActive;
+    private bool _usingNativeFallback;
+    private bool _pendingCrashRestart;
+    private long _lastStartAttemptMs = long.MinValue;
     private int _activationCount;
     private int _orphanCleanupCount;
+    private int _crashRestartCount;
     private bool _disposed;
 
     // Parsed column indices from PresentMon CSV header
@@ -418,13 +431,29 @@ public sealed class PresentMonFpsProvider : ISensorProvider
         {
             lock (_sync)
             {
-                return _captureActive;
+                if (_usingNativeFallback)
+                {
+                    return _nativeFallback.IsCaptureActive;
+                }
+                return _captureActive && _activeProcess is { IsRunning: true };
+            }
+        }
+    }
+
+    public bool UsingNativeFallback
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _usingNativeFallback;
             }
         }
     }
 
     public int ActivationCount => Volatile.Read(ref _activationCount);
     public int OrphanCleanupCount => Volatile.Read(ref _orphanCleanupCount);
+    public int CrashRestartCount => Volatile.Read(ref _crashRestartCount);
 
     public bool IsAvailable
     {
@@ -432,7 +461,12 @@ public sealed class PresentMonFpsProvider : ISensorProvider
         {
             lock (_sync)
             {
-                return _etwFpsAuthorized && !_instantlyDisabled && _processRunner.IsBinaryAvailable(_presentMonExecutablePath);
+                if (!_etwFpsAuthorized || _instantlyDisabled)
+                {
+                    return false;
+                }
+
+                return _processRunner.IsBinaryAvailable(_presentMonExecutablePath) || _nativeFallback.IsAvailable;
             }
         }
     }
@@ -453,9 +487,9 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                 }
                 if (!_processRunner.IsBinaryAvailable(_presentMonExecutablePath))
                 {
-                    return "PRESENTMON_BINARY_NOT_FOUND";
+                    return _nativeFallback.StatusCode;
                 }
-                return _captureActive ? "OK" : "STANDBY";
+                return _captureActive && _activeProcess is { IsRunning: true } ? "OK" : "STANDBY";
             }
         }
     }
@@ -467,7 +501,10 @@ public sealed class PresentMonFpsProvider : ISensorProvider
         IInteractiveSessionFilter? sessionFilter = null,
         IPresentMonProcessRunner? processRunner = null,
         Func<long>? monotonicClockMs = null,
-        int? hostProcessId = null)
+        int? hostProcessId = null,
+        INativeEtwFpsBackend? nativeEtwFallback = null,
+        Func<uint, ulong>? processStartKeyResolver = null,
+        Func<uint?>? foregroundPidResolver = null)
     {
         int pid = hostProcessId ?? Environment.ProcessId;
         EtwSessionName = $"{SessionNamePrefix}{pid}";
@@ -478,11 +515,34 @@ public sealed class PresentMonFpsProvider : ISensorProvider
         _sessionFilter = sessionFilter ?? new WindowsInteractiveSessionFilter();
         _processRunner = processRunner ?? new OfficialPresentMonProcessRunner();
         _monotonicClockMs = monotonicClockMs ?? (() => Environment.TickCount64);
+        _aggregator = new EtwFpsFrameAggregator(
+            windowMs: EtwFpsFrameAggregator.DefaultWindowMs,
+            perPidCapacity: EtwFpsFrameAggregator.DefaultPerPidCapacity,
+            processStartKeyResolver: processStartKeyResolver ?? ResolveProcessCreationTime,
+            foregroundPidResolver: foregroundPidResolver);
+
+        if (nativeEtwFallback is not null)
+        {
+            _nativeFallback = nativeEtwFallback;
+            _ownsNativeFallback = false;
+        }
+        else
+        {
+            _nativeFallback = new NativeEtwFpsProvider(
+                etwFpsAuthorized: etwFpsAuthorized,
+                etwController: _etwController,
+                sessionFilter: _sessionFilter,
+                monotonicClockMs: _monotonicClockMs,
+                foregroundPidResolver: foregroundPidResolver,
+                hostProcessId: pid);
+            _ownsNativeFallback = true;
+        }
     }
 
     /// <summary>
     /// Starts ETW capture ONLY if EtwFpsAuthorized is explicitly enabled and not instantly disabled.
-    /// Cleans up orphan NeonCatFps_* ETW sessions before starting.
+    /// Uses PresentMon.exe when available (with crash auto-restart + 30s backoff) and seamlessly falls back
+    /// to NativeEtwFpsProvider when PresentMon.exe is absent.
     /// </summary>
     public bool TryEnsureCaptureStarted()
     {
@@ -490,33 +550,91 @@ public sealed class PresentMonFpsProvider : ISensorProvider
 
         lock (_sync)
         {
-            if (!_etwFpsAuthorized || _instantlyDisabled)
-            {
-                return false;
-            }
+            return TryEnsureCaptureStartedLocked(_monotonicClockMs());
+        }
+    }
 
-            if (_captureActive && _activeProcess is { IsRunning: true })
+    private bool TryEnsureCaptureStartedLocked(long nowMs)
+    {
+        if (!_etwFpsAuthorized || _instantlyDisabled)
+        {
+            return false;
+        }
+
+        if (!_processRunner.IsBinaryAvailable(_presentMonExecutablePath))
+        {
+            _usingNativeFallback = true;
+            if (_nativeFallback.IsCaptureActive)
             {
+                _captureActive = true;
                 return true;
             }
 
-            if (!_processRunner.IsBinaryAvailable(_presentMonExecutablePath))
+            if (_nativeFallback.TryEnsureCaptureStarted())
             {
-                return false;
+                _captureActive = true;
+                Interlocked.Increment(ref _activationCount);
+                return true;
             }
 
-            // Clean up any orphaned sessions before starting a fresh session.
-            _etwController.CleanupOrphanSessions(SessionNamePrefix, ExtractPidFromSessionName());
-            Interlocked.Increment(ref _orphanCleanupCount);
+            _captureActive = false;
+            return false;
+        }
 
-            _activeProcess?.Dispose();
+        _usingNativeFallback = false;
+
+        if (_captureActive && _activeProcess is { IsRunning: true })
+        {
+            return true;
+        }
+
+        if (_activeProcess is not null && !_activeProcess.IsRunning)
+        {
+            _pendingCrashRestart = true;
+            _captureActive = false;
+            try
+            {
+                _activeProcess.Dispose();
+            }
+            finally
+            {
+                _activeProcess = null;
+            }
+            _etwController.TryStopSession(EtwSessionName);
+        }
+
+        if (_lastStartAttemptMs != long.MinValue &&
+            nowMs - _lastStartAttemptMs < CrashRestartBackoffMs)
+        {
+            return false;
+        }
+
+        _lastStartAttemptMs = nowMs;
+
+        // Clean up any orphaned sessions before starting a fresh session.
+        _etwController.CleanupOrphanSessions(SessionNamePrefix, ExtractPidFromSessionName());
+        Interlocked.Increment(ref _orphanCleanupCount);
+
+        try
+        {
             _activeProcess = _processRunner.StartCapture(
                 _presentMonExecutablePath,
                 EtwSessionName,
                 OnPresentMonCsvLine);
             _captureActive = true;
             Interlocked.Increment(ref _activationCount);
+            if (_pendingCrashRestart)
+            {
+                _pendingCrashRestart = false;
+                Interlocked.Increment(ref _crashRestartCount);
+            }
             return true;
+        }
+        catch
+        {
+            _activeProcess = null;
+            _captureActive = false;
+            return false;
         }
     }
 
@@ -531,6 +649,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
             _instantlyDisabled = true;
             _etwFpsAuthorized = false;
             StopCaptureLocked();
+            _nativeFallback.DisableImmediately();
         }
     }
 
@@ -545,11 +664,12 @@ public sealed class PresentMonFpsProvider : ISensorProvider
     public void EnterIdleSleep()
     {
         StopCapture();
+        _nativeFallback.EnterIdleSleep();
     }
 
     public void WakeFromIdle()
     {
-        // Lazily starts only on explicit authorized Subscribe.
+        _nativeFallback.WakeFromIdle();
     }
 
     public ProviderSampleSnapshot ReadSamples(IReadOnlyCollection<string> requestedMetricIds, long monotonicTimestampMs)
@@ -564,24 +684,41 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                 return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.PermissionDenied, reason);
             }
 
-            if (!_captureActive && !TryEnsureCaptureStarted())
+            if (!_processRunner.IsBinaryAvailable(_presentMonExecutablePath))
             {
-                return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.Unavailable, "PRESENTMON_BINARY_NOT_FOUND");
+                if (!_usingNativeFallback)
+                {
+                    StopCaptureLocked();
+                    _usingNativeFallback = true;
+                }
+
+                if (!_nativeFallback.IsCaptureActive)
+                {
+                    TryEnsureCaptureStartedLocked(monotonicTimestampMs);
+                }
+
+                return _nativeFallback.ReadSamples(requestedMetricIds, monotonicTimestampMs);
             }
 
-            PruneStaleFramesLocked(monotonicTimestampMs);
+            // Detect helper process crash (!IsRunning) and trigger backoff-protected auto-restart.
+            if (!_captureActive || _activeProcess is null || !_activeProcess.IsRunning)
+            {
+                bool restarted = TryEnsureCaptureStartedLocked(monotonicTimestampMs);
+                if (!restarted)
+                {
+                    return BuildUnavailableSnapshot(
+                        requestedMetricIds,
+                        monotonicTimestampMs,
+                        MetricAvailability.Unavailable,
+                        "PRESENTMON_CRASH_RESTART_BACKOFF");
+                }
+            }
 
-            if (_recentFrames.Count == 0)
+            AggregatedFpsMetrics? metrics = _aggregator.TryComputeMetrics(monotonicTimestampMs);
+            if (metrics is null)
             {
                 return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.Unavailable, "NO_ACTIVE_INTERACTIVE_GAME_PRESENT");
             }
-
-            double[] frameTimes = _recentFrames.Select(f => f.FrameTimeMs).ToArray();
-            Array.Sort(frameTimes);
-            double avgFrameTime = frameTimes.Average();
-            double fps = avgFrameTime > 0.001 ? 1000.0 / avgFrameTime : 0.0;
-            int p99Index = Math.Clamp((int)Math.Ceiling(frameTimes.Length * 0.99) - 1, 0, frameTimes.Length - 1);
-            double p99FrameTime = frameTimes[p99Index];
 
             // Anonymized device descriptor: never emits executable path, command line, or window title.
             DeviceDescriptor anonGameDevice = new(
@@ -608,7 +745,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                         MetricId: SensorMetricCatalog.GameFps,
                         DeviceId: "game:foreground",
                         Source: ProviderSource,
-                        Value: Math.Round(fps, 1),
+                        Value: Math.Round(metrics.Fps, 1),
                         Unit: "fps",
                         Quality: SampleQuality.Good,
                         Availability: MetricAvailability.Available,
@@ -618,7 +755,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                         MetricId: SensorMetricCatalog.GameFrameTimeMs,
                         DeviceId: "game:foreground",
                         Source: ProviderSource,
-                        Value: Math.Round(avgFrameTime, 2),
+                        Value: Math.Round(metrics.AverageFrameTimeMs, 2),
                         Unit: "ms",
                         Quality: SampleQuality.Good,
                         Availability: MetricAvailability.Available,
@@ -628,7 +765,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                         MetricId: SensorMetricCatalog.GameFrameTimeP99Ms,
                         DeviceId: "game:foreground",
                         Source: ProviderSource,
-                        Value: Math.Round(p99FrameTime, 2),
+                        Value: Math.Round(metrics.P99FrameTimeMs, 2),
                         Unit: "ms",
                         Quality: SampleQuality.Good,
                         Availability: MetricAvailability.Available,
@@ -729,20 +866,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
             }
 
             long nowMs = _monotonicClockMs();
-            _recentFrames.Enqueue(new PresentMonFrameEvent(pid, msBetweenPresents, nowMs));
-            while (_recentFrames.Count > RollingWindowCapacity)
-            {
-                _recentFrames.Dequeue();
-            }
-            PruneStaleFramesLocked(nowMs);
-        }
-    }
-
-    private void PruneStaleFramesLocked(long nowMs)
-    {
-        while (_recentFrames.Count > 0 && nowMs - _recentFrames.Peek().MonotonicTimestampMs > StaleWindowMs)
-        {
-            _recentFrames.Dequeue();
+            _aggregator.RecordFrameTime(pid, msBetweenPresents, nowMs);
         }
     }
 
@@ -750,7 +874,14 @@ public sealed class PresentMonFpsProvider : ISensorProvider
     {
         bool wasActive = _captureActive || _activeProcess is not null;
         _captureActive = false;
-        _recentFrames.Clear();
+        _pendingCrashRestart = false;
+        _aggregator.Clear();
+
+        if (_usingNativeFallback)
+        {
+            _usingNativeFallback = false;
+            _nativeFallback.StopCapture();
+        }
 
         if (_activeProcess is not null)
         {
@@ -769,6 +900,29 @@ public sealed class PresentMonFpsProvider : ISensorProvider
         {
             _etwController.TryStopSession(EtwSessionName);
             Interlocked.Increment(ref _orphanCleanupCount);
+        }
+    }
+
+    private static ulong ResolveProcessCreationTime(uint pid)
+    {
+        nint hProc = Win32PipeInterop.OpenProcess(
+            Win32PipeInterop.ProcessQueryLimitedInformation,
+            bInheritHandle: false,
+            dwProcessId: pid);
+        if (hProc == nint.Zero)
+        {
+            return 0UL;
+        }
+
+        try
+        {
+            return Win32PipeInterop.GetProcessTimes(hProc, out Win32PipeInterop.FileTime ct, out _, out _, out _)
+                ? ct.ToUInt64()
+                : 0UL;
+        }
+        finally
+        {
+            Win32PipeInterop.CloseHandle(hProc);
         }
     }
 
@@ -815,6 +969,10 @@ public sealed class PresentMonFpsProvider : ISensorProvider
         lock (_sync)
         {
             StopCaptureLocked();
+            if (_ownsNativeFallback)
+            {
+                _nativeFallback.Dispose();
+            }
         }
     }
 }

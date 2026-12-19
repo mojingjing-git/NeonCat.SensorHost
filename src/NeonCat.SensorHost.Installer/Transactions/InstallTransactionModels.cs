@@ -80,7 +80,8 @@ public sealed record CurrentReleaseRecord(
     string VersionDirectory,
     string CommittedAtUtc,
     IReadOnlyList<ManifestFileEntry> Files,
-    bool EnableEtwFps = false);
+    bool EnableEtwFps = false,
+    ServiceAccountMode AccountMode = ServiceAccountMode.RestrictedLocalService);
 
 public sealed record ServiceRegistrationRecord(
     string ServiceName,

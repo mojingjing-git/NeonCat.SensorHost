@@ -140,6 +140,166 @@ public sealed class InstallerTransactionTests
         Assert.NotNull(record);
         Assert.Equal("1.0.0", record!.Version);
         Assert.False(record.EnableEtwFps);
+        Assert.Equal(ServiceAccountMode.RestrictedLocalService, record.AccountMode);
+    }
+
+    [Fact]
+    public void ScmRegistrationHelper_UsesAutoStartDelayed_AndExplicitNonNullLocalSystemParameters()
+    {
+        Assert.Equal(Win32InstallerInterop.ServiceAutoStart, ScmServiceRegistrationHelper.DefaultServiceStartType);
+        Assert.True(ScmServiceRegistrationHelper.DefaultDelayedAutoStart);
+
+        (string sysAccount, string sysPassword, uint sysSidType) =
+            ScmServiceRegistrationHelper.ResolveScmAccountParameters(ServiceAccountMode.LocalSystemWithServiceSid);
+        Assert.Equal("LocalSystem", sysAccount);
+        Assert.Equal(string.Empty, sysPassword);
+        Assert.Equal(Win32InstallerInterop.ServiceSidTypeUnrestricted, sysSidType);
+
+        (string localSvcAccount, string localSvcPassword, uint localSvcSidType) =
+            ScmServiceRegistrationHelper.ResolveScmAccountParameters(ServiceAccountMode.RestrictedLocalService);
+        Assert.Equal(@"NT AUTHORITY\LocalService", localSvcAccount);
+        Assert.Equal(string.Empty, localSvcPassword);
+        Assert.Equal(Win32InstallerInterop.ServiceSidTypeRestricted, localSvcSidType);
+    }
+
+    [Fact]
+    public void LocalSystemAccountMode_PersistsAcrossBareEnable_AndRestoresOnRollback()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.AccountPersist.{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            byte[] spki = trusted.ExportSubjectPublicKeyInfo();
+            string installRoot = Path.Combine(workspace, "root");
+            string serviceConfigPath = Path.Combine(installRoot, "state", "service-config.json");
+            FileBackedServiceAdapter adapter = new(serviceConfigPath);
+
+            // Verify CLI --enable parses AccountMode as null (never downgrading persisted LocalSystem)
+            Assert.True(InstallerProgram.TryParseCliArguments(["--enable"], out InstallerProgram.ParsedCliOptions? bareEnable, out string? parseErr));
+            Assert.Null(parseErr);
+            Assert.Null(bareEnable!.AccountMode);
+
+            // 1. Install with LocalSystem
+            string srcV1 = Path.Combine(workspace, "src-v1");
+            SignedManifestEnvelope envV1 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV1, "1.0.0", 100, trusted, "trusted");
+            InstallTransactionManager installMgr = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: adapter,
+                serviceAccountMode: ServiceAccountMode.LocalSystemWithServiceSid);
+
+            InstallExecutionResult resV1 = installMgr.ExecuteSignedInstall(srcV1, envV1, _ => new HealthCheckOutcome(true, "ok"));
+            Assert.True(resV1.Succeeded);
+            Assert.Equal(ServiceAccountMode.LocalSystemWithServiceSid, installMgr.ReadCurrentRelease()!.AccountMode);
+            Assert.Equal("LocalSystem", installMgr.ReadServiceRegistration()!.ServiceAccount);
+
+            // 2. Bare --enable (serviceAccountMode == null) preserves LocalSystem
+            InstallTransactionManager bareEnableMgr = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: adapter,
+                serviceAccountMode: null);
+            LifecycleActionResult reenableRes = bareEnableMgr.ReenableSensorHost();
+            Assert.True(reenableRes.Succeeded);
+            Assert.Equal(ServiceAccountMode.LocalSystemWithServiceSid, bareEnableMgr.ReadCurrentRelease()!.AccountMode);
+            Assert.Equal("LocalSystem", bareEnableMgr.ReadServiceRegistration()!.ServiceAccount);
+
+            // 3. Failing upgrade with RestrictedLocalService rolls back and restores LocalSystem
+            string srcV2 = Path.Combine(workspace, "src-v2");
+            SignedManifestEnvelope envV2 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV2, "2.0.0", 200, trusted, "trusted");
+            InstallTransactionManager failingUpgrade = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: adapter,
+                serviceAccountMode: ServiceAccountMode.RestrictedLocalService);
+            InstallExecutionResult rbRes = failingUpgrade.ExecuteSignedInstall(srcV2, envV2, _ => new HealthCheckOutcome(false, "failed"));
+            Assert.False(rbRes.Succeeded);
+            Assert.True(rbRes.RolledBack);
+            Assert.Equal("LocalSystem", failingUpgrade.ReadServiceRegistration()!.ServiceAccount);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void InstallerCli_SignAndVerifyManifest_RoundTrips_AndRejectsTamperedPayload()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.SignVerify.{Guid.NewGuid():N}");
+        string sourceDir = Path.Combine(workspace, "SensorHost");
+        Directory.CreateDirectory(sourceDir);
+
+        try
+        {
+            File.WriteAllText(Path.Combine(sourceDir, "NeonCat.SensorHost.exe"), "payload-exe");
+            Directory.CreateDirectory(Path.Combine(sourceDir, "sub"));
+            File.WriteAllText(Path.Combine(sourceDir, "sub", "data.bin"), "payload-sub");
+
+            using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            string keyPemPath = Path.Combine(workspace, "test-key.pem");
+            File.WriteAllText(keyPemPath, key.ExportPkcs8PrivateKeyPem());
+            byte[] spki = key.ExportSubjectPublicKeyInfo();
+
+            string outManifest = Path.Combine(workspace, "manifest.signed.json");
+
+            Assert.True(InstallerProgram.TryParseCliArguments(
+                ["--sign-manifest", "--source", sourceDir, "--key", keyPemPath, "--out", outManifest, "--version", "0.1.0", "--monotonic", "2026121905"],
+                out InstallerProgram.ParsedCliOptions? signOpts,
+                out string? signErr));
+            Assert.Null(signErr);
+            Assert.True(signOpts!.DoSignManifest);
+            Assert.Equal(2026121905L, signOpts.MonotonicVersion);
+            Assert.Equal(0, InstallerProgram.ExecuteSignManifest(signOpts));
+            Assert.True(File.Exists(outManifest));
+
+            Assert.True(InstallerProgram.TryParseCliArguments(
+                ["--verify-manifest", "--manifest", outManifest, "--source", sourceDir],
+                out InstallerProgram.ParsedCliOptions? verifyOpts,
+                out string? verifyErr));
+            Assert.Null(verifyErr);
+            Assert.Equal(0, InstallerProgram.ExecuteVerifyManifest(verifyOpts!, spki));
+
+            // Signature-only verification without --source also succeeds
+            Assert.True(InstallerProgram.TryParseCliArguments(
+                ["--verify-manifest", "--manifest", outManifest],
+                out InstallerProgram.ParsedCliOptions? verifySigOnly,
+                out string? sigOnlyErr));
+            Assert.Null(sigOnlyErr);
+            Assert.Equal(0, InstallerProgram.ExecuteVerifyManifest(verifySigOnly!, spki));
+
+            // Wrong trust anchor rejects signature
+            using ECDsa wrongKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            Assert.NotEqual(0, InstallerProgram.ExecuteVerifyManifest(verifyOpts!, wrongKey.ExportSubjectPublicKeyInfo()));
+
+            // Tampering any payload file causes --verify-manifest --source to fail
+            File.WriteAllText(Path.Combine(sourceDir, "sub", "data.bin"), "tampered-sub");
+            Assert.NotEqual(0, InstallerProgram.ExecuteVerifyManifest(verifyOpts!, spki));
+
+            // If local machine release key exists, confirm it matches EmbeddedReleaseTrustAnchor
+            string localReleaseKey = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "NeonCat", "ReleaseKeys", "sensorhost-p256.pem");
+            if (File.Exists(localReleaseKey))
+            {
+                using ECDsa releaseKey = SignedManifestCrypto.LoadSigningKeyFromPemFile(localReleaseKey);
+                Assert.Equal(
+                    EmbeddedReleaseTrustAnchor.DefaultPublicKeySpkiBase64,
+                    Convert.ToBase64String(releaseKey.ExportSubjectPublicKeyInfo()));
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
     }
 
     [Fact]

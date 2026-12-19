@@ -107,6 +107,8 @@ public static unsafe class ScmServiceRegistrationHelper
     public const string DefaultUninstallKeyName = "NeonCat.SensorHost";
     public const string DefaultServiceDescription =
         "Independent open-source read-only hardware sensor and optional ETW FPS telemetry host for NeonCat.OpenSensors.v1.";
+    public const uint DefaultServiceStartType = Win32InstallerInterop.ServiceAutoStart;
+    public const bool DefaultDelayedAutoStart = true;
 
     public static string GetDefaultProgramFilesInstallRoot() =>
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "NeonCat.SensorHost");
@@ -142,6 +144,17 @@ public static unsafe class ScmServiceRegistrationHelper
             ServiceAccountMode.LocalSystemWithServiceSid => ("LocalSystem", Win32InstallerInterop.ServiceSidTypeUnrestricted),
             _ => throw new ArgumentOutOfRangeException(nameof(mode))
         };
+
+    /// <summary>
+    /// Resolves explicit non-null lpServiceStartName and empty lpPassword for CreateServiceW and ChangeServiceConfigW.
+    /// Passing explicit "LocalSystem" with "" ensures ChangeServiceConfigW switches an existing service back to LocalSystem
+    /// instead of treating null as "leave existing account unchanged".
+    /// </summary>
+    public static (string ServiceStartName, string Password, uint ServiceSidType) ResolveScmAccountParameters(ServiceAccountMode mode)
+    {
+        (string accountName, uint sidType) = ResolveAccountConfiguration(mode);
+        return (accountName, string.Empty, sidType);
+    }
 
     public static AddRemoveProgramsEntry BuildAddRemoveProgramsEntry(
         string installRoot,
@@ -402,8 +415,7 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
         bool enableEtwFps)
     {
         string quotedCmd = ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine(versionDirectory, enableEtwFps);
-        (string accountName, uint sidType) = ScmServiceRegistrationHelper.ResolveAccountConfiguration(accountMode);
-        string? scmAccountParam = accountMode == ServiceAccountMode.LocalSystemWithServiceSid ? null : accountName;
+        (string scmAccountName, string scmPassword, uint sidType) = ScmServiceRegistrationHelper.ResolveScmAccountParameters(accountMode);
 
         nint scm = Win32InstallerInterop.OpenSCManager(null, null, Win32InstallerInterop.ScManagerAllAccess);
         if (scm == nint.Zero)
@@ -422,14 +434,14 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
                     displayName,
                     Win32InstallerInterop.ServiceAllAccess,
                     Win32InstallerInterop.ServiceWin32OwnProcess,
-                    Win32InstallerInterop.ServiceDemandStart,
+                    ScmServiceRegistrationHelper.DefaultServiceStartType,
                     Win32InstallerInterop.ServiceErrorNormal,
                     quotedCmd,
                     null,
                     nint.Zero,
                     null,
-                    scmAccountParam,
-                    null);
+                    scmAccountName,
+                    scmPassword);
 
                 if (svc == nint.Zero)
                 {
@@ -441,14 +453,14 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
                 if (!Win32InstallerInterop.ChangeServiceConfig(
                         svc,
                         Win32InstallerInterop.ServiceWin32OwnProcess,
-                        Win32InstallerInterop.ServiceDemandStart,
+                        ScmServiceRegistrationHelper.DefaultServiceStartType,
                         Win32InstallerInterop.ServiceErrorNormal,
                         quotedCmd,
                         null,
                         nint.Zero,
                         null,
-                        scmAccountParam,
-                        null,
+                        scmAccountName,
+                        scmPassword,
                         displayName))
                 {
                     int err = Marshal.GetLastPInvokeError();
@@ -459,6 +471,18 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
 
             try
             {
+                Win32InstallerInterop.ServiceDelayedAutoStartInfo delayedInfo = new()
+                {
+                    DelayedAutostart = ScmServiceRegistrationHelper.DefaultDelayedAutoStart ? 1 : 0
+                };
+                if (!Win32InstallerInterop.ChangeServiceConfig2(
+                        svc,
+                        Win32InstallerInterop.ServiceConfigDelayedAutoStartInfo,
+                        (nint)(&delayedInfo)))
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), "ChangeServiceConfig2W(SERVICE_CONFIG_DELAYED_AUTO_START_INFO) failed.");
+                }
+
                 Win32InstallerInterop.ServiceSidInfo sidInfo = new() { ServiceSidType = sidType };
                 Win32InstallerInterop.ChangeServiceConfig2(svc, Win32InstallerInterop.ServiceConfigServiceSidInfo, (nint)(&sidInfo));
 
@@ -509,7 +533,7 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
             ActiveVersion: version,
             ActiveMonotonicVersion: monotonicVersion,
             QuotedBinaryCommandLine: quotedCmd,
-            ServiceAccount: accountName,
+            ServiceAccount: scmAccountName,
             ServiceSidType: sidType,
             ScmDaclHardened: true,
             LifecycleState: SensorHostInstallLifecycleState.Active,

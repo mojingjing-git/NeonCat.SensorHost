@@ -334,6 +334,61 @@ public sealed class PipeSecurityAndProtocolTests
         Assert.Contains("<redacted-sid>", redacted);
     }
 
+    [Fact]
+    public async Task HardenedServer_ServesConcurrentClients_AndCapsObservedClientsAt64()
+    {
+        string pipeName = $"NeonCat.Test.Concurrent.{Guid.NewGuid():N}";
+        SensorHostConfiguration config = new()
+        {
+            PipeName = pipeName,
+            HostIdentityMode = "TestConcurrentHost",
+            AuthorizedCapabilities = [SensorCapabilityKind.BaselineUserMode],
+            RequireIdentificationSqos = true,
+            MaxPipeInstances = 4
+        };
+
+        await using HardenedSensorPipeServer server = new(config);
+        server.Start();
+
+        // 1. Hold Client 1 open while Client 2 connects and completes a request concurrently
+        (SafePipeHandle? h1, int err1) = SecurePipeFactory.TryConnectHardenedClient(pipeName);
+        Assert.Equal(Win32PipeInterop.ErrorSuccess, err1);
+        using (NamedPipeClientStream client1 = new(PipeDirection.InOut, isAsync: true, isConnected: true, safePipeHandle: h1!))
+        {
+            SensorPipeResponse hello1 = await SendRequestAsync(client1, new SensorPipeRequest(
+                SensorProtocolConstants.ProtocolMajor, SensorProtocolConstants.ProtocolMinor, "c1-hello-1", SensorPipeOperation.Hello));
+            Assert.True(hello1.Ok);
+
+            (SafePipeHandle? h2, int err2) = SecurePipeFactory.TryConnectHardenedClient(pipeName);
+            Assert.Equal(Win32PipeInterop.ErrorSuccess, err2);
+            using (NamedPipeClientStream client2 = new(PipeDirection.InOut, isAsync: true, isConnected: true, safePipeHandle: h2!))
+            {
+                SensorPipeResponse hello2 = await SendRequestAsync(client2, new SensorPipeRequest(
+                    SensorProtocolConstants.ProtocolMajor, SensorProtocolConstants.ProtocolMinor, "c2-hello", SensorPipeOperation.Hello));
+                Assert.True(hello2.Ok);
+            }
+
+            // Client 1 is still alive and serving frames after Client 2 finished
+            SensorPipeResponse diag1 = await SendRequestAsync(client1, new SensorPipeRequest(
+                SensorProtocolConstants.ProtocolMajor, SensorProtocolConstants.ProtocolMinor, "c1-diag", SensorPipeOperation.GetDiagnostics));
+            Assert.True(diag1.Ok);
+        }
+
+        // 2. Exceed 64 connections -> observed client ring queue stays strictly bounded at MaxObservedClients (64)
+        for (int i = 0; i < 70; i++)
+        {
+            (SafePipeHandle? h, int err) = SecurePipeFactory.TryConnectHardenedClient(pipeName);
+            Assert.Equal(Win32PipeInterop.ErrorSuccess, err);
+            using NamedPipeClientStream c = new(PipeDirection.InOut, isAsync: true, isConnected: true, safePipeHandle: h!);
+            SensorPipeResponse r = await SendRequestAsync(c, new SensorPipeRequest(
+                SensorProtocolConstants.ProtocolMajor, SensorProtocolConstants.ProtocolMinor, $"ring-{i}", SensorPipeOperation.Hello));
+            Assert.True(r.Ok);
+        }
+
+        IReadOnlyList<ClientPipeIdentity> observed = server.GetObservedClients();
+        Assert.Equal(HardenedSensorPipeServer.MaxObservedClients, observed.Count);
+    }
+
     private static async Task<SensorPipeResponse> SendRequestAsync(Stream stream, SensorPipeRequest req)
     {
         await LengthPrefixedFrameCodec.WriteFrameAsync(stream, req, SensorProtocolJsonContext.Default.SensorPipeRequest, CancellationToken.None);

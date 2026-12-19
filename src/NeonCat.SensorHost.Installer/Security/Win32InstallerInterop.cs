@@ -79,6 +79,7 @@ public static unsafe partial class Win32InstallerInterop
     public const uint ServiceErrorNormal = 0x00000001;
     public const uint ServiceNoChange = 0xFFFFFFFF;
     public const uint ServiceConfigDescription = 1;
+    public const uint ServiceConfigDelayedAutoStartInfo = 3;
     public const uint ServiceConfigServiceSidInfo = 5;
     public const uint ServiceSidTypeUnrestricted = 1;
     public const uint ServiceSidTypeRestricted = 3;
@@ -168,6 +169,12 @@ public static unsafe partial class Win32InstallerInterop
     public struct ServiceDescription
     {
         public nint Description;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ServiceDelayedAutoStartInfo
+    {
+        public int DelayedAutostart;
     }
 
     // kernel32.dll

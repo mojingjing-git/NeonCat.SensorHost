@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using NeonCat.Contracts;
@@ -31,9 +32,14 @@ internal sealed partial class SensorHostCliJsonContext : JsonSerializerContext
 public static class Program
 {
     private const string HostVersion = "0.1.0";
+    private const long MaxCrashLogBytes = 512 * 1024;
+    private static readonly Lock CrashLogLock = new();
+    private static int _crashHandlersInstalled;
 
     public static async Task<int> Main(string[] args)
     {
+        InstallCrashHandlers();
+
         if (args.Length == 0 || args.Any(a => a is "-h" or "--help" or "/?"))
         {
             PrintUsage();
@@ -242,6 +248,111 @@ public static class Program
         {
             return false;
         }
+    }
+
+    private static void InstallCrashHandlers()
+    {
+        if (Interlocked.Exchange(ref _crashHandlersInstalled, 1) != 0)
+        {
+            return;
+        }
+
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            string detail = (args.ExceptionObject as Exception)?.ToString()
+                ?? args.ExceptionObject?.ToString()
+                ?? "(unknown unhandled exception)";
+            WriteCrashLog("AppDomain.UnhandledException", detail, args.IsTerminating);
+        };
+
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            WriteCrashLog("TaskScheduler.UnobservedTaskException", args.Exception.ToString(), isTerminating: false);
+            args.SetObserved();
+        };
+    }
+
+    internal static string? WriteCrashLog(
+        string source,
+        string detail,
+        bool isTerminating,
+        string? logDirectoryOverride = null)
+    {
+        try
+        {
+            lock (CrashLogLock)
+            {
+                string logDir = !string.IsNullOrWhiteSpace(logDirectoryOverride)
+                    ? logDirectoryOverride
+                    : ResolveCrashLogDirectory();
+                Directory.CreateDirectory(logDir);
+                string logPath = Path.Combine(logDir, "crash-sensorhost.log");
+                RotateCrashLogIfNeeded(logPath);
+
+                StringBuilder sb = new(1024);
+                sb.AppendLine("============================================================");
+                sb.Append("TimestampUtc : ").AppendLine(DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture));
+                sb.Append("Process      : NeonCat.SensorHost (PID ").Append(Environment.ProcessId).AppendLine(")");
+                sb.Append("Source       : ").AppendLine(source);
+                sb.Append("Terminating  : ").AppendLine(isTerminating ? "true" : "false");
+                sb.AppendLine(detail);
+                sb.AppendLine();
+
+                File.AppendAllText(logPath, sb.ToString(), Encoding.UTF8);
+                return logPath;
+            }
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void RotateCrashLogIfNeeded(string logPath)
+    {
+        try
+        {
+            FileInfo info = new(logPath);
+            if (!info.Exists || info.Length < MaxCrashLogBytes)
+            {
+                return;
+            }
+
+            string archivePath = logPath + ".1";
+            if (File.Exists(archivePath))
+            {
+                File.Delete(archivePath);
+            }
+            File.Move(logPath, archivePath, overwrite: true);
+        }
+        catch
+        {
+        }
+    }
+
+    private static string ResolveCrashLogDirectory()
+    {
+        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
+        if (!string.IsNullOrWhiteSpace(programData))
+        {
+            string candidate = Path.Combine(programData, "NeonCat", "SensorHost", "Logs");
+            try
+            {
+                Directory.CreateDirectory(candidate);
+                return candidate;
+            }
+            catch
+            {
+            }
+        }
+
+        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!string.IsNullOrWhiteSpace(localAppData))
+        {
+            return Path.Combine(localAppData, "NeonCat", "SensorHost", "Logs");
+        }
+
+        return Path.Combine(Path.GetTempPath(), "NeonCat.SensorHost.Logs");
     }
 
     private static void PrintUsage()

@@ -23,6 +23,8 @@ namespace NeonCat.SensorHost.Server;
 /// </summary>
 public sealed class HardenedSensorPipeServer : IAsyncDisposable
 {
+    public const int MaxObservedClients = 64;
+
     private readonly SensorHostConfiguration _config;
     private readonly LhmSensorProvider _lhmProvider;
     private readonly PresentMonFpsProvider _fpsProvider;
@@ -33,12 +35,13 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     private readonly PipeSecurityDescriptorHandle _securityDescriptor;
     private readonly SafePipeHandle _primaryPipeHandle;
     private readonly NamedPipeServerStream _primaryPipeStream;
+    private readonly List<(SafePipeHandle Handle, NamedPipeServerStream Stream)> _extraPipeInstances = [];
+    private readonly List<Task> _acceptLoopTasks = [];
     private readonly CancellationTokenSource _cts = new();
     private readonly long _startedTickMs;
     private readonly object _auditLock = new();
-    private readonly List<ClientPipeIdentity> _observedClients = [];
+    private readonly Queue<ClientPipeIdentity> _observedClients = new(MaxObservedClients);
 
-    private Task? _acceptLoopTask;
     private Task? _idleLoopTask;
     private long _sequenceId;
     private int _oversizedFrameRejections;
@@ -130,12 +133,37 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     public void Start()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
-        if (_acceptLoopTask is not null)
+        if (_acceptLoopTasks.Count > 0)
         {
             throw new InvalidOperationException("HardenedSensorPipeServer is already running.");
         }
 
-        _acceptLoopTask = Task.Run(() => AcceptLoopAsync(_cts.Token));
+        uint maxInstances = Math.Clamp(_config.MaxPipeInstances, 1u, 16u);
+        _acceptLoopTasks.Add(Task.Run(() => AcceptLoopAsync(_primaryPipeHandle, _primaryPipeStream, _cts.Token)));
+
+        for (uint i = 1; i < maxInstances; i++)
+        {
+            (SafePipeHandle? extraHandle, int err) = SecurePipeFactory.TryCreateServerPipe(
+                pipeName: _config.PipeName,
+                securityDescriptor: _securityDescriptor,
+                firstPipeInstance: false,
+                maxInstances: maxInstances);
+
+            if (extraHandle is null || err != Win32PipeInterop.ErrorSuccess)
+            {
+                extraHandle?.Dispose();
+                break;
+            }
+
+            NamedPipeServerStream extraStream = new(
+                PipeDirection.InOut,
+                isAsync: true,
+                isConnected: false,
+                safePipeHandle: extraHandle);
+            _extraPipeInstances.Add((extraHandle, extraStream));
+            _acceptLoopTasks.Add(Task.Run(() => AcceptLoopAsync(extraHandle, extraStream, _cts.Token)));
+        }
+
         _idleLoopTask = Task.Run(() => IdleMonitorLoopAsync(_cts.Token));
     }
 
@@ -181,13 +209,16 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         }
     }
 
-    private async Task AcceptLoopAsync(CancellationToken ct)
+    private async Task AcceptLoopAsync(
+        SafePipeHandle serverPipeHandle,
+        NamedPipeServerStream pipeStream,
+        CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             try
             {
-                await _primaryPipeStream.WaitForConnectionAsync(ct).ConfigureAwait(false);
+                await pipeStream.WaitForConnectionAsync(ct).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -197,18 +228,26 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             {
                 break;
             }
+            catch (IOException)
+            {
+                if (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+                continue;
+            }
 
             try
             {
-                await HandleClientSessionAsync(_primaryPipeHandle, _primaryPipeStream, ct).ConfigureAwait(false);
+                await HandleClientSessionAsync(serverPipeHandle, pipeStream, ct).ConfigureAwait(false);
             }
             finally
             {
-                if (_primaryPipeStream.IsConnected)
+                if (pipeStream.IsConnected)
                 {
                     try
                     {
-                        _primaryPipeStream.Disconnect();
+                        pipeStream.Disconnect();
                     }
                     catch (IOException)
                     {
@@ -395,7 +434,11 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
 
         lock (_auditLock)
         {
-            _observedClients.Add(identity);
+            while (_observedClients.Count >= MaxObservedClients)
+            {
+                _observedClients.Dequeue();
+            }
+            _observedClients.Enqueue(identity);
         }
 
         // Enforce SQOS anti-impersonation (SecurityAnonymous=0 or SecurityIdentification=1)
@@ -726,17 +769,26 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         _disposed = true;
         await _cts.CancelAsync().ConfigureAwait(false);
         await _primaryPipeStream.DisposeAsync().ConfigureAwait(false);
+        foreach ((_, NamedPipeServerStream extraStream) in _extraPipeInstances)
+        {
+            await extraStream.DisposeAsync().ConfigureAwait(false);
+        }
+        _extraPipeInstances.Clear();
 
-        if (_acceptLoopTask is not null)
+        foreach (Task acceptTask in _acceptLoopTasks)
         {
             try
             {
-                await _acceptLoopTask.ConfigureAwait(false);
+                await acceptTask.ConfigureAwait(false);
             }
             catch (OperationCanceledException)
             {
             }
+            catch (ObjectDisposedException)
+            {
+            }
         }
+        _acceptLoopTasks.Clear();
 
         if (_idleLoopTask is not null)
         {

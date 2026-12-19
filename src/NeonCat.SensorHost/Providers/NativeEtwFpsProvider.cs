@@ -1,0 +1,1281 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using NeonCat.Contracts;
+using NeonCat.SensorHost.Security;
+
+namespace NeonCat.SensorHost.Providers;
+
+/// <summary>
+/// Computed FPS and frame-time summary for the selected interactive foreground render process.
+/// </summary>
+public sealed record AggregatedFpsMetrics(
+    uint SelectedProcessId,
+    double Fps,
+    double AverageFrameTimeMs,
+    double P99FrameTimeMs,
+    int SampleCount,
+    bool UsedTrimmedMean);
+
+/// <summary>
+/// Per-PID frame-time aggregator implementing:
+/// - Independent per-PID buckets (never mixing two processes' frame intervals)
+/// - Anti-PID-reuse verification via process creation timestamp
+/// - 2-second rolling window pruning
+/// - Sticky focus PID arbitration (1.1x foreground/stale, 1.2x warmup, 2.0x steady-locked)
+/// - 6-sample trimmed mean (dropping 1 min + 1 max when sample count >= 6; direct mean when < 6) + P99 frame time
+/// </summary>
+public sealed class EtwFpsFrameAggregator
+{
+    public const long DefaultWindowMs = 2000;
+    public const int DefaultPerPidCapacity = 240;
+    public const int MaxTrackedPids = 64;
+    public const int TrimmedMeanThreshold = 6;
+    public const long FocusStaleThresholdMs = 800;
+    public const long FocusSteadyLockMs = 3000;
+    public const int FocusSteadyMinSamples = 20;
+    public const double ForegroundSwitchRatio = 1.1;
+    public const double WarmupSwitchRatio = 1.2;
+    public const double SteadyLockSwitchRatio = 2.0;
+    private const long ProcessMetadataRevalidateIntervalMs = 1000;
+
+    private readonly long _windowMs;
+    private readonly int _perPidCapacity;
+    private readonly Func<uint, ulong>? _processStartKeyResolver;
+    private readonly Func<uint?>? _foregroundPidResolver;
+    private readonly Dictionary<uint, PidBucket> _buckets = [];
+
+    private uint _focusPid;
+    private long _focusLockedAtMs;
+
+    public uint CurrentFocusPid => _focusPid;
+
+    public EtwFpsFrameAggregator(
+        long windowMs = DefaultWindowMs,
+        int perPidCapacity = DefaultPerPidCapacity,
+        Func<uint, ulong>? processStartKeyResolver = null,
+        Func<uint?>? foregroundPidResolver = null)
+    {
+        _windowMs = Math.Max(250, windowMs);
+        _perPidCapacity = Math.Clamp(perPidCapacity, 16, 1024);
+        _processStartKeyResolver = processStartKeyResolver;
+        _foregroundPidResolver = foregroundPidResolver;
+    }
+
+    public void Clear()
+    {
+        _buckets.Clear();
+        _focusPid = 0;
+        _focusLockedAtMs = 0;
+    }
+
+    /// <summary>
+    /// Records an already-measured inter-present frame interval (in milliseconds) for a process.
+    /// </summary>
+    public void RecordFrameTime(uint processId, double frameTimeMs, long monotonicTimestampMs)
+    {
+        if (processId == 0 ||
+            double.IsNaN(frameTimeMs) ||
+            double.IsInfinity(frameTimeMs) ||
+            frameTimeMs <= 0.0 ||
+            frameTimeMs > 10_000.0)
+        {
+            return;
+        }
+
+        PidBucket bucket = GetOrCreateBucket(processId, monotonicTimestampMs);
+        EnqueueFrame(bucket, frameTimeMs, monotonicTimestampMs);
+        PruneStaleBuckets(monotonicTimestampMs);
+    }
+
+    /// <summary>
+    /// Records a raw present timestamp (QPC ticks) for a process and derives frame time from consecutive presents.
+    /// </summary>
+    public void RecordPresentTimestampTicks(
+        uint processId,
+        long presentQpcTicks,
+        long qpcFrequency,
+        long monotonicTimestampMs)
+    {
+        if (processId == 0 || qpcFrequency <= 0)
+        {
+            return;
+        }
+
+        PidBucket bucket = GetOrCreateBucket(processId, monotonicTimestampMs);
+        if (bucket.HasLastPresentTicks)
+        {
+            long deltaTicks = presentQpcTicks - bucket.LastPresentTicks;
+            if (deltaTicks > 0)
+            {
+                double frameTimeMs = deltaTicks * 1000.0 / qpcFrequency;
+                if (frameTimeMs > 0.05 && frameTimeMs <= 10_000.0)
+                {
+                    EnqueueFrame(bucket, frameTimeMs, monotonicTimestampMs);
+                }
+            }
+        }
+
+        bucket.LastPresentTicks = presentQpcTicks;
+        bucket.HasLastPresentTicks = true;
+        bucket.LastEventMonotonicMs = monotonicTimestampMs;
+        PruneStaleBuckets(monotonicTimestampMs);
+    }
+
+    public AggregatedFpsMetrics? TryComputeMetrics(long monotonicTimestampMs)
+    {
+        PruneStaleBuckets(monotonicTimestampMs);
+
+        if (_buckets.Count == 0)
+        {
+            _focusPid = 0;
+            _focusLockedAtMs = 0;
+            return null;
+        }
+
+        uint selectedPid = SelectFocusPid(monotonicTimestampMs);
+        if (selectedPid == 0 || !_buckets.TryGetValue(selectedPid, out PidBucket? selected) || selected.Frames.Count == 0)
+        {
+            return null;
+        }
+
+        double[] frameTimes = new double[selected.Frames.Count];
+        int idx = 0;
+        foreach (FrameEntry f in selected.Frames)
+        {
+            frameTimes[idx++] = f.FrameTimeMs;
+        }
+
+        Array.Sort(frameTimes);
+
+        bool usedTrimmedMean = frameTimes.Length >= TrimmedMeanThreshold;
+        double avgFrameTime;
+        if (usedTrimmedMean)
+        {
+            double sum = 0.0;
+            int innerCount = frameTimes.Length - 2;
+            for (int i = 1; i < frameTimes.Length - 1; i++)
+            {
+                sum += frameTimes[i];
+            }
+            avgFrameTime = sum / innerCount;
+        }
+        else
+        {
+            double sum = 0.0;
+            for (int i = 0; i < frameTimes.Length; i++)
+            {
+                sum += frameTimes[i];
+            }
+            avgFrameTime = sum / frameTimes.Length;
+        }
+
+        double fps = avgFrameTime > 0.001 ? 1000.0 / avgFrameTime : 0.0;
+        int p99Index = Math.Clamp((int)Math.Ceiling(frameTimes.Length * 0.99) - 1, 0, frameTimes.Length - 1);
+        double p99FrameTime = frameTimes[p99Index];
+
+        return new AggregatedFpsMetrics(
+            SelectedProcessId: selectedPid,
+            Fps: fps,
+            AverageFrameTimeMs: avgFrameTime,
+            P99FrameTimeMs: p99FrameTime,
+            SampleCount: frameTimes.Length,
+            UsedTrimmedMean: usedTrimmedMean);
+    }
+
+    private PidBucket GetOrCreateBucket(uint processId, long monotonicTimestampMs)
+    {
+        if (_buckets.TryGetValue(processId, out PidBucket? bucket))
+        {
+            if (_processStartKeyResolver is not null &&
+                monotonicTimestampMs - bucket.LastStartKeyCheckMs >= ProcessMetadataRevalidateIntervalMs)
+            {
+                bucket.LastStartKeyCheckMs = monotonicTimestampMs;
+                ulong currentStartKey = _processStartKeyResolver(processId);
+                if (currentStartKey != 0 && bucket.ProcessStartKey != 0 && currentStartKey != bucket.ProcessStartKey)
+                {
+                    // PID was reused by a different process; discard prior process's frame history immediately.
+                    bucket.Frames.Clear();
+                    bucket.HasLastPresentTicks = false;
+                    bucket.LastPresentTicks = 0;
+                    bucket.ProcessStartKey = currentStartKey;
+                    if (_focusPid == processId)
+                    {
+                        _focusLockedAtMs = monotonicTimestampMs;
+                    }
+                }
+                else if (bucket.ProcessStartKey == 0 && currentStartKey != 0)
+                {
+                    bucket.ProcessStartKey = currentStartKey;
+                }
+            }
+
+            return bucket;
+        }
+
+        if (_buckets.Count >= MaxTrackedPids)
+        {
+            EvictStalestBucket();
+        }
+
+        ulong startKey = _processStartKeyResolver is not null ? _processStartKeyResolver(processId) : 0UL;
+        bucket = new PidBucket(processId, startKey, monotonicTimestampMs);
+        _buckets[processId] = bucket;
+        return bucket;
+    }
+
+    private void EnqueueFrame(PidBucket bucket, double frameTimeMs, long monotonicTimestampMs)
+    {
+        bucket.Frames.Enqueue(new FrameEntry(frameTimeMs, monotonicTimestampMs));
+        while (bucket.Frames.Count > _perPidCapacity)
+        {
+            bucket.Frames.Dequeue();
+        }
+        bucket.LastEventMonotonicMs = monotonicTimestampMs;
+    }
+
+    private void PruneStaleBuckets(long monotonicTimestampMs)
+    {
+        List<uint>? toRemove = null;
+        foreach (KeyValuePair<uint, PidBucket> kv in _buckets)
+        {
+            PidBucket bucket = kv.Value;
+            while (bucket.Frames.Count > 0 &&
+                   monotonicTimestampMs - bucket.Frames.Peek().MonotonicTimestampMs > _windowMs)
+            {
+                bucket.Frames.Dequeue();
+            }
+
+            if (bucket.Frames.Count == 0 &&
+                monotonicTimestampMs - bucket.LastEventMonotonicMs > _windowMs)
+            {
+                toRemove ??= [];
+                toRemove.Add(kv.Key);
+            }
+        }
+
+        if (toRemove is not null)
+        {
+            foreach (uint pid in toRemove)
+            {
+                _buckets.Remove(pid);
+                if (_focusPid == pid)
+                {
+                    _focusPid = 0;
+                    _focusLockedAtMs = 0;
+                }
+            }
+        }
+    }
+
+    private uint SelectFocusPid(long monotonicTimestampMs)
+    {
+        uint? fgPid = _foregroundPidResolver?.Invoke();
+        uint normalizedFgPid = fgPid.GetValueOrDefault();
+
+        bool hasActiveFocus = _focusPid != 0 &&
+            _buckets.TryGetValue(_focusPid, out PidBucket? focusBucket) &&
+            focusBucket.Frames.Count > 0;
+
+        if (!hasActiveFocus)
+        {
+            // No active focus yet: prefer active foreground window if present, otherwise highest frame count.
+            if (normalizedFgPid != 0 &&
+                _buckets.TryGetValue(normalizedFgPid, out PidBucket? fgBucket) &&
+                fgBucket.Frames.Count > 0)
+            {
+                _focusPid = normalizedFgPid;
+                _focusLockedAtMs = monotonicTimestampMs;
+                return _focusPid;
+            }
+
+            uint bestPid = 0;
+            int bestCount = 0;
+            long bestLatest = long.MinValue;
+            foreach (KeyValuePair<uint, PidBucket> kv in _buckets)
+            {
+                int count = kv.Value.Frames.Count;
+                if (count == 0)
+                {
+                    continue;
+                }
+
+                if (count > bestCount || (count == bestCount && kv.Value.LastEventMonotonicMs > bestLatest))
+                {
+                    bestPid = kv.Key;
+                    bestCount = count;
+                    bestLatest = kv.Value.LastEventMonotonicMs;
+                }
+            }
+
+            if (bestPid != 0)
+            {
+                _focusPid = bestPid;
+                _focusLockedAtMs = monotonicTimestampMs;
+            }
+
+            return bestPid;
+        }
+
+        // Evaluate strongest challenger against sticky focus PID with 3-tier hysteresis (1.1x / 1.2x / 2.0x).
+        PidBucket currentFocus = _buckets[_focusPid];
+        int focusCount = currentFocus.Frames.Count;
+
+        uint challengerPid = 0;
+        int challengerCount = 0;
+        foreach (KeyValuePair<uint, PidBucket> kv in _buckets)
+        {
+            if (kv.Key == _focusPid || kv.Value.Frames.Count == 0)
+            {
+                continue;
+            }
+
+            if (kv.Value.Frames.Count > challengerCount)
+            {
+                challengerPid = kv.Key;
+                challengerCount = kv.Value.Frames.Count;
+            }
+        }
+
+        if (challengerPid == 0)
+        {
+            return _focusPid;
+        }
+
+        bool focusIsStale = monotonicTimestampMs - currentFocus.LastEventMonotonicMs >= FocusStaleThresholdMs;
+        bool challengerIsForeground = normalizedFgPid != 0 && challengerPid == normalizedFgPid;
+        bool focusIsSteadyLocked = !focusIsStale &&
+            focusCount >= FocusSteadyMinSamples &&
+            monotonicTimestampMs - _focusLockedAtMs >= FocusSteadyLockMs;
+
+        double requiredRatio;
+        if (challengerIsForeground || focusIsStale)
+        {
+            requiredRatio = ForegroundSwitchRatio; // 1.1x
+        }
+        else if (focusIsSteadyLocked)
+        {
+            requiredRatio = SteadyLockSwitchRatio; // 2.0x
+        }
+        else
+        {
+            requiredRatio = WarmupSwitchRatio; // 1.2x
+        }
+
+        if (challengerCount >= focusCount * requiredRatio)
+        {
+            _focusPid = challengerPid;
+            _focusLockedAtMs = monotonicTimestampMs;
+        }
+
+        return _focusPid;
+    }
+
+    private void EvictStalestBucket()
+    {
+        uint oldestPid = 0;
+        long oldestTs = long.MaxValue;
+        foreach (KeyValuePair<uint, PidBucket> kv in _buckets)
+        {
+            if (kv.Key == _focusPid)
+            {
+                continue;
+            }
+
+            if (kv.Value.LastEventMonotonicMs < oldestTs)
+            {
+                oldestTs = kv.Value.LastEventMonotonicMs;
+                oldestPid = kv.Key;
+            }
+        }
+
+        if (oldestPid != 0)
+        {
+            _buckets.Remove(oldestPid);
+        }
+    }
+
+    private readonly record struct FrameEntry(double FrameTimeMs, long MonotonicTimestampMs);
+
+    private sealed class PidBucket(uint processId, ulong processStartKey, long createdAtMs)
+    {
+        public uint ProcessId { get; } = processId;
+        public ulong ProcessStartKey { get; set; } = processStartKey;
+        public long LastStartKeyCheckMs { get; set; } = createdAtMs;
+        public long LastEventMonotonicMs { get; set; } = createdAtMs;
+        public long LastPresentTicks { get; set; }
+        public bool HasLastPresentTicks { get; set; }
+        public Queue<FrameEntry> Frames { get; } = new();
+    }
+}
+
+public interface INativeEtwFpsBackend : ISensorProvider
+{
+    bool EtwFpsAuthorized { get; }
+    bool IsCaptureActive { get; }
+    int ActivationCount { get; }
+    bool TryEnsureCaptureStarted();
+    void StopCapture();
+    void DisableImmediately();
+}
+
+/// <summary>
+/// Pure Win32 advapi32.dll real-time ETW FPS provider subscribing to Microsoft-Windows-DXGI and Microsoft-Windows-D3D9
+/// Present_Start events using NativeAOT-compatible [UnmanagedCallersOnly] callbacks and GCHandle user context.
+/// Zero external ETW library dependency, zero DLL injection, zero process path/command-line retention.
+/// </summary>
+public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
+{
+    public const string SessionNamePrefix = "NeonCatNativeFps_";
+    private const string ProviderSource = "NeonCat.SensorHost.NativeEtw";
+
+    public static readonly Guid MicrosoftWindowsDxgiProviderGuid =
+        new("ca11c036-0102-4a2d-a6ad-f03cfed5d3c9");
+    public static readonly Guid MicrosoftWindowsD3D9ProviderGuid =
+        new("783aca0a-790e-4d7f-8451-aa850511c6b9");
+
+    // DXGI Present_Start (42) and PresentMultiplaneOverlay_Start (55); D3D9 Present_Start (1)
+    internal const ushort DxgiPresentStartEventId = 42;
+    internal const ushort DxgiPresentMpoStartEventId = 55;
+    internal const ushort D3D9PresentStartEventId = 1;
+
+    private const uint EventTraceRealTimeMode = 0x00000100;
+    private const uint ProcessTraceModeRealTime = 0x00000100;
+    private const uint ProcessTraceModeEventRecord = 0x10000000;
+    private const uint EventControlCodeEnableProvider = 1;
+    private const byte TraceLevelInformation = 4;
+    private const uint ErrorAlreadyExists = 183;
+    private const ulong InvalidProcessTraceHandle = ulong.MaxValue;
+    private const long FilterCacheTtlMs = 1000;
+    private const int MaxFilterCacheEntries = 256;
+
+    private static readonly string[] SupportedMetrics =
+    [
+        SensorMetricCatalog.GameFps,
+        SensorMetricCatalog.GameFrameTimeMs,
+        SensorMetricCatalog.GameFrameTimeP99Ms
+    ];
+
+    private readonly IEtwSessionController _etwController;
+    private readonly IInteractiveSessionFilter _sessionFilter;
+    private readonly Func<long> _monotonicClockMs;
+    private readonly Func<uint, (ulong CreationTime, string? ExeBaseName)> _processInfoResolver;
+    private readonly EtwFpsFrameAggregator _aggregator;
+    private readonly long _qpcFrequency;
+    private readonly object _sync = new();
+    private readonly Dictionary<uint, CachedPidFilterEntry> _pidFilterCache = [];
+
+    private bool _etwFpsAuthorized;
+    private bool _instantlyDisabled;
+    private bool _captureActive;
+    private int _stopRequested;
+    private int _activationCount;
+    private ulong _sessionHandle;
+    private ulong _consumerHandle = InvalidProcessTraceHandle;
+    private nint _loggerNamePtr;
+    private Thread? _processingThread;
+    private string? _lastStartError;
+    private bool _disposed;
+
+    public string EtwSessionName { get; }
+    public SensorCapabilityKind CapabilityKind => SensorCapabilityKind.GameFpsEtw;
+    public IReadOnlyList<string> SupportedMetricIds => SupportedMetrics;
+    public int ActivationCount => Volatile.Read(ref _activationCount);
+
+    public bool EtwFpsAuthorized
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _etwFpsAuthorized && !_instantlyDisabled;
+            }
+        }
+    }
+
+    public bool IsCaptureActive
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _captureActive;
+            }
+        }
+    }
+
+    public bool IsAvailable
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _etwFpsAuthorized && !_instantlyDisabled;
+            }
+        }
+    }
+
+    public string StatusCode
+    {
+        get
+        {
+            lock (_sync)
+            {
+                if (_instantlyDisabled)
+                {
+                    return "ETW_FPS_DISABLED_FOR_ANTICHEAT";
+                }
+                if (!_etwFpsAuthorized)
+                {
+                    return "CAPABILITY_NOT_AUTHORIZED";
+                }
+                if (!string.IsNullOrEmpty(_lastStartError))
+                {
+                    return _lastStartError;
+                }
+                return _captureActive ? "OK_NATIVE_ETW" : "STANDBY_NATIVE_ETW";
+            }
+        }
+    }
+
+    public NativeEtwFpsProvider(
+        bool etwFpsAuthorized,
+        IEtwSessionController? etwController = null,
+        IInteractiveSessionFilter? sessionFilter = null,
+        Func<long>? monotonicClockMs = null,
+        Func<uint, (ulong CreationTime, string? ExeBaseName)>? processInfoResolver = null,
+        Func<uint?>? foregroundPidResolver = null,
+        int? hostProcessId = null,
+        long? qpcFrequencyOverride = null)
+    {
+        int pid = hostProcessId ?? Environment.ProcessId;
+        EtwSessionName = $"{SessionNamePrefix}{pid}";
+        _etwFpsAuthorized = etwFpsAuthorized;
+        _etwController = etwController ?? new WindowsEtwSessionController();
+        _sessionFilter = sessionFilter ?? new WindowsInteractiveSessionFilter();
+        _monotonicClockMs = monotonicClockMs ?? (() => Environment.TickCount64);
+        _processInfoResolver = processInfoResolver ?? ResolveProcessCreationAndName;
+        _qpcFrequency = qpcFrequencyOverride ?? Stopwatch.Frequency;
+        _aggregator = new EtwFpsFrameAggregator(
+            windowMs: EtwFpsFrameAggregator.DefaultWindowMs,
+            perPidCapacity: EtwFpsFrameAggregator.DefaultPerPidCapacity,
+            processStartKeyResolver: p => _processInfoResolver(p).CreationTime,
+            foregroundPidResolver: foregroundPidResolver);
+    }
+
+    public bool TryEnsureCaptureStarted()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        lock (_sync)
+        {
+            if (!_etwFpsAuthorized || _instantlyDisabled)
+            {
+                return false;
+            }
+
+            if (_captureActive && _processingThread is { IsAlive: true })
+            {
+                return true;
+            }
+
+            StopCaptureLocked();
+            _etwController.CleanupOrphanSessions(SessionNamePrefix, ExtractPidFromSessionName());
+
+            int propsSize = sizeof(Win32PipeInterop.EventTraceProperties);
+            int nameBytes = (EtwSessionName.Length + 2) * 2;
+            int totalSize = propsSize + nameBytes;
+            nint propsBuf = Marshal.AllocHGlobal(totalSize);
+
+            try
+            {
+                new Span<byte>((void*)propsBuf, totalSize).Clear();
+                Win32PipeInterop.EventTraceProperties props = new()
+                {
+                    Wnode = new Win32PipeInterop.WnodeHeader
+                    {
+                        BufferSize = (uint)totalSize,
+                        ClientContext = 1, // QPC timestamps
+                        Flags = Win32PipeInterop.WnodeFlagTracedGuid
+                    },
+                    BufferSize = 64,
+                    MinimumBuffers = 4,
+                    MaximumBuffers = 16,
+                    LogFileMode = EventTraceRealTimeMode,
+                    FlushTimer = 1,
+                    LoggerNameOffset = (uint)propsSize
+                };
+                Marshal.StructureToPtr(props, propsBuf, fDeleteOld: false);
+
+                uint startStatus = StartTraceW(out ulong sessionHandle, EtwSessionName, propsBuf);
+                if (startStatus == ErrorAlreadyExists)
+                {
+                    _etwController.TryStopSession(EtwSessionName);
+                    new Span<byte>((void*)propsBuf, totalSize).Clear();
+                    Marshal.StructureToPtr(props, propsBuf, fDeleteOld: false);
+                    startStatus = StartTraceW(out sessionHandle, EtwSessionName, propsBuf);
+                }
+
+                if (startStatus != Win32PipeInterop.ErrorSuccess)
+                {
+                    _lastStartError = startStatus == Win32PipeInterop.ErrorAccessDenied
+                        ? "NATIVE_ETW_PRIVILEGE_REQUIRED"
+                        : $"NATIVE_ETW_START_FAILED_{startStatus}";
+                    return false;
+                }
+
+                uint dxgiErr = EnableTraceEx2(
+                    sessionHandle,
+                    in MicrosoftWindowsDxgiProviderGuid,
+                    EventControlCodeEnableProvider,
+                    TraceLevelInformation,
+                    ulong.MaxValue,
+                    0,
+                    0,
+                    nint.Zero);
+
+                uint d3d9Err = EnableTraceEx2(
+                    sessionHandle,
+                    in MicrosoftWindowsD3D9ProviderGuid,
+                    EventControlCodeEnableProvider,
+                    TraceLevelInformation,
+                    ulong.MaxValue,
+                    0,
+                    0,
+                    nint.Zero);
+
+                if (dxgiErr != Win32PipeInterop.ErrorSuccess && d3d9Err != Win32PipeInterop.ErrorSuccess)
+                {
+                    _etwController.TryStopSession(EtwSessionName);
+                    _lastStartError = $"NATIVE_ETW_ENABLE_FAILED_{dxgiErr}";
+                    return false;
+                }
+
+                nint loggerNamePtr = Marshal.StringToHGlobalUni(EtwSessionName);
+                GCHandle selfHandle = GCHandle.Alloc(this, GCHandleType.Normal);
+                bool handedToThread = false;
+
+                try
+                {
+                    EtwEventTraceLogfileW logfile = default;
+                    logfile.LoggerName = loggerNamePtr;
+                    logfile.ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord;
+                    logfile.BufferCallback = (nint)(delegate* unmanaged[Stdcall]<EtwEventTraceLogfileW*, uint>)&OnNativeBufferCallback;
+                    logfile.EventRecordCallback = (nint)(delegate* unmanaged[Stdcall]<EtwEventRecord*, void>)&OnNativeEventRecord;
+                    logfile.Context = GCHandle.ToIntPtr(selfHandle);
+
+                    ulong consumerHandle = OpenTraceW(ref logfile);
+                    if (consumerHandle == InvalidProcessTraceHandle)
+                    {
+                        int openErr = Marshal.GetLastPInvokeError();
+                        _etwController.TryStopSession(EtwSessionName);
+                        _lastStartError = $"NATIVE_ETW_OPEN_FAILED_{openErr}";
+                        return false;
+                    }
+
+                    Volatile.Write(ref _stopRequested, 0);
+                    _sessionHandle = sessionHandle;
+                    _consumerHandle = consumerHandle;
+                    _loggerNamePtr = loggerNamePtr;
+                    _lastStartError = null;
+                    _captureActive = true;
+                    Interlocked.Increment(ref _activationCount);
+
+                    ulong localConsumer = consumerHandle;
+                    nint localLoggerPtr = loggerNamePtr;
+                    Thread thread = new(() => RunProcessTraceLoop(localConsumer, selfHandle, localLoggerPtr))
+                    {
+                        IsBackground = true,
+                        Name = "NeonCat.NativeEtwFps"
+                    };
+                    _processingThread = thread;
+                    handedToThread = true;
+                    thread.Start();
+                    return true;
+                }
+                finally
+                {
+                    if (!handedToThread)
+                    {
+                        if (selfHandle.IsAllocated)
+                        {
+                            selfHandle.Free();
+                        }
+                        if (loggerNamePtr != nint.Zero)
+                        {
+                            Marshal.FreeHGlobal(loggerNamePtr);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(propsBuf);
+            }
+        }
+    }
+
+    public void DisableImmediately()
+    {
+        lock (_sync)
+        {
+            _instantlyDisabled = true;
+            _etwFpsAuthorized = false;
+            StopCaptureLocked();
+        }
+    }
+
+    public void StopCapture()
+    {
+        lock (_sync)
+        {
+            StopCaptureLocked();
+        }
+    }
+
+    public void EnterIdleSleep()
+    {
+        StopCapture();
+    }
+
+    public void WakeFromIdle()
+    {
+        // Lazily starts only on explicit authorized Subscribe.
+    }
+
+    public ProviderSampleSnapshot ReadSamples(IReadOnlyCollection<string> requestedMetricIds, long monotonicTimestampMs)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+
+        lock (_sync)
+        {
+            if (!_etwFpsAuthorized || _instantlyDisabled)
+            {
+                string reason = _instantlyDisabled ? "ETW_FPS_DISABLED_FOR_ANTICHEAT" : "ETW_FPS_NOT_AUTHORIZED";
+                return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.PermissionDenied, reason);
+            }
+
+            if (!_captureActive && !TryEnsureCaptureStarted())
+            {
+                return BuildUnavailableSnapshot(
+                    requestedMetricIds,
+                    monotonicTimestampMs,
+                    MetricAvailability.Unavailable,
+                    _lastStartError ?? "NATIVE_ETW_UNAVAILABLE");
+            }
+
+            AggregatedFpsMetrics? metrics = _aggregator.TryComputeMetrics(monotonicTimestampMs);
+            if (metrics is null)
+            {
+                return BuildUnavailableSnapshot(
+                    requestedMetricIds,
+                    monotonicTimestampMs,
+                    MetricAvailability.Unavailable,
+                    "NO_ACTIVE_INTERACTIVE_GAME_PRESENT");
+            }
+
+            DeviceDescriptor anonGameDevice = new(
+                DeviceId: "game:foreground",
+                Kind: "game_session",
+                Name: "Interactive Foreground Render Session",
+                Vendor: "Windows.NativeETW",
+                VendorId: 0,
+                DeviceIdHex: 0,
+                AdapterLuid: null,
+                PciBus: null,
+                PciDevice: null,
+                PciFunction: null,
+                IsDiscrete: false,
+                DedicatedVramMiB: null,
+                PowerState: "Active");
+
+            List<MetricSample> samples = new(requestedMetricIds.Count);
+            foreach (string metricId in requestedMetricIds)
+            {
+                samples.Add(metricId switch
+                {
+                    SensorMetricCatalog.GameFps => new MetricSample(
+                        MetricId: SensorMetricCatalog.GameFps,
+                        DeviceId: "game:foreground",
+                        Source: ProviderSource,
+                        Value: Math.Round(metrics.Fps, 1),
+                        Unit: "fps",
+                        Quality: SampleQuality.Good,
+                        Availability: MetricAvailability.Available,
+                        Reason: null,
+                        MonotonicTimestampMs: monotonicTimestampMs),
+                    SensorMetricCatalog.GameFrameTimeMs => new MetricSample(
+                        MetricId: SensorMetricCatalog.GameFrameTimeMs,
+                        DeviceId: "game:foreground",
+                        Source: ProviderSource,
+                        Value: Math.Round(metrics.AverageFrameTimeMs, 2),
+                        Unit: "ms",
+                        Quality: SampleQuality.Good,
+                        Availability: MetricAvailability.Available,
+                        Reason: null,
+                        MonotonicTimestampMs: monotonicTimestampMs),
+                    SensorMetricCatalog.GameFrameTimeP99Ms => new MetricSample(
+                        MetricId: SensorMetricCatalog.GameFrameTimeP99Ms,
+                        DeviceId: "game:foreground",
+                        Source: ProviderSource,
+                        Value: Math.Round(metrics.P99FrameTimeMs, 2),
+                        Unit: "ms",
+                        Quality: SampleQuality.Good,
+                        Availability: MetricAvailability.Available,
+                        Reason: null,
+                        MonotonicTimestampMs: monotonicTimestampMs),
+                    _ => new MetricSample(
+                        MetricId: metricId,
+                        DeviceId: "game:foreground",
+                        Source: ProviderSource,
+                        Value: null,
+                        Unit: null,
+                        Quality: SampleQuality.Missing,
+                        Availability: MetricAvailability.Unsupported,
+                        Reason: "UNSUPPORTED_METRIC",
+                        MonotonicTimestampMs: monotonicTimestampMs)
+                });
+            }
+
+            return new ProviderSampleSnapshot([anonGameDevice], samples);
+        }
+    }
+
+    internal static bool IsTrackedPresentEvent(in Guid providerId, ushort eventId)
+    {
+        if (providerId == MicrosoftWindowsDxgiProviderGuid)
+        {
+            return eventId is DxgiPresentStartEventId or DxgiPresentMpoStartEventId;
+        }
+
+        if (providerId == MicrosoftWindowsD3D9ProviderGuid)
+        {
+            return eventId == D3D9PresentStartEventId;
+        }
+
+        return false;
+    }
+
+    internal void ProcessDecodedEventRecord(in EtwEventRecord record)
+    {
+        if (Volatile.Read(ref _stopRequested) != 0)
+        {
+            return;
+        }
+
+        if (!IsTrackedPresentEvent(in record.EventHeader.ProviderId, record.EventHeader.EventDescriptor.Id))
+        {
+            return;
+        }
+
+        uint pid = record.EventHeader.ProcessId;
+        if (pid == 0)
+        {
+            return;
+        }
+
+        long nowMs = _monotonicClockMs();
+
+        lock (_sync)
+        {
+            if (!_etwFpsAuthorized || _instantlyDisabled || !_captureActive)
+            {
+                return;
+            }
+
+            if (!IsPidAllowedCachedLocked(pid, nowMs))
+            {
+                return;
+            }
+
+            _aggregator.RecordPresentTimestampTicks(pid, record.EventHeader.TimeStamp, _qpcFrequency, nowMs);
+        }
+    }
+
+    private bool IsPidAllowedCachedLocked(uint pid, long nowMs)
+    {
+        if (_pidFilterCache.TryGetValue(pid, out CachedPidFilterEntry cached) &&
+            nowMs - cached.CheckedAtMs < FilterCacheTtlMs)
+        {
+            return cached.Allowed;
+        }
+
+        if (_pidFilterCache.Count >= MaxFilterCacheEntries)
+        {
+            _pidFilterCache.Clear();
+        }
+
+        (_, string? exeBaseName) = _processInfoResolver(pid);
+        bool allowed = _sessionFilter.IsInteractiveUserProcess(pid, exeBaseName);
+        _pidFilterCache[pid] = new CachedPidFilterEntry(allowed, nowMs);
+        return allowed;
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static void OnNativeEventRecord(EtwEventRecord* eventRecord)
+    {
+        if (eventRecord is null || eventRecord->UserContext == nint.Zero)
+        {
+            return;
+        }
+
+        try
+        {
+            GCHandle handle = GCHandle.FromIntPtr(eventRecord->UserContext);
+            if (handle.IsAllocated && handle.Target is NativeEtwFpsProvider provider)
+            {
+                provider.ProcessDecodedEventRecord(in *eventRecord);
+            }
+        }
+        catch
+        {
+            // Never allow managed exceptions to cross native ETW callback boundaries.
+        }
+    }
+
+    [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
+    private static uint OnNativeBufferCallback(EtwEventTraceLogfileW* logfile)
+    {
+        if (logfile is null || logfile->Context == nint.Zero)
+        {
+            return 0u;
+        }
+
+        try
+        {
+            GCHandle handle = GCHandle.FromIntPtr(logfile->Context);
+            if (handle.IsAllocated && handle.Target is NativeEtwFpsProvider provider)
+            {
+                return Volatile.Read(ref provider._stopRequested) != 0 ? 0u : 1u;
+            }
+        }
+        catch
+        {
+        }
+
+        return 0u;
+    }
+
+    private void RunProcessTraceLoop(ulong consumerHandle, GCHandle selfHandle, nint loggerNamePtr)
+    {
+        try
+        {
+            ulong handle = consumerHandle;
+            _ = ProcessTrace(&handle, 1, nint.Zero, nint.Zero);
+        }
+        catch
+        {
+        }
+        finally
+        {
+            lock (_sync)
+            {
+                if (_consumerHandle == consumerHandle)
+                {
+                    _consumerHandle = InvalidProcessTraceHandle;
+                    _captureActive = false;
+                }
+                if (_loggerNamePtr == loggerNamePtr)
+                {
+                    _loggerNamePtr = nint.Zero;
+                }
+            }
+
+            if (selfHandle.IsAllocated)
+            {
+                selfHandle.Free();
+            }
+
+            if (loggerNamePtr != nint.Zero)
+            {
+                Marshal.FreeHGlobal(loggerNamePtr);
+            }
+        }
+    }
+
+    private void StopCaptureLocked()
+    {
+        Volatile.Write(ref _stopRequested, 1);
+        bool hadSession = _captureActive || _sessionHandle != 0 || _consumerHandle != InvalidProcessTraceHandle;
+        _captureActive = false;
+        _aggregator.Clear();
+        _pidFilterCache.Clear();
+
+        if (hadSession)
+        {
+            _etwController.TryStopSession(EtwSessionName);
+        }
+
+        ulong consumer = _consumerHandle;
+        _consumerHandle = InvalidProcessTraceHandle;
+        _sessionHandle = 0;
+
+        if (consumer != InvalidProcessTraceHandle)
+        {
+            _ = CloseTrace(consumer);
+        }
+
+        Thread? thread = _processingThread;
+        _processingThread = null;
+        if (thread is not null && thread != Thread.CurrentThread && thread.IsAlive)
+        {
+            // Release lock while joining so RunProcessTraceLoop's finally block cannot deadlock on _sync.
+            Monitor.Exit(_sync);
+            try
+            {
+                thread.Join(2000);
+            }
+            finally
+            {
+                Monitor.Enter(_sync);
+            }
+        }
+    }
+
+    private static (ulong CreationTime, string? ExeBaseName) ResolveProcessCreationAndName(uint pid)
+    {
+        nint hProc = Win32PipeInterop.OpenProcess(
+            Win32PipeInterop.ProcessQueryLimitedInformation,
+            bInheritHandle: false,
+            dwProcessId: pid);
+        if (hProc == nint.Zero)
+        {
+            return (0UL, null);
+        }
+
+        try
+        {
+            ulong creationTime = 0UL;
+            if (Win32PipeInterop.GetProcessTimes(hProc, out Win32PipeInterop.FileTime ct, out _, out _, out _))
+            {
+                creationTime = ct.ToUInt64();
+            }
+
+            string? baseName = null;
+            char* buf = stackalloc char[512];
+            uint len = 512;
+            if (Win32PipeInterop.QueryFullProcessImageName(hProc, 0, buf, ref len) && len > 0)
+            {
+                ReadOnlySpan<char> fullSpan = new(buf, (int)len);
+                int lastSlash = fullSpan.LastIndexOfAny('\\', '/');
+                baseName = lastSlash >= 0 ? new string(fullSpan[(lastSlash + 1)..]) : new string(fullSpan);
+            }
+
+            return (creationTime, baseName);
+        }
+        finally
+        {
+            Win32PipeInterop.CloseHandle(hProc);
+        }
+    }
+
+    private int ExtractPidFromSessionName()
+    {
+        string suffix = EtwSessionName[SessionNamePrefix.Length..];
+        return int.TryParse(suffix, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pid)
+            ? pid
+            : Environment.ProcessId;
+    }
+
+    private static ProviderSampleSnapshot BuildUnavailableSnapshot(
+        IReadOnlyCollection<string> requestedMetricIds,
+        long monotonicTimestampMs,
+        MetricAvailability availability,
+        string reason)
+    {
+        List<MetricSample> samples = new(requestedMetricIds.Count);
+        foreach (string metricId in requestedMetricIds)
+        {
+            samples.Add(new MetricSample(
+                MetricId: metricId,
+                DeviceId: "game:foreground",
+                Source: ProviderSource,
+                Value: null,
+                Unit: metricId == SensorMetricCatalog.GameFps ? "fps" : "ms",
+                Quality: SampleQuality.Missing,
+                Availability: availability,
+                Reason: reason,
+                MonotonicTimestampMs: monotonicTimestampMs));
+        }
+
+        return new ProviderSampleSnapshot([], samples);
+    }
+
+    public void Dispose()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+        StopCapture();
+    }
+
+    private readonly record struct CachedPidFilterEntry(bool Allowed, long CheckedAtMs);
+
+    // Windows SDK x64 ETW structures (evntcons.h / evntrace.h / evntprov.h / timezoneapi.h)
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EtwEventDescriptor
+    {
+        public ushort Id;
+        public byte Version;
+        public byte Channel;
+        public byte Level;
+        public byte Opcode;
+        public ushort Task;
+        public ulong Keyword;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EtwEventHeader
+    {
+        public ushort Size;
+        public ushort HeaderType;
+        public ushort Flags;
+        public ushort EventProperty;
+        public uint ThreadId;
+        public uint ProcessId;
+        public long TimeStamp;
+        public Guid ProviderId;
+        public EtwEventDescriptor EventDescriptor;
+        public ulong ProcessorTime;
+        public Guid ActivityId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EtwBufferContext
+    {
+        public ushort ProcessorIndex;
+        public ushort LoggerId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EtwEventRecord
+    {
+        public EtwEventHeader EventHeader;
+        public EtwBufferContext BufferContext;
+        public ushort ExtendedDataCount;
+        public ushort UserDataLength;
+        public nint ExtendedData;
+        public nint UserData;
+        public nint UserContext;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EtwSystemTime
+    {
+        public ushort Year;
+        public ushort Month;
+        public ushort DayOfWeek;
+        public ushort Day;
+        public ushort Hour;
+        public ushort Minute;
+        public ushort Second;
+        public ushort Milliseconds;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal unsafe struct EtwTimeZoneInformation
+    {
+        public int Bias;
+        public fixed char StandardName[32];
+        public EtwSystemTime StandardDate;
+        public int StandardBias;
+        public fixed char DaylightName[32];
+        public EtwSystemTime DaylightDate;
+        public int DaylightBias;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EtwTraceLogfileHeader
+    {
+        public uint BufferSize;
+        public uint Version;
+        public uint ProviderVersion;
+        public uint NumberOfProcessors;
+        public long EndTime;
+        public uint TimerResolution;
+        public uint MaximumFileSize;
+        public uint LogFileMode;
+        public uint BuffersWritten;
+        public Guid LogInstanceGuid;
+        public nint LoggerName;
+        public nint LogFileName;
+        public EtwTimeZoneInformation TimeZone;
+        public long BootTime;
+        public long PerfFreq;
+        public long StartTime;
+        public uint ReservedFlags;
+        public uint BuffersLost;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EtwEventTraceHeader
+    {
+        public ushort Size;
+        public ushort FieldTypeFlags;
+        public uint Version;
+        public uint ThreadId;
+        public uint ProcessId;
+        public long TimeStamp;
+        public Guid Guid;
+        public ulong ProcessorTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EtwEventTrace
+    {
+        public EtwEventTraceHeader Header;
+        public uint InstanceId;
+        public uint ParentInstanceId;
+        public Guid ParentGuid;
+        public nint MofData;
+        public uint MofLength;
+        public EtwBufferContext BufferContext;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    internal struct EtwEventTraceLogfileW
+    {
+        public nint LogFileName;
+        public nint LoggerName;
+        public long CurrentTime;
+        public uint BuffersRead;
+        public uint ProcessTraceMode;
+        public EtwEventTrace CurrentEvent;
+        public EtwTraceLogfileHeader LogfileHeader;
+        public nint BufferCallback;
+        public uint BufferSize;
+        public uint Filled;
+        public uint EventsLost;
+        public nint EventRecordCallback;
+        public uint IsKernelTrace;
+        public nint Context;
+    }
+
+    [LibraryImport("advapi32.dll", EntryPoint = "StartTraceW", SetLastError = false, StringMarshalling = StringMarshalling.Utf16)]
+    private static partial uint StartTraceW(out ulong traceHandle, string instanceName, nint properties);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "EnableTraceEx2", SetLastError = false)]
+    private static partial uint EnableTraceEx2(
+        ulong traceHandle,
+        in Guid providerId,
+        uint controlCode,
+        byte level,
+        ulong matchAnyKeyword,
+        ulong matchAllKeyword,
+        uint timeout,
+        nint enableParameters);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "OpenTraceW", SetLastError = true)]
+    private static partial ulong OpenTraceW(ref EtwEventTraceLogfileW logfile);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "ProcessTrace", SetLastError = false)]
+    private static partial uint ProcessTrace(ulong* handleArray, uint handleCount, nint startTime, nint endTime);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "CloseTrace", SetLastError = false)]
+    private static partial uint CloseTrace(ulong traceHandle);
+}
