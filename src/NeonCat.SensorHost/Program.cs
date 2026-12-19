@@ -164,6 +164,8 @@ public static class Program
         [
             SensorMetricCatalog.CpuTemperaturePackage,
             SensorMetricCatalog.CpuPowerPackage,
+            SensorMetricCatalog.CpuClockLhm,
+            SensorMetricCatalog.CpuVoltage,
             SensorMetricCatalog.MotherboardTemperaturePrimary,
             SensorMetricCatalog.FanCpuRpm,
             SensorMetricCatalog.FanCaseRpm,
@@ -192,7 +194,7 @@ public static class Program
         Console.WriteLine($"NeonCat.SensorHost v{HostVersion} - Dry-Run Capability Probe");
         Console.WriteLine($"  Elevated Process          : {report.IsElevatedProcess}");
         Console.WriteLine($"  PawnIO Registry Key       : {pawnIo.RegistryKeyPresent}");
-        Console.WriteLine($"  PawnIO Installed          : {pawnIo.DriverInstalled} (Service={pawnIo.ServiceStatus}, Version={pawnIo.DriverVersion ?? "N/A"})");
+        Console.WriteLine($"  PawnIO Installed          : {pawnIo.DriverInstalled} (Service={pawnIo.ServiceStatus}, Version={pawnIo.DriverVersion ?? "N/A"}, Supported={pawnIo.VersionSupported}, Status={pawnIo.StatusCode})");
         Console.WriteLine($"  HVCI (Memory Integrity)   : {(pawnIo.HvciEnabled ? "Enabled (compatible — keep enabled)" : "Not enabled / unknown")}");
         Console.WriteLine($"  PawnIO Guidance Action    : {pawnIo.Guidance.RecommendedActionCode}");
         Console.WriteLine($"  PawnIO Official CLI       : {pawnIo.Guidance.WingetCommand}");

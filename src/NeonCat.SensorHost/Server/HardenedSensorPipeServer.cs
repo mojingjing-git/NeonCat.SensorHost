@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO.Pipes;
 using System.Security.Principal;
 using System.Text.Json;
@@ -16,14 +17,16 @@ namespace NeonCat.SensorHost.Server;
 /// - FILE_FLAG_FIRST_PIPE_INSTANCE and PIPE_REJECT_REMOTE_CLIENTS
 /// - SE_DACL_PROTECTED explicit Owner/Service SID (0x001F01FF) vs Client SID (0x00100083)
 /// - Per-connection SQOS SecurityIdentification verification, client SID &amp; Session isolation
-/// - SensorProtocolValidator 5-op whitelist + Enum.IsDefined + 64 KiB frame limit + depth-8 JSON limit
+/// - SensorProtocolValidator whitelist + Enum.IsDefined + 64 KiB frame limit + depth-8 JSON limit
 /// - Atomic Authorized Capability Gate (never activating ETW or hardware providers when unauthorized)
+/// - Flat sensor catalog pagination (&lt;= 48 KiB / &lt;= 64 entries per page) and bounded rescan rate limiting
 /// - Bounded per-connection send queue (DropOldest backpressure)
 /// - 15s idle zero-poll sleep state machine and redacted diagnostics
 /// </summary>
 public sealed class HardenedSensorPipeServer : IAsyncDisposable
 {
     public const int MaxObservedClients = 64;
+    public const long DefaultRescanCooldownMs = 5_000;
 
     private readonly SensorHostConfiguration _config;
     private readonly LhmSensorProvider _lhmProvider;
@@ -40,10 +43,16 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     private readonly CancellationTokenSource _cts = new();
     private readonly long _startedTickMs;
     private readonly object _auditLock = new();
+    private readonly object _rescanLock = new();
     private readonly Queue<ClientPipeIdentity> _observedClients = new(MaxObservedClients);
+    private readonly long _rescanCooldownMs;
 
     private Task? _idleLoopTask;
     private long _sequenceId;
+    private long _progressSeq;
+    private long _lastSamplingDurationMs;
+    private long _lastBatchTimestampMs = long.MinValue;
+    private long _lastRescanAcceptedMs = long.MinValue;
     private int _oversizedFrameRejections;
     private int _deepJsonRejections;
     private int _invalidOperationRejections;
@@ -81,11 +90,13 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         LhmSensorProvider? lhmProvider = null,
         PresentMonFpsProvider? fpsProvider = null,
         IdleSleepController? idleController = null,
-        Func<long>? monotonicClockMs = null)
+        Func<long>? monotonicClockMs = null,
+        long rescanCooldownMs = DefaultRescanCooldownMs)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _monotonicClockMs = monotonicClockMs ?? (() => Environment.TickCount64);
         _startedTickMs = _monotonicClockMs();
+        _rescanCooldownMs = Math.Max(0, rescanCooldownMs);
 
         _authorizedCapabilities = new HashSet<SensorCapabilityKind>(_config.AuthorizedCapabilities);
         _lhmProvider = lhmProvider ?? new LhmSensorProvider();
@@ -189,6 +200,34 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     public void DisableEtwFpsImmediately()
     {
         _fpsProvider.DisableImmediately();
+    }
+
+    /// <summary>
+    /// Pauses hardware handles before Windows system sleep (PBT_APMSUSPEND).
+    /// </summary>
+    public void OnSystemPowerSuspend()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _lhmProvider.OnSystemPowerSuspend();
+        _fpsProvider.EnterIdleSleep();
+    }
+
+    /// <summary>
+    /// Safely rebuilds LHM hardware handles after Windows power resume delay (PBT_APMRESUMEAUTOMATIC).
+    /// </summary>
+    public void OnSystemPowerResumeRebuild()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _lhmProvider.OnSystemPowerResumeRebuild(_monotonicClockMs());
+        _fpsProvider.WakeFromIdle();
     }
 
     private async Task IdleMonitorLoopAsync(CancellationToken ct)
@@ -487,7 +526,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             return BuildErrorResponse(request.RequestId ?? string.Empty, validationError ?? "INVALID_REQUEST");
         }
 
-        // Defensive explicit Enum.IsDefined + strict 5-op whitelist dispatch
+        // Defensive explicit Enum.IsDefined + strict protocol whitelist dispatch
         if (!Enum.IsDefined(request.Operation))
         {
             Interlocked.Increment(ref _invalidOperationRejections);
@@ -501,6 +540,9 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             SensorPipeOperation.Subscribe => HandleSubscribe(request, ref hasSubscribedInSession),
             SensorPipeOperation.GetDiagnostics => HandleGetDiagnostics(request),
             SensorPipeOperation.Unsubscribe => HandleUnsubscribe(request, ref hasSubscribedInSession),
+            SensorPipeOperation.GetCatalogPage => HandleGetCatalogPage(request),
+            SensorPipeOperation.RequestRescan => HandleRequestRescan(request),
+            SensorPipeOperation.ConfigureNetworkExclusion => HandleConfigureNetworkExclusion(request),
             _ => RejectUnknownOperation(request)
         };
     }
@@ -511,14 +553,21 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         return BuildErrorResponse(request.RequestId, "OPERATION_NOT_ALLOWED");
     }
 
-    private SensorPipeResponse HandleHello(SensorPipeRequest request) =>
-        new(
+    private SensorPipeResponse HandleHello(SensorPipeRequest request)
+    {
+        if (request.ProbePolicy is not null)
+        {
+            _lhmProvider.ApplyProbePolicy(request.ProbePolicy);
+        }
+
+        return new SensorPipeResponse(
             ProtocolMajor: SensorProtocolConstants.ProtocolMajor,
             ProtocolMinor: SensorProtocolConstants.ProtocolMinor,
             RequestId: request.RequestId,
             Ok: true,
             ErrorCode: null,
             Diagnostics: BuildRedactedDiagnostics());
+    }
 
     private SensorPipeResponse HandleGetCapabilities(SensorPipeRequest request)
     {
@@ -543,6 +592,10 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                 case SensorCapabilityKind.GameFpsEtw:
                     available = authorized && _fpsProvider.IsAvailable;
                     statusCode = !authorized ? "CAPABILITY_NOT_AUTHORIZED" : _fpsProvider.StatusCode;
+                    break;
+                case SensorCapabilityKind.NetworkTrafficEtw:
+                    available = false;
+                    statusCode = !authorized ? "CAPABILITY_NOT_AUTHORIZED" : "NETWORK_ETW_PROVIDER_NOT_REGISTERED";
                     break;
                 default:
                     available = false;
@@ -612,6 +665,11 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             }
         }
 
+        if (request.ProbePolicy is not null)
+        {
+            _lhmProvider.ApplyProbePolicy(request.ProbePolicy);
+        }
+
         // Wake from idle sleep if needed and register active subscriber
         if (!hasSubscribedInSession)
         {
@@ -624,6 +682,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         }
 
         long nowMs = _monotonicClockMs();
+        long sampleStartTimestamp = Stopwatch.GetTimestamp();
         long seq = Interlocked.Increment(ref _sequenceId);
 
         List<DeviceDescriptor> devices = [];
@@ -677,6 +736,15 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             samples.AddRange(fpsSnap.Samples);
         }
 
+        long elapsedMs = Math.Max(0, (long)Stopwatch.GetElapsedTime(sampleStartTimestamp).TotalMilliseconds);
+        Interlocked.Exchange(ref _lastSamplingDurationMs, elapsedMs);
+        Interlocked.Exchange(ref _lastBatchTimestampMs, nowMs);
+
+        if (samples.Count > 0)
+        {
+            Interlocked.Increment(ref _progressSeq);
+        }
+
         TelemetryBatch batch = new(
             SequenceId: seq,
             MonotonicTimestampMs: nowMs,
@@ -717,6 +785,174 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             ErrorCode: null);
     }
 
+    private SensorPipeResponse HandleGetCatalogPage(SensorPipeRequest request)
+    {
+        if (!IsCapabilityAuthorized(SensorCapabilityKind.AdvancedHardwareSensors))
+        {
+            Interlocked.Increment(ref _unauthorizedCapabilityRejections);
+            return BuildErrorResponse(request.RequestId, "CAPABILITY_NOT_AUTHORIZED");
+        }
+
+        if (request.ProbePolicy is not null)
+        {
+            _lhmProvider.ApplyProbePolicy(request.ProbePolicy);
+        }
+
+        int offset = Math.Max(0, request.CatalogPageOffset ?? 0);
+        int limit = Math.Clamp(
+            request.CatalogPageLimit ?? SensorProtocolConstants.MaxCatalogPageEntries,
+            1,
+            SensorProtocolConstants.MaxCatalogPageEntries);
+
+        (long catalogVersion, IReadOnlyList<SensorCatalogEntry> rawEntries) =
+            _lhmProvider.GetCatalogSnapshot(_monotonicClockMs());
+
+        return BuildCatalogPageResponse(request.RequestId, catalogVersion, rawEntries, offset, limit);
+    }
+
+    internal static SensorPipeResponse BuildCatalogPageResponse(
+        string requestId,
+        long catalogVersion,
+        IReadOnlyList<SensorCatalogEntry> allEntries,
+        int offset,
+        int limit)
+    {
+        int totalEntries = allEntries.Count;
+        int safeOffset = Math.Max(0, offset);
+        int safeLimit = Math.Clamp(limit, 1, SensorProtocolConstants.MaxCatalogPageEntries);
+
+        if (safeOffset >= totalEntries)
+        {
+            return new SensorPipeResponse(
+                ProtocolMajor: SensorProtocolConstants.ProtocolMajor,
+                ProtocolMinor: SensorProtocolConstants.ProtocolMinor,
+                RequestId: requestId,
+                Ok: true,
+                ErrorCode: null,
+                CatalogPage: new SensorCatalogPage(
+                    CatalogVersion: catalogVersion,
+                    Offset: safeOffset,
+                    TotalEntries: totalEntries,
+                    HasMore: false,
+                    Entries: Array.Empty<SensorCatalogEntry>()));
+        }
+
+        // Reserve envelope budget so the full serialized SensorPipeResponse stays strictly <= MaxCatalogPageBytes (48 KiB).
+        const int envelopeReserveBytes = 512;
+        int entryByteBudget = Math.Max(1024, SensorProtocolConstants.MaxCatalogPageBytes - envelopeReserveBytes);
+        int accumulatedBytes = 0;
+
+        List<SensorCatalogEntry> pageEntries = new(Math.Min(safeLimit, totalEntries - safeOffset));
+        for (int i = safeOffset; i < totalEntries && pageEntries.Count < safeLimit; i++)
+        {
+            SensorCatalogEntry redacted = RedactCatalogEntry(allEntries[i]);
+            int entrySize = JsonSerializer.SerializeToUtf8Bytes(
+                redacted,
+                SensorProtocolJsonContext.Default.SensorCatalogEntry).Length + 1;
+
+            if (pageEntries.Count > 0 && accumulatedBytes + entrySize > entryByteBudget)
+            {
+                break;
+            }
+
+            pageEntries.Add(redacted);
+            accumulatedBytes += entrySize;
+        }
+
+        SensorPipeResponse response = CreateCatalogPageResponse(requestId, catalogVersion, safeOffset, totalEntries, pageEntries);
+
+        // Final exact UTF-8 payload verification against MaxCatalogPageBytes (48 KiB).
+        while (pageEntries.Count > 1 &&
+               JsonSerializer.SerializeToUtf8Bytes(response, SensorProtocolJsonContext.Default.SensorPipeResponse).Length >
+               SensorProtocolConstants.MaxCatalogPageBytes)
+        {
+            pageEntries.RemoveAt(pageEntries.Count - 1);
+            response = CreateCatalogPageResponse(requestId, catalogVersion, safeOffset, totalEntries, pageEntries);
+        }
+
+        return response;
+    }
+
+    private static SensorPipeResponse CreateCatalogPageResponse(
+        string requestId,
+        long catalogVersion,
+        int offset,
+        int totalEntries,
+        List<SensorCatalogEntry> pageEntries)
+    {
+        bool hasMore = offset + pageEntries.Count < totalEntries;
+        return new SensorPipeResponse(
+            ProtocolMajor: SensorProtocolConstants.ProtocolMajor,
+            ProtocolMinor: SensorProtocolConstants.ProtocolMinor,
+            RequestId: requestId,
+            Ok: true,
+            ErrorCode: null,
+            CatalogPage: new SensorCatalogPage(
+                CatalogVersion: catalogVersion,
+                Offset: offset,
+                TotalEntries: totalEntries,
+                HasMore: hasMore,
+                Entries: pageEntries.ToArray()));
+    }
+
+    private static SensorCatalogEntry RedactCatalogEntry(SensorCatalogEntry entry) =>
+        entry with
+        {
+            HardwareId = DiagnosticRedactor.Redact(entry.HardwareId),
+            ParentHardwareId = entry.ParentHardwareId is null ? null : DiagnosticRedactor.Redact(entry.ParentHardwareId),
+            HardwareName = DiagnosticRedactor.Redact(entry.HardwareName),
+            HardwareType = DiagnosticRedactor.Redact(entry.HardwareType),
+            SensorId = DiagnosticRedactor.Redact(entry.SensorId),
+            SensorName = DiagnosticRedactor.Redact(entry.SensorName),
+            SensorType = DiagnosticRedactor.Redact(entry.SensorType),
+            Unit = DiagnosticRedactor.Redact(entry.Unit)
+        };
+
+    private SensorPipeResponse HandleRequestRescan(SensorPipeRequest request)
+    {
+        if (!IsCapabilityAuthorized(SensorCapabilityKind.AdvancedHardwareSensors))
+        {
+            Interlocked.Increment(ref _unauthorizedCapabilityRejections);
+            return BuildErrorResponse(request.RequestId, "CAPABILITY_NOT_AUTHORIZED");
+        }
+
+        bool accepted;
+        long nowMs = _monotonicClockMs();
+        lock (_rescanLock)
+        {
+            if (_lastRescanAcceptedMs != long.MinValue && nowMs - _lastRescanAcceptedMs < _rescanCooldownMs)
+            {
+                accepted = false;
+            }
+            else
+            {
+                _lastRescanAcceptedMs = nowMs;
+                accepted = true;
+            }
+        }
+
+        if (accepted)
+        {
+            _lhmProvider.RequestRescan(nowMs);
+        }
+
+        return new SensorPipeResponse(
+            ProtocolMajor: SensorProtocolConstants.ProtocolMajor,
+            ProtocolMinor: SensorProtocolConstants.ProtocolMinor,
+            RequestId: request.RequestId,
+            Ok: true,
+            ErrorCode: null,
+            Diagnostics: BuildRedactedDiagnostics(),
+            RescanAccepted: accepted);
+    }
+
+    private SensorPipeResponse HandleConfigureNetworkExclusion(SensorPipeRequest request)
+    {
+        // Network ETW exclusion provider is not registered in this host configuration.
+        Interlocked.Increment(ref _unauthorizedCapabilityRejections);
+        return BuildErrorResponse(request.RequestId, "CAPABILITY_NOT_AUTHORIZED");
+    }
+
     private bool IsCapabilityAuthorized(SensorCapabilityKind kind)
     {
         if (kind == SensorCapabilityKind.GameFpsEtw)
@@ -729,7 +965,18 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
 
     public SensorHostDiagnosticSummary BuildRedactedDiagnostics()
     {
-        long uptimeSeconds = Math.Max(0, (_monotonicClockMs() - _startedTickMs) / 1000);
+        long nowMs = _monotonicClockMs();
+        long uptimeSeconds = Math.Max(0, (nowMs - _startedTickMs) / 1000);
+        PawnIoDetectionResult pawnIo = _lhmProvider.LatestPawnIoStatus;
+        string? pawnIoVersion = string.IsNullOrWhiteSpace(pawnIo.DriverVersion)
+            ? null
+            : DiagnosticRedactor.Redact(pawnIo.DriverVersion);
+
+        long lastBatchMs = Volatile.Read(ref _lastBatchTimestampMs);
+        long maxSampleAgeMs = lastBatchMs == long.MinValue
+            ? 0
+            : Math.Max(_lhmProvider.LastMaxSampleAgeMs, Math.Max(0, nowMs - lastBatchMs));
+
         return new SensorHostDiagnosticSummary(
             ServiceVersion: DiagnosticRedactor.Redact(_config.ServiceVersion),
             HostIdentityMode: DiagnosticRedactor.Redact(_config.HostIdentityMode),
@@ -737,7 +984,39 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             EtwFpsAuthorized: IsCapabilityAuthorized(SensorCapabilityKind.GameFpsEtw),
             ActiveSubscribers: _idleController.ActiveSubscribers,
             IdleSleeping: _idleController.IsIdleSleeping,
-            UptimeSeconds: uptimeSeconds);
+            UptimeSeconds: uptimeSeconds,
+            ProgressSeq: Volatile.Read(ref _progressSeq),
+            SamplingDurationMs: Volatile.Read(ref _lastSamplingDurationMs),
+            MaxSampleAgeMs: maxSampleAgeMs,
+            PawnIoVersion: pawnIoVersion,
+            PawnIoVersionSupported: pawnIo.VersionSupported,
+            FpsBackend: ResolveFpsBackendName(),
+            CatalogVersion: _lhmProvider.CatalogVersion);
+    }
+
+    private string ResolveFpsBackendName()
+    {
+        if (!IsCapabilityAuthorized(SensorCapabilityKind.GameFpsEtw))
+        {
+            return "Disabled";
+        }
+
+        if (_fpsProvider.UsingNativeFallback)
+        {
+            return "NativeEtw";
+        }
+
+        if (_fpsProvider.IsCaptureActive)
+        {
+            return "PresentMon";
+        }
+
+        if (_fpsProvider.StatusCode.Contains("NATIVE", StringComparison.OrdinalIgnoreCase))
+        {
+            return "NativeEtw";
+        }
+
+        return _fpsProvider.IsAvailable ? "PresentMon" : "Unavailable";
     }
 
     private static SensorPipeResponse BuildErrorResponse(string requestId, string errorCode) =>

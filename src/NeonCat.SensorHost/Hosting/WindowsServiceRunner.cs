@@ -6,7 +6,172 @@ using NeonCat.SensorHost.Server;
 namespace NeonCat.SensorHost.Hosting;
 
 /// <summary>
+/// Debounced Windows SCM power-event coordinator handling suspend pause and delayed post-resume hardware rebuilds.
+/// </summary>
+internal sealed class ServicePowerEventCoordinator : IDisposable
+{
+    public const uint ServiceAcceptPowerEvent = 0x00000040;
+    public const uint ServiceControlPowerEvent = 0x0000000D;
+    public const uint PbtApmSuspend = 0x0004;
+    public const uint PbtApmResumeSuspend = 0x0007;
+    public const uint PbtApmResumeAutomatic = 0x0012;
+    public const int DefaultResumeRebuildDelayMs = 3000;
+
+    private readonly Action _onSuspend;
+    private readonly Action _onResumeRebuild;
+    private readonly int _resumeDelayMs;
+    private readonly object _sync = new();
+
+    private CancellationTokenSource? _pendingResumeCts;
+    private bool _disposed;
+
+    public ServicePowerEventCoordinator(
+        Action onSuspend,
+        Action onResumeRebuild,
+        int resumeDelayMs = DefaultResumeRebuildDelayMs)
+    {
+        _onSuspend = onSuspend ?? throw new ArgumentNullException(nameof(onSuspend));
+        _onResumeRebuild = onResumeRebuild ?? throw new ArgumentNullException(nameof(onResumeRebuild));
+        _resumeDelayMs = Math.Max(0, resumeDelayMs);
+    }
+
+    public void HandlePowerEvent(uint eventType)
+    {
+        switch (eventType)
+        {
+            case PbtApmSuspend:
+                OnSuspend();
+                break;
+            case PbtApmResumeAutomatic:
+            case PbtApmResumeSuspend:
+                ScheduleDebouncedResumeRebuild();
+                break;
+        }
+    }
+
+    private void OnSuspend()
+    {
+        CancellationTokenSource? toCancel;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            toCancel = _pendingResumeCts;
+            _pendingResumeCts = null;
+        }
+
+        CancelAndDispose(toCancel);
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                _onSuspend();
+            }
+            catch
+            {
+            }
+        });
+    }
+
+    private void ScheduleDebouncedResumeRebuild()
+    {
+        CancellationTokenSource? previous;
+        CancellationTokenSource next;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            previous = _pendingResumeCts;
+            next = new CancellationTokenSource();
+            _pendingResumeCts = next;
+        }
+
+        CancelAndDispose(previous);
+
+        CancellationToken token = next.Token;
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                if (_resumeDelayMs > 0)
+                {
+                    await Task.Delay(_resumeDelayMs, token).ConfigureAwait(false);
+                }
+
+                if (token.IsCancellationRequested)
+                {
+                    return;
+                }
+
+                lock (_sync)
+                {
+                    if (_disposed || !ReferenceEquals(_pendingResumeCts, next))
+                    {
+                        return;
+                    }
+                    _pendingResumeCts = null;
+                }
+
+                _onResumeRebuild();
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch
+            {
+            }
+            finally
+            {
+                next.Dispose();
+            }
+        });
+    }
+
+    private static void CancelAndDispose(CancellationTokenSource? cts)
+    {
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? toCancel;
+        lock (_sync)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+            toCancel = _pendingResumeCts;
+            _pendingResumeCts = null;
+        }
+
+        CancelAndDispose(toCancel);
+    }
+}
+
+/// <summary>
 /// Native Windows Service Control Manager (SCM) runner for --service execution mode.
+/// Registers SERVICE_ACCEPT_POWEREVENT to pause hardware handles on suspend and safely rebuild after resume.
 /// </summary>
 public static unsafe class WindowsServiceRunner
 {
@@ -15,7 +180,15 @@ public static unsafe class WindowsServiceRunner
     private static SensorHostConfiguration? s_config;
     private static nint s_statusHandle;
     private static ManualResetEventSlim? s_stopSignal;
+    private static ServicePowerEventCoordinator? s_powerCoordinator;
     private static string s_serviceName = DefaultServiceName;
+
+    internal static uint BuildAcceptedControls(uint currentState) =>
+        currentState == Win32PipeInterop.ServiceRunning
+            ? Win32PipeInterop.ServiceAcceptStop |
+              Win32PipeInterop.ServiceAcceptShutdown |
+              ServicePowerEventCoordinator.ServiceAcceptPowerEvent
+            : 0u;
 
     public static int RunService(SensorHostConfiguration config, string serviceName = DefaultServiceName)
     {
@@ -69,6 +242,11 @@ public static unsafe class WindowsServiceRunner
         try
         {
             server = new HardenedSensorPipeServer(s_config!);
+            s_powerCoordinator = new ServicePowerEventCoordinator(
+                onSuspend: server.OnSystemPowerSuspend,
+                onResumeRebuild: server.OnSystemPowerResumeRebuild,
+                resumeDelayMs: ServicePowerEventCoordinator.DefaultResumeRebuildDelayMs);
+
             server.Start();
             ReportStatus(Win32PipeInterop.ServiceRunning, win32ExitCode: 0, waitHintMs: 0);
 
@@ -82,6 +260,9 @@ public static unsafe class WindowsServiceRunner
         }
         finally
         {
+            ServicePowerEventCoordinator? coordinator = Interlocked.Exchange(ref s_powerCoordinator, null);
+            coordinator?.Dispose();
+
             if (server is not null)
             {
                 server.DisposeAsync().AsTask().GetAwaiter().GetResult();
@@ -103,8 +284,14 @@ public static unsafe class WindowsServiceRunner
                 ReportStatus(Win32PipeInterop.ServiceStopPending, win32ExitCode: 0, waitHintMs: 5000);
                 s_stopSignal?.Set();
                 return Win32PipeInterop.ErrorSuccess;
+
+            case ServicePowerEventCoordinator.ServiceControlPowerEvent:
+                Volatile.Read(ref s_powerCoordinator)?.HandlePowerEvent(eventType);
+                return Win32PipeInterop.ErrorSuccess;
+
             case Win32PipeInterop.ServiceControlInterrogate:
                 return Win32PipeInterop.ErrorSuccess;
+
             default:
                 return Win32PipeInterop.ErrorSuccess;
         }
@@ -117,15 +304,11 @@ public static unsafe class WindowsServiceRunner
             return;
         }
 
-        uint controlsAccepted = currentState == Win32PipeInterop.ServiceRunning
-            ? Win32PipeInterop.ServiceAcceptStop | Win32PipeInterop.ServiceAcceptShutdown
-            : 0u;
-
         Win32PipeInterop.ServiceStatus status = new()
         {
             ServiceType = Win32PipeInterop.ServiceWin32OwnProcess,
             CurrentState = currentState,
-            ControlsAccepted = controlsAccepted,
+            ControlsAccepted = BuildAcceptedControls(currentState),
             Win32ExitCode = win32ExitCode,
             ServiceSpecificExitCode = 0,
             CheckPoint = 0,

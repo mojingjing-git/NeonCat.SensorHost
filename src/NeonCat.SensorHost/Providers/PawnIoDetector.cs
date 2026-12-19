@@ -33,7 +33,10 @@ public sealed record PawnIoDetectionResult(
     int? ServiceStartType,
     bool HvciEnabled,
     bool WingetAvailable,
-    PawnIoGuidanceDescriptor Guidance);
+    PawnIoGuidanceDescriptor Guidance,
+    bool VersionSupported = true,
+    bool LegacyUpgradeConflict = false,
+    string StatusCode = "OK");
 
 public sealed record PawnIoRegistrySnapshot(
     bool KeyPresent,
@@ -47,6 +50,7 @@ public interface IPawnIoProbeBackend
     PawnIoServiceStatus QueryServiceStatus();
     (bool IsInstalled, Version? Version) QueryLhmPawnIoStatus();
     string? ReadDriverFileVersion(string? rawImagePath);
+    string? ReadUninstallDisplayVersion() => null;
     bool IsHvciEnabled();
     bool IsWingetAvailable();
 }
@@ -54,6 +58,7 @@ public interface IPawnIoProbeBackend
 public sealed class WindowsPawnIoProbeBackend : IPawnIoProbeBackend
 {
     private const string PawnIoServiceRegPath = @"SYSTEM\CurrentControlSet\Services\PawnIO";
+    private const string PawnIoUninstallRegPath = @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\PawnIO";
     private const string HvciRegPath = @"SYSTEM\CurrentControlSet\Control\DeviceGuard\Scenarios\HypervisorEnforcedCodeIntegrity";
 
     public PawnIoRegistrySnapshot ReadServiceRegistry()
@@ -185,6 +190,27 @@ public sealed class WindowsPawnIoProbeBackend : IPawnIoProbeBackend
         }
     }
 
+    public string? ReadUninstallDisplayVersion()
+    {
+        try
+        {
+            foreach (RegistryView view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+            {
+                using RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                using RegistryKey? key = baseKey.OpenSubKey(PawnIoUninstallRegPath, writable: false);
+                if (key?.GetValue("DisplayVersion") is string ver && !string.IsNullOrWhiteSpace(ver))
+                {
+                    return ver.Trim();
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
     public bool IsHvciEnabled()
     {
         try
@@ -241,6 +267,13 @@ public sealed class PawnIoDetector
     public const string OfficialWingetCommand = "winget install --id namazso.PawnIO -e";
     public const string OfficialDownloadUrl = "https://pawnio.eu/";
     public const int Win32RebootRequiredExitCode = 3010;
+    public static readonly Version MinimumSupportedVersion = new(2, 2, 0, 0);
+    public static readonly Version LegacyConflictThresholdVersion = new(2, 1, 0, 0);
+
+    public const string StatusCodeOk = "OK";
+    public const string StatusCodeNotInstalled = "PAWNIO_DRIVER_NOT_INSTALLED";
+    public const string StatusCodeVersionUnsupported = "PAWNIO_VERSION_UNSUPPORTED";
+    public const string StatusCodeLegacyUpgradeConflict = "PAWNIO_LEGACY_UPGRADE_CONFLICT";
 
     private const string SecurityPostureNote =
         "PawnIO is a signed external driver compatible with Windows HVCI (Memory Integrity) and Secure Boot. " +
@@ -251,6 +284,72 @@ public sealed class PawnIoDetector
     public PawnIoDetector(IPawnIoProbeBackend? backend = null)
     {
         _backend = backend ?? new WindowsPawnIoProbeBackend();
+    }
+
+    public static bool TryParseDriverVersion(string? rawVersion, out Version? parsedVersion)
+    {
+        parsedVersion = null;
+        if (string.IsNullOrWhiteSpace(rawVersion))
+        {
+            return false;
+        }
+
+        string trimmed = rawVersion.Trim();
+        if (trimmed.StartsWith('v') || trimmed.StartsWith('V'))
+        {
+            trimmed = trimmed[1..].Trim();
+        }
+
+        int end = 0;
+        while (end < trimmed.Length && (char.IsAsciiDigit(trimmed[end]) || trimmed[end] == '.'))
+        {
+            end++;
+        }
+
+        if (end == 0)
+        {
+            return false;
+        }
+
+        string numericPart = trimmed[..end].TrimEnd('.');
+        if (!Version.TryParse(numericPart, out Version? parsed))
+        {
+            return false;
+        }
+
+        parsedVersion = new Version(
+            parsed.Major,
+            parsed.Minor,
+            parsed.Build >= 0 ? parsed.Build : 0,
+            parsed.Revision >= 0 ? parsed.Revision : 0);
+        return true;
+    }
+
+    public static (bool VersionSupported, bool LegacyUpgradeConflict, string StatusCode) EvaluateVersionStatus(
+        bool driverInstalled,
+        string? driverVersion)
+    {
+        if (!driverInstalled)
+        {
+            return (false, false, StatusCodeNotInstalled);
+        }
+
+        if (!TryParseDriverVersion(driverVersion, out Version? parsed) || parsed is null)
+        {
+            return (true, false, StatusCodeOk);
+        }
+
+        if (parsed < LegacyConflictThresholdVersion)
+        {
+            return (false, true, StatusCodeLegacyUpgradeConflict);
+        }
+
+        if (parsed < MinimumSupportedVersion)
+        {
+            return (false, false, StatusCodeVersionUnsupported);
+        }
+
+        return (true, false, StatusCodeOk);
     }
 
     public PawnIoDetectionResult Detect()
@@ -264,14 +363,20 @@ public sealed class PawnIoDetector
         bool driverInstalled = reg.KeyPresent || lhmInstalled ||
             svcStatus is PawnIoServiceStatus.Running or PawnIoServiceStatus.Stopped or PawnIoServiceStatus.StartPending;
 
-        string? driverVersion = lhmVersion?.ToString() ?? _backend.ReadDriverFileVersion(reg.ImagePath);
+        string? driverVersion = lhmVersion?.ToString()
+            ?? _backend.ReadDriverFileVersion(reg.ImagePath)
+            ?? _backend.ReadUninstallDisplayVersion();
+
+        (bool versionSupported, bool legacyConflict, string statusCode) =
+            EvaluateVersionStatus(driverInstalled, driverVersion);
 
         PawnIoGuidanceDescriptor guidance = EvaluateGuidance(
             driverInstalled: driverInstalled,
             serviceStatus: svcStatus,
             wingetAvailable: wingetAvailable,
             hvciEnabled: hvciEnabled,
-            lastWingetExitCode: null);
+            lastWingetExitCode: null,
+            driverVersion: driverVersion);
 
         return new PawnIoDetectionResult(
             RegistryKeyPresent: reg.KeyPresent,
@@ -281,7 +386,10 @@ public sealed class PawnIoDetector
             ServiceStartType: reg.StartType,
             HvciEnabled: hvciEnabled,
             WingetAvailable: wingetAvailable,
-            Guidance: guidance);
+            Guidance: guidance,
+            VersionSupported: versionSupported,
+            LegacyUpgradeConflict: legacyConflict,
+            StatusCode: statusCode);
     }
 
     public static PawnIoGuidanceDescriptor EvaluateGuidance(
@@ -289,7 +397,8 @@ public sealed class PawnIoDetector
         PawnIoServiceStatus serviceStatus,
         bool wingetAvailable,
         bool hvciEnabled,
-        int? lastWingetExitCode = null)
+        int? lastWingetExitCode = null,
+        string? driverVersion = null)
     {
         if (lastWingetExitCode == Win32RebootRequiredExitCode)
         {
@@ -306,6 +415,33 @@ public sealed class PawnIoDetector
 
         if (driverInstalled)
         {
+            (bool versionSupported, bool legacyConflict, _) = EvaluateVersionStatus(driverInstalled: true, driverVersion);
+            if (legacyConflict)
+            {
+                return new PawnIoGuidanceDescriptor(
+                    WingetCommand: OfficialWingetCommand,
+                    OfficialDownloadUrl: OfficialDownloadUrl,
+                    WingetAvailable: wingetAvailable,
+                    HvciEnabled: hvciEnabled,
+                    RebootRequired: true,
+                    RecommendedActionCode: "UNINSTALL_LEGACY_PAWNIO_BEFORE_UPGRADE",
+                    Summary: $"Installed PawnIO driver version ({driverVersion}) is below {LegacyConflictThresholdVersion} and cannot be overwritten in-place. Uninstall the legacy PawnIO driver first (reboot if prompted), then install PawnIO {MinimumSupportedVersion} or newer.",
+                    SecurityNote: SecurityPostureNote);
+            }
+
+            if (!versionSupported)
+            {
+                return new PawnIoGuidanceDescriptor(
+                    WingetCommand: OfficialWingetCommand,
+                    OfficialDownloadUrl: OfficialDownloadUrl,
+                    WingetAvailable: wingetAvailable,
+                    HvciEnabled: hvciEnabled,
+                    RebootRequired: false,
+                    RecommendedActionCode: "UPGRADE_PAWNIO_TO_SUPPORTED_VERSION",
+                    Summary: $"Installed PawnIO driver version ({driverVersion}) is below minimum supported version {MinimumSupportedVersion}. Upgrade via '{OfficialWingetCommand}' or {OfficialDownloadUrl}.",
+                    SecurityNote: SecurityPostureNote);
+            }
+
             string statusAction = serviceStatus == PawnIoServiceStatus.Running
                 ? "PAWNIO_READY"
                 : "PAWNIO_INSTALLED_ON_DEMAND";
