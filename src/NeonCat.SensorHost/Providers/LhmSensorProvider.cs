@@ -1,6 +1,8 @@
 using System.Security.Principal;
+using DiskInfoToolkit.Enums.Interop;
 using LibreHardwareMonitor.Hardware;
 using LibreHardwareMonitor.Hardware.Gpu;
+using LibreHardwareMonitor.Hardware.Storage;
 using NeonCat.Contracts;
 using NeonCat.Protocol;
 
@@ -41,7 +43,8 @@ public enum LhmHardwareSubsystems
     Gpu = 1 << 1,
     Motherboard = 1 << 2,
     Cooler = 1 << 3,
-    All = Cpu | Gpu | Motherboard | Cooler
+    Storage = 1 << 4,
+    All = Cpu | Gpu | Motherboard | Cooler | Storage
 }
 
 /// <summary>
@@ -279,7 +282,10 @@ public sealed record LhmPollContext(
     LhmHardwareSubsystems ActiveSubsystems,
     bool AllowWakeDiscreteGpu,
     bool EnableControllers,
-    ControllerDeviceExclusion ControllerExclusion);
+    ControllerDeviceExclusion ControllerExclusion,
+    bool PolicyAllowsGpu = true,
+    bool EnableStorage = false,
+    bool ExcludeUsbStorage = true);
 
 public interface ILhmHardwareReader : IDisposable
 {
@@ -292,6 +298,8 @@ public interface ILhmHardwareReader : IDisposable
 public interface IAdvancedLhmHardwareReader : ILhmHardwareReader
 {
     bool IsControllerEnabled { get; }
+    bool IsGpuEnabled => true;
+    bool IsStorageEnabled => false;
     int RebuildCount { get; }
     int HistoryDisabledSensorCount { get; }
     int GpuWarmupCount { get; }
@@ -300,6 +308,17 @@ public interface IAdvancedLhmHardwareReader : ILhmHardwareReader
     IReadOnlyList<RawHardwareSensorReading> UpdateAndReadFiltered(LhmPollContext context, long monotonicTimestampMs);
     IReadOnlyList<SensorCatalogEntry> ReadCatalogEntries(LhmPollContext context, long monotonicTimestampMs);
     void Rebuild(bool controllerEnabled, long monotonicTimestampMs);
+    void Rebuild(
+        bool controllerEnabled,
+        bool policyAllowsGpu,
+        bool allowWakeDiscreteGpu,
+        bool storageEnabled,
+        long monotonicTimestampMs) => Rebuild(controllerEnabled, monotonicTimestampMs);
+    bool NeedsSessionRebuild(
+        bool controllerEnabled,
+        bool policyAllowsGpu,
+        bool allowWakeDiscreteGpu,
+        bool storageEnabled) => IsControllerEnabled != controllerEnabled;
 }
 
 /// <summary>
@@ -312,6 +331,7 @@ public interface ILhmComputerSession : IDisposable
     bool IsMotherboardEnabled { get; set; }
     bool IsControllerEnabled { get; set; }
     bool IsGpuEnabled { get; set; }
+    bool IsStorageEnabled { get => false; set { } }
     IReadOnlyList<IHardware> Hardware { get; }
 
     void Open();
@@ -326,7 +346,7 @@ internal sealed class LiveLhmComputerSession : ILhmComputerSession
         IsCpuEnabled = true,
         IsMotherboardEnabled = true,
         IsControllerEnabled = false,
-        IsGpuEnabled = true,
+        IsGpuEnabled = false,
         IsMemoryEnabled = false,
         IsNetworkEnabled = false,
         IsStorageEnabled = false,
@@ -356,6 +376,12 @@ internal sealed class LiveLhmComputerSession : ILhmComputerSession
     {
         get => _computer.IsGpuEnabled;
         set => _computer.IsGpuEnabled = value;
+    }
+
+    public bool IsStorageEnabled
+    {
+        get => _computer.IsStorageEnabled;
+        set => _computer.IsStorageEnabled = value;
     }
 
     public IReadOnlyList<IHardware> Hardware =>
@@ -393,6 +419,11 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
 
     private ILhmComputerSession? _session;
     private bool _desiredControllerEnabled;
+    private bool _desiredPolicyAllowsGpu = true;
+    private bool _desiredAllowWakeDiscreteGpu;
+    private bool _desiredStorageEnabled;
+    private bool _sessionGpuEnabled;
+    private bool _sessionStorageEnabled;
     private int _rebuildCount;
     private int _historyDisabledSensorCount;
     private int _gpuWarmupCount;
@@ -402,6 +433,8 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
 
     public bool IsOpen { get; private set; }
     public bool IsControllerEnabled { get; private set; }
+    public bool IsGpuEnabled => _sessionGpuEnabled;
+    public bool IsStorageEnabled => _sessionStorageEnabled;
     public int RebuildCount => Volatile.Read(ref _rebuildCount);
     public int HistoryDisabledSensorCount => Volatile.Read(ref _historyDisabledSensorCount);
     public int GpuWarmupCount => Volatile.Read(ref _gpuWarmupCount);
@@ -431,7 +464,8 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
             return;
         }
 
-        OpenInternal(_desiredControllerEnabled);
+        bool gpuEnabled = EvaluateDesiredGpuEnabled(_desiredPolicyAllowsGpu, _desiredAllowWakeDiscreteGpu, out _);
+        OpenInternal(_desiredControllerEnabled, gpuEnabled, _desiredStorageEnabled);
     }
 
     public void Close()
@@ -451,27 +485,71 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
             _session = null;
             _gpuMetadataCache.Clear();
             _slowScanLastUpdateMs.Clear();
+            _sessionGpuEnabled = false;
+            _sessionStorageEnabled = false;
             IsOpen = false;
         }
     }
 
-    public void Rebuild(bool controllerEnabled, long monotonicTimestampMs)
+    public void Rebuild(bool controllerEnabled, long monotonicTimestampMs) =>
+        Rebuild(
+            controllerEnabled,
+            _desiredPolicyAllowsGpu,
+            _desiredAllowWakeDiscreteGpu,
+            _desiredStorageEnabled,
+            monotonicTimestampMs);
+
+    public void Rebuild(
+        bool controllerEnabled,
+        bool policyAllowsGpu,
+        bool allowWakeDiscreteGpu,
+        bool storageEnabled,
+        long monotonicTimestampMs)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         _desiredControllerEnabled = controllerEnabled;
+        _desiredPolicyAllowsGpu = policyAllowsGpu;
+        _desiredAllowWakeDiscreteGpu = allowWakeDiscreteGpu;
+        _desiredStorageEnabled = storageEnabled;
+
+        bool gpuEnabled = EvaluateDesiredGpuEnabled(policyAllowsGpu, allowWakeDiscreteGpu, out _);
         Close();
-        OpenInternal(controllerEnabled);
+        OpenInternal(controllerEnabled, gpuEnabled, storageEnabled);
         Interlocked.Increment(ref _rebuildCount);
         _consecutiveUpdateFailureCount = 0;
+    }
+
+    public bool NeedsSessionRebuild(
+        bool controllerEnabled,
+        bool policyAllowsGpu,
+        bool allowWakeDiscreteGpu,
+        bool storageEnabled) =>
+        NeedsSessionRebuild(controllerEnabled, policyAllowsGpu, allowWakeDiscreteGpu, storageEnabled, out _, out _);
+
+    private bool NeedsSessionRebuild(
+        bool controllerEnabled,
+        bool policyAllowsGpu,
+        bool allowWakeDiscreteGpu,
+        bool storageEnabled,
+        out bool desiredGpuEnabled,
+        out IReadOnlyList<SleepingGpuInfo> presentGpus)
+    {
+        desiredGpuEnabled = EvaluateDesiredGpuEnabled(policyAllowsGpu, allowWakeDiscreteGpu, out presentGpus);
+        return IsControllerEnabled != controllerEnabled ||
+               _sessionGpuEnabled != desiredGpuEnabled ||
+               _sessionStorageEnabled != storageEnabled;
     }
 
     public IReadOnlyList<RawHardwareSensorReading> UpdateAndReadAll()
     {
         LhmPollContext fullContext = new(
-            ActiveSubsystems: LhmHardwareSubsystems.All,
+            ActiveSubsystems: LhmHardwareSubsystems.Cpu | LhmHardwareSubsystems.Gpu | LhmHardwareSubsystems.Motherboard | LhmHardwareSubsystems.Cooler,
             AllowWakeDiscreteGpu: false,
             EnableControllers: _desiredControllerEnabled,
-            ControllerExclusion: new ControllerDeviceExclusion());
+            ControllerExclusion: new ControllerDeviceExclusion(),
+            PolicyAllowsGpu: true,
+            EnableStorage: _desiredStorageEnabled,
+            ExcludeUsbStorage: true);
         return UpdateAndReadFiltered(fullContext, Environment.TickCount64);
     }
 
@@ -480,13 +558,29 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(context);
 
+        _desiredControllerEnabled = context.EnableControllers;
+        _desiredPolicyAllowsGpu = context.PolicyAllowsGpu;
+        _desiredAllowWakeDiscreteGpu = context.AllowWakeDiscreteGpu;
+        _desiredStorageEnabled = context.EnableStorage;
+
+        IReadOnlyList<SleepingGpuInfo> presentGpus;
         if (!IsOpen)
         {
-            OpenInternal(context.EnableControllers);
+            bool desiredGpu = EvaluateDesiredGpuEnabled(context.PolicyAllowsGpu, context.AllowWakeDiscreteGpu, out presentGpus);
+            OpenInternal(context.EnableControllers, desiredGpu, context.EnableStorage);
         }
-        else if (IsControllerEnabled != context.EnableControllers)
+        else if (NeedsSessionRebuild(
+                     context.EnableControllers,
+                     context.PolicyAllowsGpu,
+                     context.AllowWakeDiscreteGpu,
+                     context.EnableStorage,
+                     out bool desiredGpu,
+                     out presentGpus))
         {
-            Rebuild(context.EnableControllers, monotonicTimestampMs);
+            Close();
+            OpenInternal(context.EnableControllers, desiredGpu, context.EnableStorage);
+            Interlocked.Increment(ref _rebuildCount);
+            _consecutiveUpdateFailureCount = 0;
         }
 
         if (_session is null)
@@ -495,9 +589,10 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         }
 
         IReadOnlyList<IHardware> rootHardware = _session.Hardware;
-        bool hasIntegratedGpu = DetectHasIntegratedGpu(rootHardware);
+        bool hasIntegratedGpu = DetectHasIntegratedGpu(rootHardware) || presentGpus.Any(static g => !g.IsDiscrete);
 
         List<RawHardwareSensorReading> readings = [];
+        List<GpuHardwareMetadata> coveredGpus = [];
         int attemptedUpdates = 0;
         int failedUpdates = 0;
 
@@ -523,6 +618,13 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
                 continue;
             }
 
+            if (hardware.HardwareType == HardwareType.Storage &&
+                context.ExcludeUsbStorage &&
+                IsUsbOrRemovableStorageHardware(hardware, hwId, hwName))
+            {
+                continue;
+            }
+
             if (LhmSensorProvider.IsGpuHardwareType(hardware.HardwareType))
             {
                 CollectGpuHardware(
@@ -533,6 +635,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
                     hasIntegratedGpu,
                     monotonicTimestampMs,
                     readings,
+                    coveredGpus,
                     ref attemptedUpdates,
                     ref failedUpdates);
                 continue;
@@ -591,6 +694,11 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
                 ref failedUpdates);
         }
 
+        if ((context.ActiveSubsystems & LhmHardwareSubsystems.Gpu) != 0 && !context.AllowWakeDiscreteGpu)
+        {
+            AppendSynthesizedSleepingGpus(presentGpus, coveredGpus, monotonicTimestampMs, readings);
+        }
+
         if (failedUpdates > 0)
         {
             _consecutiveUpdateFailureCount++;
@@ -601,7 +709,12 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
                 _lastAutoRebuildMs = monotonicTimestampMs;
                 try
                 {
-                    Rebuild(context.EnableControllers, monotonicTimestampMs);
+                    Rebuild(
+                        context.EnableControllers,
+                        context.PolicyAllowsGpu,
+                        context.AllowWakeDiscreteGpu,
+                        context.EnableStorage,
+                        monotonicTimestampMs);
                 }
                 catch
                 {
@@ -622,13 +735,29 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentNullException.ThrowIfNull(context);
 
+        _desiredControllerEnabled = context.EnableControllers;
+        _desiredPolicyAllowsGpu = context.PolicyAllowsGpu;
+        _desiredAllowWakeDiscreteGpu = context.AllowWakeDiscreteGpu;
+        _desiredStorageEnabled = context.EnableStorage;
+
+        IReadOnlyList<SleepingGpuInfo> presentGpus;
         if (!IsOpen)
         {
-            OpenInternal(context.EnableControllers);
+            bool desiredGpu = EvaluateDesiredGpuEnabled(context.PolicyAllowsGpu, context.AllowWakeDiscreteGpu, out presentGpus);
+            OpenInternal(context.EnableControllers, desiredGpu, context.EnableStorage);
         }
-        else if (IsControllerEnabled != context.EnableControllers)
+        else if (NeedsSessionRebuild(
+                     context.EnableControllers,
+                     context.PolicyAllowsGpu,
+                     context.AllowWakeDiscreteGpu,
+                     context.EnableStorage,
+                     out bool desiredGpu,
+                     out presentGpus))
         {
-            Rebuild(context.EnableControllers, monotonicTimestampMs);
+            Close();
+            OpenInternal(context.EnableControllers, desiredGpu, context.EnableStorage);
+            Interlocked.Increment(ref _rebuildCount);
+            _consecutiveUpdateFailureCount = 0;
         }
 
         if (_session is null)
@@ -637,7 +766,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         }
 
         IReadOnlyList<IHardware> rootHardware = _session.Hardware;
-        bool hasIntegratedGpu = DetectHasIntegratedGpu(rootHardware);
+        bool hasIntegratedGpu = DetectHasIntegratedGpu(rootHardware) || presentGpus.Any(static g => !g.IsDiscrete);
         List<SensorCatalogEntry> entries = [];
 
         foreach (IHardware hardware in rootHardware)
@@ -647,11 +776,23 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
                 continue;
             }
 
+            if (hardware.HardwareType == HardwareType.Storage && !context.EnableStorage)
+            {
+                continue;
+            }
+
             string hwId = hardware.Identifier?.ToString() ?? hardware.HardwareType.ToString();
             string hwName = hardware.Name ?? hardware.HardwareType.ToString();
 
             if (IsControllerExclusionTarget(hardware.HardwareType) &&
                 context.ControllerExclusion.IsExcluded(hwId, hwName))
+            {
+                continue;
+            }
+
+            if (hardware.HardwareType == HardwareType.Storage &&
+                context.ExcludeUsbStorage &&
+                IsUsbOrRemovableStorageHardware(hardware, hwId, hwName))
             {
                 continue;
             }
@@ -680,16 +821,58 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         return entries;
     }
 
-    private void OpenInternal(bool controllerEnabled)
+    private bool EvaluateDesiredGpuEnabled(
+        bool policyAllowsGpu,
+        bool allowWakeDiscreteGpu,
+        out IReadOnlyList<SleepingGpuInfo> presentGpus)
+    {
+        if (!policyAllowsGpu)
+        {
+            presentGpus = Array.Empty<SleepingGpuInfo>();
+            return false;
+        }
+
+        presentGpus = InspectPresentGpusSafe();
+        if (allowWakeDiscreteGpu)
+        {
+            return true;
+        }
+
+        for (int i = 0; i < presentGpus.Count; i++)
+        {
+            SleepingGpuInfo gpu = presentGpus[i];
+            if (gpu.IsDiscrete && !GpuPowerStateProbe.IsAwakePowerState(gpu.PowerState))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private IReadOnlyList<SleepingGpuInfo> InspectPresentGpusSafe()
+    {
+        try
+        {
+            return _gpuPowerStateProbe.InspectPresentGpus() ?? Array.Empty<SleepingGpuInfo>();
+        }
+        catch
+        {
+            return Array.Empty<SleepingGpuInfo>();
+        }
+    }
+
+    private void OpenInternal(bool controllerEnabled, bool gpuEnabled, bool storageEnabled)
     {
         ILhmComputerSession session = _sessionFactory();
         try
         {
             session.IsCpuEnabled = true;
             session.IsMotherboardEnabled = true;
-            session.IsGpuEnabled = true;
-            // Pre-construction gate: MUST be configured BEFORE Open() touches any HID/USB controller group.
+            // Pre-construction gates: MUST be configured BEFORE Open() touches NVAPI/ADL, HID/USB controllers, or disk SMART handles.
+            session.IsGpuEnabled = gpuEnabled;
             session.IsControllerEnabled = controllerEnabled;
+            session.IsStorageEnabled = storageEnabled;
 
             session.Open();
 
@@ -699,6 +882,9 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
 
             _session = session;
             _desiredControllerEnabled = controllerEnabled;
+            _desiredStorageEnabled = storageEnabled;
+            _sessionGpuEnabled = gpuEnabled;
+            _sessionStorageEnabled = storageEnabled;
             IsControllerEnabled = controllerEnabled;
             IsOpen = true;
             _gpuMetadataCache.Clear();
@@ -714,6 +900,120 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         }
     }
 
+    private static void AppendSynthesizedSleepingGpus(
+        IReadOnlyList<SleepingGpuInfo> presentGpus,
+        IReadOnlyList<GpuHardwareMetadata> coveredGpus,
+        long monotonicTimestampMs,
+        List<RawHardwareSensorReading> readings)
+    {
+        int synthIndex = 0;
+        for (int i = 0; i < presentGpus.Count; i++)
+        {
+            SleepingGpuInfo gpu = presentGpus[i];
+            if (!gpu.IsDiscrete || GpuPowerStateProbe.IsAwakePowerState(gpu.PowerState))
+            {
+                continue;
+            }
+
+            if (IsGpuAlreadyCovered(gpu, coveredGpus))
+            {
+                continue;
+            }
+
+            HardwareType hwType = InferGpuHardwareType(gpu.VendorId, gpu.Vendor);
+            string hwId = BuildSyntheticSleepingGpuHardwareId(gpu, hwType, synthIndex++);
+            string hwName = string.IsNullOrWhiteSpace(gpu.DeviceName)
+                ? $"{gpu.Vendor} Discrete GPU"
+                : gpu.DeviceName;
+            string powerState = string.IsNullOrWhiteSpace(gpu.PowerState)
+                ? GpuPowerStateProbe.PowerStateD3
+                : gpu.PowerState;
+
+            readings.Add(new RawHardwareSensorReading(
+                HardwareType: hwType,
+                HardwareName: hwName,
+                HardwareIdentifier: hwId,
+                SensorType: SensorType.Temperature,
+                SensorName: "__gpu_sleep_marker__",
+                Value: null,
+                VendorId: gpu.VendorId,
+                DeviceIdHex: gpu.DeviceIdHex,
+                PciBus: gpu.PciBus,
+                PciDevice: gpu.PciDevice,
+                PciFunction: gpu.PciFunction,
+                SensorIdentifier: $"{hwId}/sleep",
+                ParentHardwareIdentifier: null,
+                MaxValue: null,
+                PowerState: powerState,
+                SkippedForSleep: true,
+                ObservedTimestampMs: monotonicTimestampMs));
+        }
+    }
+
+    private static bool IsGpuAlreadyCovered(SleepingGpuInfo candidate, IReadOnlyList<GpuHardwareMetadata> covered)
+    {
+        for (int i = 0; i < covered.Count; i++)
+        {
+            GpuHardwareMetadata existing = covered[i];
+            if (!string.IsNullOrWhiteSpace(candidate.PnpInstanceId) &&
+                !string.IsNullOrWhiteSpace(existing.NormalizedPnpId) &&
+                string.Equals(candidate.PnpInstanceId, existing.NormalizedPnpId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (candidate.PciBus.HasValue && candidate.PciDevice.HasValue && candidate.PciFunction.HasValue &&
+                existing.PciBus == candidate.PciBus &&
+                existing.PciDevice == candidate.PciDevice &&
+                existing.PciFunction == candidate.PciFunction)
+            {
+                return true;
+            }
+
+            if (candidate.VendorId != 0 && candidate.DeviceIdHex != 0 &&
+                existing.VendorId == candidate.VendorId &&
+                existing.DeviceIdHex == candidate.DeviceIdHex &&
+                !candidate.PciBus.HasValue && !existing.PciBus.HasValue)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static HardwareType InferGpuHardwareType(uint vendorId, string? vendor) => vendorId switch
+    {
+        0x10DE => HardwareType.GpuNvidia,
+        0x1002 => HardwareType.GpuAmd,
+        0x8086 => HardwareType.GpuIntel,
+        _ when string.Equals(vendor, "AMD", StringComparison.OrdinalIgnoreCase) => HardwareType.GpuAmd,
+        _ when string.Equals(vendor, "Intel", StringComparison.OrdinalIgnoreCase) => HardwareType.GpuIntel,
+        _ => HardwareType.GpuNvidia
+    };
+
+    private static string BuildSyntheticSleepingGpuHardwareId(SleepingGpuInfo gpu, HardwareType hwType, int index)
+    {
+        string prefix = hwType switch
+        {
+            HardwareType.GpuAmd => "/gpu-amd-sleeping",
+            HardwareType.GpuIntel => "/gpu-intel-sleeping",
+            _ => "/gpu-nvidia-sleeping"
+        };
+
+        if (gpu.PciBus.HasValue && gpu.PciDevice.HasValue && gpu.PciFunction.HasValue)
+        {
+            return $"{prefix}/pci-{gpu.PciBus.Value:x2}-{gpu.PciDevice.Value:x2}-{gpu.PciFunction.Value:x}";
+        }
+
+        if (!string.IsNullOrWhiteSpace(gpu.PnpInstanceId))
+        {
+            return $"{prefix}/{gpu.PnpInstanceId}";
+        }
+
+        return $"{prefix}/{index}";
+    }
+
     private void CollectGpuHardware(
         IHardware hardware,
         string hwId,
@@ -722,10 +1022,12 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         bool hasIntegratedGpu,
         long monotonicTimestampMs,
         List<RawHardwareSensorReading> readings,
+        List<GpuHardwareMetadata> coveredGpus,
         ref int attemptedUpdates,
         ref int failedUpdates)
     {
         GpuHardwareMetadata gpuMeta = ResolveGpuMetadata(hardware, hwId);
+        coveredGpus.Add(gpuMeta);
         bool isDiscrete = LhmSensorProvider.InferIsDiscreteGpu(hardware.HardwareType, hwName);
         string powerState = QueryGpuPowerState(gpuMeta);
 
@@ -1050,6 +1352,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         HardwareType.GpuNvidia or HardwareType.GpuAmd or HardwareType.GpuIntel => LhmHardwareSubsystems.Gpu,
         HardwareType.Motherboard or HardwareType.SuperIO or HardwareType.EmbeddedController => LhmHardwareSubsystems.Motherboard,
         HardwareType.Cooler or HardwareType.PowerMonitor or HardwareType.Psu => LhmHardwareSubsystems.Cooler,
+        HardwareType.Storage => LhmHardwareSubsystems.Storage,
         _ => LhmHardwareSubsystems.None
     };
 
@@ -1059,7 +1362,78 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         HardwareType.EmbeddedController or
         HardwareType.Cooler or
         HardwareType.PowerMonitor or
-        HardwareType.Psu;
+        HardwareType.Psu or
+        HardwareType.Storage;
+
+    public static bool IsUsbOrRemovableStorageHardware(IHardware hardware, string? hwId = null, string? hwName = null)
+    {
+        if (hardware is null || hardware.HardwareType != HardwareType.Storage)
+        {
+            return false;
+        }
+
+        if (hardware is StorageDevice storageDevice && storageDevice.Storage is not null)
+        {
+            if (storageDevice.Storage.IsRemoveableMedia ||
+                storageDevice.Storage.BusType is StorageBusType.BusTypeUsb
+                    or StorageBusType.BusTypeSd
+                    or StorageBusType.BusTypeMmc
+                    or StorageBusType.BusType1394)
+            {
+                return true;
+            }
+
+            string? storageDevId = storageDevice.Storage.DeviceID;
+            if (!string.IsNullOrWhiteSpace(storageDevId) &&
+                (storageDevId.Contains(@"USBSTOR\", StringComparison.OrdinalIgnoreCase) ||
+                 storageDevId.Contains(@"USB\", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        if (hardware.Properties is not null)
+        {
+            if (hardware.Properties.TryGetValue("IsRemovable", out string? removableProp) &&
+                string.Equals(removableProp?.Trim(), "true", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
+            if (hardware.Properties.TryGetValue("BusType", out string? busTypeProp) &&
+                !string.IsNullOrWhiteSpace(busTypeProp))
+            {
+                string bt = busTypeProp.Trim();
+                if (string.Equals(bt, "USB", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(bt, "BusTypeUsb", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(bt, "SD", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(bt, "MMC", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(bt, "7", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+            }
+
+            if (hardware.Properties.TryGetValue("DeviceId", out string? propDeviceId) &&
+                !string.IsNullOrWhiteSpace(propDeviceId) &&
+                (propDeviceId.Contains("USBSTOR", StringComparison.OrdinalIgnoreCase) ||
+                 propDeviceId.Contains(@"USB\", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        string effectiveId = hwId ?? hardware.Identifier?.ToString() ?? string.Empty;
+        if (effectiveId.Contains("/usb/", StringComparison.OrdinalIgnoreCase) ||
+            effectiveId.Contains("usbstor", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        string effectiveName = hwName ?? hardware.Name ?? string.Empty;
+        return effectiveName.Contains("USB", StringComparison.OrdinalIgnoreCase) ||
+               effectiveName.Contains("Removable", StringComparison.OrdinalIgnoreCase);
+    }
 
     public static bool IsControllerExclusionTarget(HardwareType hwType) => hwType is
         HardwareType.Cooler or
@@ -1149,6 +1523,7 @@ public sealed class LhmSensorProvider : ISensorProvider
         SensorMetricCatalog.GpuTemperatureHotspot,
         SensorMetricCatalog.GpuTemperatureCore,
         SensorMetricCatalog.GpuTemperatureMemory,
+        SensorMetricCatalog.GpuFanSpeed,
         SensorMetricCatalog.MotherboardTemperaturePrimary,
         SensorMetricCatalog.MotherboardTemperatureVrm,
         SensorMetricCatalog.MotherboardTemperatureChipset,
@@ -1156,7 +1531,8 @@ public sealed class LhmSensorProvider : ISensorProvider
         SensorMetricCatalog.FanCaseRpm,
         SensorMetricCatalog.FanAioPumpRpm,
         SensorMetricCatalog.LiquidTemperatureCoolant,
-        SensorMetricCatalog.LiquidFlowRate
+        SensorMetricCatalog.LiquidFlowRate,
+        SensorMetricCatalog.DiskTemperature
     ];
 
     private readonly PawnIoDetector _pawnIoDetector;
@@ -1196,6 +1572,12 @@ public sealed class LhmSensorProvider : ISensorProvider
 
     public bool IsControllerEnabled =>
         _reader is IAdvancedLhmHardwareReader advanced && advanced.IsControllerEnabled;
+
+    public bool IsGpuEnabled =>
+        _reader is not IAdvancedLhmHardwareReader advanced || advanced.IsGpuEnabled;
+
+    public bool IsStorageEnabled =>
+        _reader is IAdvancedLhmHardwareReader advanced && advanced.IsStorageEnabled;
 
     public int RebuildCount =>
         _reader is IAdvancedLhmHardwareReader advanced ? advanced.RebuildCount : Volatile.Read(ref _providerRebuildCount);
@@ -1296,6 +1678,12 @@ public sealed class LhmSensorProvider : ISensorProvider
             ControllerProbeMode nextMode = ControllerProbePolicy.ParseMode(policy.ControllerProbeMode);
             bool modeChanged = nextMode != _controllerProbeMode;
             bool activeSubsystemsChanged = !SequenceEqualsOrdinalIgnoreCase(_probePolicy.ActiveSubsystems, policy.ActiveSubsystems);
+            bool allowWakeChanged = _probePolicy.AllowWakeDiscreteGpu != policy.AllowWakeDiscreteGpu;
+            bool diskModeChanged = !string.Equals(
+                NormalizeDiskProbeMode(_probePolicy.DiskProbeMode),
+                NormalizeDiskProbeMode(policy.DiskProbeMode),
+                StringComparison.OrdinalIgnoreCase);
+            bool excludeUsbChanged = _probePolicy.ExcludeUsbStorage != policy.ExcludeUsbStorage;
             bool preferredVoltageChanged = !string.Equals(
                 GetPreferredSensorId(_probePolicy.PreferredSensors, SensorMetricCatalog.CpuVoltage),
                 GetPreferredSensorId(policy.PreferredSensors, SensorMetricCatalog.CpuVoltage),
@@ -1317,17 +1705,34 @@ public sealed class LhmSensorProvider : ISensorProvider
                 _cpuVoltageNeedsMotherboardSlowScan = true;
             }
 
-            if (_reader is IAdvancedLhmHardwareReader advanced && advanced.IsOpen && (modeChanged || activeSubsystemsChanged))
+            if (_reader is IAdvancedLhmHardwareReader advanced &&
+                advanced.IsOpen &&
+                (modeChanged || activeSubsystemsChanged || allowWakeChanged || diskModeChanged))
             {
                 bool targetControllers = ControllerProbePolicy.ShouldEnableControllers(_controllerProbeMode, _controllerRequestedInAuto);
-                if (advanced.IsControllerEnabled != targetControllers)
+                bool targetPolicyAllowsGpu = ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
+                bool targetStorage = ShouldEnableStorage(_probePolicy);
+                if (advanced.NeedsSessionRebuild(
+                        targetControllers,
+                        targetPolicyAllowsGpu,
+                        _probePolicy.AllowWakeDiscreteGpu,
+                        targetStorage))
                 {
-                    advanced.Rebuild(targetControllers, Environment.TickCount64);
+                    advanced.Rebuild(
+                        targetControllers,
+                        targetPolicyAllowsGpu,
+                        _probePolicy.AllowWakeDiscreteGpu,
+                        targetStorage,
+                        Environment.TickCount64);
                     _voltageResolver.Reset();
                     InvalidateCatalogAndBumpVersionLocked();
                 }
+                else if (excludeUsbChanged)
+                {
+                    InvalidateCatalogLocked();
+                }
             }
-            else if (modeChanged)
+            else if (modeChanged || activeSubsystemsChanged || allowWakeChanged || diskModeChanged || excludeUsbChanged)
             {
                 InvalidateCatalogLocked();
             }
@@ -1346,9 +1751,16 @@ public sealed class LhmSensorProvider : ISensorProvider
             if (!_powerSuspended && !_idleSleeping)
             {
                 bool enableControllers = ControllerProbePolicy.ShouldEnableControllers(_controllerProbeMode, _controllerRequestedInAuto);
+                bool policyAllowsGpu = ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
+                bool enableStorage = ShouldEnableStorage(_probePolicy);
                 if (_reader is IAdvancedLhmHardwareReader advanced)
                 {
-                    advanced.Rebuild(enableControllers, monotonicTimestampMs);
+                    advanced.Rebuild(
+                        enableControllers,
+                        policyAllowsGpu,
+                        _probePolicy.AllowWakeDiscreteGpu,
+                        enableStorage,
+                        monotonicTimestampMs);
                 }
                 else
                 {
@@ -1388,11 +1800,16 @@ public sealed class LhmSensorProvider : ISensorProvider
             if (_reader is IAdvancedLhmHardwareReader advanced)
             {
                 bool enableControllers = ControllerProbePolicy.ShouldEnableControllers(_controllerProbeMode, _controllerRequestedInAuto);
+                bool policyAllowsGpu = ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
+                bool enableStorage = ShouldEnableStorage(_probePolicy);
                 LhmPollContext ctx = new(
                     ActiveSubsystems: LhmHardwareSubsystems.All,
                     AllowWakeDiscreteGpu: _probePolicy.AllowWakeDiscreteGpu,
                     EnableControllers: enableControllers,
-                    ControllerExclusion: _controllerExclusion);
+                    ControllerExclusion: _controllerExclusion,
+                    PolicyAllowsGpu: policyAllowsGpu,
+                    EnableStorage: enableStorage,
+                    ExcludeUsbStorage: _probePolicy.ExcludeUsbStorage);
                 entries = advanced.ReadCatalogEntries(ctx, monotonicTimestampMs);
             }
             else
@@ -1436,11 +1853,18 @@ public sealed class LhmSensorProvider : ISensorProvider
             if (shouldRebuildNow)
             {
                 bool enableControllers = ControllerProbePolicy.ShouldEnableControllers(_controllerProbeMode, _controllerRequestedInAuto);
+                bool policyAllowsGpu = ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
+                bool enableStorage = ShouldEnableStorage(_probePolicy);
                 try
                 {
                     if (_reader is IAdvancedLhmHardwareReader advanced)
                     {
-                        advanced.Rebuild(enableControllers, monotonicTimestampMs);
+                        advanced.Rebuild(
+                            enableControllers,
+                            policyAllowsGpu,
+                            _probePolicy.AllowWakeDiscreteGpu,
+                            enableStorage,
+                            monotonicTimestampMs);
                     }
                     else
                     {
@@ -1527,7 +1951,19 @@ public sealed class LhmSensorProvider : ISensorProvider
             LhmHardwareSubsystems activeSubsystems = ResolveEffectiveSubsystems(
                 requestedMetricIds,
                 _probePolicy.ActiveSubsystems,
-                voltageRequested && _cpuVoltageNeedsMotherboardSlowScan);
+                voltageRequested && _cpuVoltageNeedsMotherboardSlowScan,
+                _probePolicy.PreferredSensors);
+
+            bool policyAllowsGpu = ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
+            bool enableStorage = ShouldEnableStorage(_probePolicy);
+            if (enableStorage)
+            {
+                activeSubsystems |= LhmHardwareSubsystems.Storage;
+            }
+            else
+            {
+                activeSubsystems &= ~LhmHardwareSubsystems.Storage;
+            }
 
             bool enableControllers = ControllerProbePolicy.ShouldEnableControllers(
                 _controllerProbeMode,
@@ -1544,7 +1980,10 @@ public sealed class LhmSensorProvider : ISensorProvider
                         ActiveSubsystems: activeSubsystems,
                         AllowWakeDiscreteGpu: _probePolicy.AllowWakeDiscreteGpu,
                         EnableControllers: enableControllers,
-                        ControllerExclusion: _controllerExclusion);
+                        ControllerExclusion: _controllerExclusion,
+                        PolicyAllowsGpu: policyAllowsGpu,
+                        EnableStorage: enableStorage,
+                        ExcludeUsbStorage: _probePolicy.ExcludeUsbStorage);
 
                     rawReadings = advanced.UpdateAndReadFiltered(ctx, monotonicTimestampMs);
                     if (advanced.RebuildCount != rebuildsBefore)
@@ -1580,7 +2019,12 @@ public sealed class LhmSensorProvider : ISensorProvider
                     {
                         if (_reader is IAdvancedLhmHardwareReader advanced)
                         {
-                            advanced.Rebuild(enableControllers, monotonicTimestampMs);
+                            advanced.Rebuild(
+                                enableControllers,
+                                policyAllowsGpu,
+                                _probePolicy.AllowWakeDiscreteGpu,
+                                enableStorage,
+                                monotonicTimestampMs);
                         }
                         else
                         {
@@ -1685,6 +2129,7 @@ public sealed class LhmSensorProvider : ISensorProvider
             case SensorMetricCatalog.GpuTemperatureHotspot:
                 ResolvePerGpuTemperature(
                     metricId,
+                    [SensorMetricCatalog.GpuTemperatureHotspot, "gpu.hotspot"],
                     gpuGroups,
                     ["GPU Hot Spot", "Hot Spot", "Hotspot", "GPU Junction"],
                     requirePreferredMatch: true,
@@ -1696,6 +2141,7 @@ public sealed class LhmSensorProvider : ISensorProvider
             case SensorMetricCatalog.GpuTemperatureCore:
                 ResolvePerGpuTemperature(
                     metricId,
+                    [SensorMetricCatalog.GpuTemperatureCore, "gpu.temp"],
                     gpuGroups,
                     ["GPU Core", "GPU Edge", "Core"],
                     requirePreferredMatch: true,
@@ -1707,9 +2153,20 @@ public sealed class LhmSensorProvider : ISensorProvider
             case SensorMetricCatalog.GpuTemperatureMemory:
                 ResolvePerGpuTemperature(
                     metricId,
+                    [SensorMetricCatalog.GpuTemperatureMemory, "gpu.vram.temp", "gpu.memory.temp"],
                     gpuGroups,
                     ["GPU Memory Junction", "Memory Junction", "GPU Memory"],
                     requirePreferredMatch: true,
+                    monotonicTimestampMs,
+                    hasElevatedPrivilege,
+                    output);
+                return;
+
+            case SensorMetricCatalog.GpuFanSpeed:
+                ResolvePerGpuFanSpeed(
+                    metricId,
+                    rawReadings,
+                    gpuGroups,
                     monotonicTimestampMs,
                     hasElevatedPrivilege,
                     output);
@@ -1721,8 +2178,9 @@ public sealed class LhmSensorProvider : ISensorProvider
         }
     }
 
-    private static void ResolvePerGpuTemperature(
+    private void ResolvePerGpuTemperature(
         string metricId,
+        string[] preferredSensorKeys,
         IReadOnlyList<LhmGpuGroup> gpuGroups,
         string[] preferredNames,
         bool requirePreferredMatch,
@@ -1738,6 +2196,8 @@ public sealed class LhmSensorProvider : ISensorProvider
             return;
         }
 
+        string? preferredId = GetPreferredSensorId(_probePolicy.PreferredSensors, preferredSensorKeys);
+
         foreach (LhmGpuGroup gpu in gpuGroups)
         {
             if (gpu.SkippedForSleep)
@@ -1752,7 +2212,20 @@ public sealed class LhmSensorProvider : ISensorProvider
                 continue;
             }
 
-            RawHardwareSensorReading? reading = FindBestSensor(
+            RawHardwareSensorReading? reading = null;
+            if (!string.IsNullOrWhiteSpace(preferredId))
+            {
+                List<RawHardwareSensorReading> gpuTemps = gpu.Readings
+                    .Where(static r => r.SensorType == SensorType.Temperature && !r.SkippedForSleep)
+                    .ToList();
+                RawHardwareSensorReading? manual = FindByPreferredIdentifier(gpuTemps, preferredId);
+                if (manual is not null && IsValidReadingValue(manual.Value, requirePositiveValue: true))
+                {
+                    reading = manual;
+                }
+            }
+
+            reading ??= FindBestSensor(
                 gpu.Readings,
                 static r => r.SensorType == SensorType.Temperature && !r.SkippedForSleep,
                 preferredNames: preferredNames,
@@ -1770,6 +2243,129 @@ public sealed class LhmSensorProvider : ISensorProvider
         }
     }
 
+    private void ResolvePerGpuFanSpeed(
+        string metricId,
+        IReadOnlyList<RawHardwareSensorReading> allReadings,
+        IReadOnlyList<LhmGpuGroup> gpuGroups,
+        long monotonicTimestampMs,
+        bool hasElevatedPrivilege,
+        List<MetricSample> output)
+    {
+        string? preferredId = GetPreferredSensorId(_probePolicy.PreferredSensors, SensorMetricCatalog.GpuFanSpeed, "gpu.fan");
+
+        if (gpuGroups.Count == 0)
+        {
+            RawHardwareSensorReading? fallbackPreferred = null;
+            if (!string.IsNullOrWhiteSpace(preferredId))
+            {
+                List<RawHardwareSensorReading> allFans = allReadings
+                    .Where(static r => r.SensorType == SensorType.Fan && !r.SkippedForSleep)
+                    .ToList();
+                RawHardwareSensorReading? chosen = FindByPreferredIdentifier(allFans, preferredId);
+                if (chosen is not null && IsValidReadingValue(chosen.Value, requirePositiveValue: false) && chosen.Value!.Value >= 0.0f)
+                {
+                    fallbackPreferred = chosen;
+                }
+            }
+
+            output.Add(MapReading(
+                metricId, "lhm-gpu:0", "RPM", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: false,
+                reading: fallbackPreferred));
+            return;
+        }
+
+        foreach (LhmGpuGroup gpu in gpuGroups)
+        {
+            if (gpu.SkippedForSleep)
+            {
+                output.Add(CreateUnavailableSample(
+                    metricId,
+                    monotonicTimestampMs,
+                    reason: "SKIPPED_SLEEPING_DISCRETE_GPU",
+                    deviceId: gpu.DeviceId,
+                    unit: "RPM",
+                    availability: MetricAvailability.SkippedSleepingDevice));
+                continue;
+            }
+
+            RawHardwareSensorReading? reading = null;
+            if (!string.IsNullOrWhiteSpace(preferredId))
+            {
+                List<RawHardwareSensorReading> gpuFans = gpu.Readings
+                    .Where(static r => r.SensorType == SensorType.Fan && !r.SkippedForSleep)
+                    .ToList();
+                RawHardwareSensorReading? manual = FindByPreferredIdentifier(gpuFans, preferredId);
+                if (manual is null && gpuGroups.Count == 1)
+                {
+                    List<RawHardwareSensorReading> allFans = allReadings
+                        .Where(static r => r.SensorType == SensorType.Fan && !r.SkippedForSleep)
+                        .ToList();
+                    manual = FindByPreferredIdentifier(allFans, preferredId);
+                }
+
+                if (manual is not null && IsValidReadingValue(manual.Value, requirePositiveValue: false) && manual.Value!.Value >= 0.0f)
+                {
+                    reading = manual;
+                }
+            }
+
+            reading ??= FindBestSensor(
+                gpu.Readings,
+                static r => r.SensorType == SensorType.Fan && !r.SkippedForSleep && (!r.Value.HasValue || r.Value.Value >= 0.0f),
+                preferredNames: ["GPU Fan 1", "GPU Fan", "Fan 1", "Fan"],
+                requirePreferredMatch: false,
+                requirePositiveValue: false);
+
+            output.Add(MapReading(
+                metricId,
+                gpu.DeviceId,
+                "RPM",
+                monotonicTimestampMs,
+                hasElevatedPrivilege,
+                requirePositiveValue: false,
+                reading));
+        }
+    }
+
+    private RawHardwareSensorReading? FindPreferredOrBestSensor(
+        IReadOnlyList<RawHardwareSensorReading> readings,
+        Func<RawHardwareSensorReading, bool> autoPredicate,
+        Func<RawHardwareSensorReading, bool> preferredTypePredicate,
+        string[] preferredSensorKeys,
+        string[] preferredNames,
+        bool requirePreferredMatch = false,
+        bool requirePositiveValue = false)
+    {
+        string? preferredId = GetPreferredSensorId(_probePolicy.PreferredSensors, preferredSensorKeys);
+        if (!string.IsNullOrWhiteSpace(preferredId))
+        {
+            List<RawHardwareSensorReading> candidates = [];
+            for (int i = 0; i < readings.Count; i++)
+            {
+                RawHardwareSensorReading r = readings[i];
+                if (!r.SkippedForSleep && preferredTypePredicate(r))
+                {
+                    candidates.Add(r);
+                }
+            }
+
+            RawHardwareSensorReading? chosen = FindByPreferredIdentifier(candidates, preferredId);
+            if (chosen is not null &&
+                IsValidReadingValue(chosen.Value, requirePositiveValue) &&
+                chosen.Value!.Value >= 0.0f)
+            {
+                return chosen;
+            }
+        }
+
+        return FindBestSensor(
+            readings,
+            autoPredicate,
+            preferredNames: preferredNames,
+            requirePreferredMatch: requirePreferredMatch,
+            requirePositiveValue: requirePositiveValue);
+    }
+
     private MetricSample ResolveNonGpuMetric(
         string metricId,
         IReadOnlyList<RawHardwareSensorReading> rawReadings,
@@ -1781,19 +2377,26 @@ public sealed class LhmSensorProvider : ISensorProvider
         {
             SensorMetricCatalog.CpuTemperaturePackage => MapReading(
                 metricId, "cpu:0", "C", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
-                FindBestSensor(rawReadings,
-                    r => r.HardwareType == HardwareType.Cpu && r.SensorType == SensorType.Temperature,
+                FindPreferredOrBestSensor(
+                    rawReadings,
+                    static r => r.HardwareType == HardwareType.Cpu && r.SensorType == SensorType.Temperature,
+                    static r => r.SensorType == SensorType.Temperature,
+                    [SensorMetricCatalog.CpuTemperaturePackage, "cpu.temp"],
                     preferredNames: ["CPU Package", "Core (Tctl/Tdie)", "Tctl/Tdie", "Package", "Core Average"],
                     requirePositiveValue: true)),
 
             SensorMetricCatalog.CpuPowerPackage => MapReading(
                 metricId, "cpu:0", "W", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
-                FindBestSensor(rawReadings,
-                    r => r.HardwareType == HardwareType.Cpu && r.SensorType == SensorType.Power,
+                FindPreferredOrBestSensor(
+                    rawReadings,
+                    static r => r.HardwareType == HardwareType.Cpu && r.SensorType == SensorType.Power,
+                    static r => r.SensorType == SensorType.Power,
+                    [SensorMetricCatalog.CpuPowerPackage, "cpu.power"],
                     preferredNames: ["CPU Package", "Package", "Core + SoC", "CPU Total"],
                     requirePositiveValue: true)),
 
-            SensorMetricCatalog.CpuClockLhm => ResolveCpuClockLhm(rawReadings, monotonicTimestampMs, hasElevatedPrivilege),
+            SensorMetricCatalog.CpuClockLhm => ResolveCpuClockLhm(
+                rawReadings, monotonicTimestampMs, hasElevatedPrivilege, _probePolicy.PreferredSensors),
 
             SensorMetricCatalog.CpuVoltage => ResolveCpuVoltage(rawReadings, monotonicTimestampMs, hasElevatedPrivilege),
 
@@ -1802,18 +2405,26 @@ public sealed class LhmSensorProvider : ISensorProvider
 
             SensorMetricCatalog.MotherboardTemperatureVrm => MapReading(
                 metricId, "motherboard:0", "C", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
-                FindBestSensor(rawReadings,
-                    r => r.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO or HardwareType.EmbeddedController &&
-                         r.SensorType == SensorType.Temperature,
+                FindPreferredOrBestSensor(
+                    rawReadings,
+                    static r => r.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO or HardwareType.EmbeddedController &&
+                                r.SensorType == SensorType.Temperature,
+                    static r => r.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO or HardwareType.EmbeddedController or HardwareType.Cooler &&
+                                r.SensorType == SensorType.Temperature,
+                    [SensorMetricCatalog.MotherboardTemperatureVrm, "mobo.vrm.temp"],
                     preferredNames: ["VRM", "VR MOS", "VRM MOS", "MOS"],
                     requirePreferredMatch: true,
                     requirePositiveValue: true)),
 
             SensorMetricCatalog.MotherboardTemperatureChipset => MapReading(
                 metricId, "motherboard:0", "C", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
-                FindBestSensor(rawReadings,
-                    r => r.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO or HardwareType.EmbeddedController &&
-                         r.SensorType == SensorType.Temperature,
+                FindPreferredOrBestSensor(
+                    rawReadings,
+                    static r => r.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO or HardwareType.EmbeddedController &&
+                                r.SensorType == SensorType.Temperature,
+                    static r => r.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO or HardwareType.EmbeddedController or HardwareType.Cooler &&
+                                r.SensorType == SensorType.Temperature,
+                    [SensorMetricCatalog.MotherboardTemperatureChipset, "mobo.chipset.temp"],
                     preferredNames: ["Chipset", "PCH", "FCH"],
                     requirePreferredMatch: true,
                     requirePositiveValue: true)),
@@ -1832,24 +2443,67 @@ public sealed class LhmSensorProvider : ISensorProvider
 
             SensorMetricCatalog.LiquidTemperatureCoolant => MapReading(
                 metricId, "cooler:liquid", "C", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
-                FindBestSensor(rawReadings,
-                    r => (r.HardwareType == HardwareType.Cooler ||
-                          r.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO) &&
-                         r.SensorType == SensorType.Temperature,
+                FindPreferredOrBestSensor(
+                    rawReadings,
+                    static r => (r.HardwareType == HardwareType.Cooler ||
+                                 r.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO) &&
+                                r.SensorType == SensorType.Temperature,
+                    static r => r.SensorType == SensorType.Temperature,
+                    [SensorMetricCatalog.LiquidTemperatureCoolant, "liquid.temp", "coolant.temp"],
                     preferredNames: ["Coolant", "Liquid", "Water", "T_Sensor"],
                     requirePreferredMatch: true,
                     requirePositiveValue: true)),
 
             SensorMetricCatalog.LiquidFlowRate => MapReading(
                 metricId, "cooler:liquid", "L/h", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: false,
-                FindBestSensor(rawReadings,
-                    r => (r.HardwareType == HardwareType.Cooler ||
-                          r.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO) &&
-                         r.SensorType == SensorType.Flow,
+                FindPreferredOrBestSensor(
+                    rawReadings,
+                    static r => (r.HardwareType == HardwareType.Cooler ||
+                                 r.HardwareType is HardwareType.Motherboard or HardwareType.SuperIO) &&
+                                r.SensorType == SensorType.Flow,
+                    static r => r.SensorType == SensorType.Flow,
+                    [SensorMetricCatalog.LiquidFlowRate, "liquid.flow"],
                     preferredNames: ["Flow", "Coolant Flow", "Water Flow"])),
+
+            SensorMetricCatalog.DiskTemperature => ResolveDiskTemperature(rawReadings, monotonicTimestampMs, hasElevatedPrivilege),
 
             _ => CreateUnavailableSample(metricId, monotonicTimestampMs, "UNSUPPORTED_METRIC")
         };
+    }
+
+    private MetricSample ResolveDiskTemperature(
+        IReadOnlyList<RawHardwareSensorReading> rawReadings,
+        long monotonicTimestampMs,
+        bool hasElevatedPrivilege)
+    {
+        if (!ShouldEnableStorage(_probePolicy))
+        {
+            return CreateUnavailableSample(
+                SensorMetricCatalog.DiskTemperature,
+                monotonicTimestampMs,
+                "STORAGE_PROBE_DISABLED_COUNTERS_ONLY",
+                "storage:0",
+                "C",
+                MetricAvailability.Unavailable);
+        }
+
+        RawHardwareSensorReading? reading = FindPreferredOrBestSensor(
+            rawReadings,
+            static r => r.HardwareType == HardwareType.Storage && r.SensorType == SensorType.Temperature,
+            static r => r.HardwareType == HardwareType.Storage && r.SensorType == SensorType.Temperature,
+            [SensorMetricCatalog.DiskTemperature, "disk.temp"],
+            preferredNames: ["Temperature", "Composite Temperature", "Drive Temperature", "Airflow Temperature"],
+            requirePreferredMatch: false,
+            requirePositiveValue: true);
+
+        return MapReading(
+            SensorMetricCatalog.DiskTemperature,
+            "storage:0",
+            "C",
+            monotonicTimestampMs,
+            hasElevatedPrivilege,
+            requirePositiveValue: true,
+            reading);
     }
 
     /// <summary>
@@ -1859,9 +2513,11 @@ public sealed class LhmSensorProvider : ISensorProvider
     internal static MetricSample ResolveCpuClockLhm(
         IReadOnlyList<RawHardwareSensorReading> rawReadings,
         long monotonicTimestampMs,
-        bool hasElevatedPrivilege)
+        bool hasElevatedPrivilege,
+        IReadOnlyDictionary<string, string>? preferredSensors = null)
     {
         float? busSpeedMhz = null;
+        List<RawHardwareSensorReading> allCpuClocks = [];
         List<RawHardwareSensorReading> primaryCoreClocks = [];
         List<RawHardwareSensorReading> fallbackCoreClocks = [];
 
@@ -1871,6 +2527,8 @@ public sealed class LhmSensorProvider : ISensorProvider
             {
                 continue;
             }
+
+            allCpuClocks.Add(r);
 
             if (r.SensorName.Contains("Bus", StringComparison.OrdinalIgnoreCase))
             {
@@ -1891,14 +2549,6 @@ public sealed class LhmSensorProvider : ISensorProvider
             }
         }
 
-        List<RawHardwareSensorReading> clocks = primaryCoreClocks.Count > 0 ? primaryCoreClocks : fallbackCoreClocks;
-        if (clocks.Count == 0)
-        {
-            MetricAvailability avail = hasElevatedPrivilege ? MetricAvailability.Unavailable : MetricAvailability.PermissionDenied;
-            string reason = hasElevatedPrivilege ? "SENSOR_NOT_FOUND" : "ELEVATION_REQUIRED_FOR_PAWNIO_SENSORS";
-            return CreateUnavailableSample(SensorMetricCatalog.CpuClockLhm, monotonicTimestampMs, reason, "cpu:0", "MHz", avail);
-        }
-
         // AMD Zen 5 bus-clock scale correction when LHM reports bus speed in (1, 20) MHz instead of 100 MHz.
         double correctionFactor = 1.0;
         if (busSpeedMhz.HasValue && busSpeedMhz.Value > 1.0f && busSpeedMhz.Value < 20.0f)
@@ -1908,6 +2558,39 @@ public sealed class LhmSensorProvider : ISensorProvider
             {
                 correctionFactor = factor;
             }
+        }
+
+        string? preferredClockId = GetPreferredSensorId(preferredSensors, SensorMetricCatalog.CpuClockLhm, "cpu.clock");
+        if (!string.IsNullOrWhiteSpace(preferredClockId))
+        {
+            RawHardwareSensorReading? preferredClock = FindByPreferredIdentifier(allCpuClocks, preferredClockId);
+            if (preferredClock is not null &&
+                preferredClock.Value.HasValue &&
+                float.IsFinite(preferredClock.Value.Value) &&
+                preferredClock.Value.Value > 0f)
+            {
+                double val = preferredClock.SensorName.Contains("Bus", StringComparison.OrdinalIgnoreCase)
+                    ? preferredClock.Value.Value
+                    : preferredClock.Value.Value * correctionFactor;
+                return new MetricSample(
+                    MetricId: SensorMetricCatalog.CpuClockLhm,
+                    DeviceId: "cpu:0",
+                    Source: ProviderSource,
+                    Value: Math.Round(val, 1),
+                    Unit: "MHz",
+                    Quality: SampleQuality.Good,
+                    Availability: MetricAvailability.Available,
+                    Reason: null,
+                    MonotonicTimestampMs: monotonicTimestampMs);
+            }
+        }
+
+        List<RawHardwareSensorReading> clocks = primaryCoreClocks.Count > 0 ? primaryCoreClocks : fallbackCoreClocks;
+        if (clocks.Count == 0)
+        {
+            MetricAvailability avail = hasElevatedPrivilege ? MetricAvailability.Unavailable : MetricAvailability.PermissionDenied;
+            string reason = hasElevatedPrivilege ? "SENSOR_NOT_FOUND" : "ELEVATION_REQUIRED_FOR_PAWNIO_SENSORS";
+            return CreateUnavailableSample(SensorMetricCatalog.CpuClockLhm, monotonicTimestampMs, reason, "cpu:0", "MHz", avail);
         }
 
         double sum = 0.0;
@@ -2498,10 +3181,42 @@ public sealed class LhmSensorProvider : ISensorProvider
                !string.Equals(trimmed, "自动", StringComparison.OrdinalIgnoreCase);
     }
 
+    public static bool ShouldEnableStorage(SensorProbePolicyDto? policy)
+    {
+        if (policy is null ||
+            !string.Equals(policy.DiskProbeMode?.Trim(), "SmartAllowed", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (policy.ActiveSubsystems is null || policy.ActiveSubsystems.Count == 0)
+        {
+            return true;
+        }
+
+        LhmHardwareSubsystems parsed = ParseActiveSubsystems(policy.ActiveSubsystems);
+        return (parsed & LhmHardwareSubsystems.Storage) != 0;
+    }
+
+    public static bool ResolvePolicyAllowsGpu(IReadOnlyList<string>? activeSubsystems)
+    {
+        if (activeSubsystems is null || activeSubsystems.Count == 0)
+        {
+            return true;
+        }
+
+        LhmHardwareSubsystems parsed = ParseActiveSubsystems(activeSubsystems);
+        return (parsed & LhmHardwareSubsystems.Gpu) != 0;
+    }
+
+    private static string NormalizeDiskProbeMode(string? raw) =>
+        string.IsNullOrWhiteSpace(raw) ? "CountersOnly" : raw.Trim();
+
     private static LhmHardwareSubsystems ResolveEffectiveSubsystems(
         IReadOnlyCollection<string> requestedMetricIds,
         IReadOnlyList<string>? explicitSubsystems,
-        bool pullUpMotherboardForVoltage)
+        bool pullUpMotherboardForVoltage,
+        IReadOnlyDictionary<string, string>? preferredSensors = null)
     {
         LhmHardwareSubsystems result = explicitSubsystems is not null
             ? ParseActiveSubsystems(explicitSubsystems)
@@ -2510,6 +3225,31 @@ public sealed class LhmSensorProvider : ISensorProvider
         if (pullUpMotherboardForVoltage && (result & LhmHardwareSubsystems.Cpu) != 0)
         {
             result |= LhmHardwareSubsystems.Motherboard;
+        }
+
+        if (preferredSensors is { Count: > 0 } && explicitSubsystems is null)
+        {
+            foreach (KeyValuePair<string, string> kv in preferredSensors)
+            {
+                if (!IsExplicitPreferredSensor(kv.Value))
+                {
+                    continue;
+                }
+
+                string sensorId = kv.Value.Trim();
+                if (sensorId.StartsWith("/lpc/", StringComparison.OrdinalIgnoreCase) ||
+                    sensorId.StartsWith("/motherboard/", StringComparison.OrdinalIgnoreCase) ||
+                    sensorId.StartsWith("/ec/", StringComparison.OrdinalIgnoreCase))
+                {
+                    result |= LhmHardwareSubsystems.Motherboard;
+                }
+                else if (sensorId.StartsWith("/cooler/", StringComparison.OrdinalIgnoreCase) ||
+                         sensorId.StartsWith("/nzxt/", StringComparison.OrdinalIgnoreCase) ||
+                         sensorId.StartsWith("/hid/", StringComparison.OrdinalIgnoreCase))
+                {
+                    result |= LhmHardwareSubsystems.Cooler;
+                }
+            }
         }
 
         return result;
@@ -2536,6 +3276,10 @@ public sealed class LhmSensorProvider : ISensorProvider
             {
                 subsystems |= LhmHardwareSubsystems.Motherboard | LhmHardwareSubsystems.Cooler;
             }
+            else if (id.StartsWith("disk.", StringComparison.Ordinal) || id.StartsWith("storage.", StringComparison.Ordinal))
+            {
+                subsystems |= LhmHardwareSubsystems.Storage;
+            }
         }
 
         return subsystems;
@@ -2556,6 +3300,10 @@ public sealed class LhmSensorProvider : ISensorProvider
                 case "all":
                 case "*":
                     return LhmHardwareSubsystems.All;
+                case "system":
+                case "sys":
+                    subsystems |= LhmHardwareSubsystems.Cpu | LhmHardwareSubsystems.Gpu;
+                    break;
                 case "cpu":
                     subsystems |= LhmHardwareSubsystems.Cpu;
                     break;
@@ -2578,6 +3326,11 @@ public sealed class LhmSensorProvider : ISensorProvider
                 case "fan":
                 case "fans":
                     subsystems |= LhmHardwareSubsystems.Motherboard | LhmHardwareSubsystems.Cooler;
+                    break;
+                case "storage":
+                case "disk":
+                case "disks":
+                    subsystems |= LhmHardwareSubsystems.Storage;
                     break;
             }
         }
@@ -2888,6 +3641,7 @@ public sealed class LhmSensorProvider : ISensorProvider
                 HardwareType.Cpu => ("cpu:0", "cpu"),
                 HardwareType.Motherboard or HardwareType.SuperIO or HardwareType.EmbeddedController => ("motherboard:0", "motherboard"),
                 HardwareType.Cooler => ("cooler:liquid", "cooler"),
+                HardwareType.Storage => ("storage:0", "disk"),
                 _ => (string.Empty, string.Empty)
             };
 
@@ -3041,14 +3795,16 @@ public sealed class LhmSensorProvider : ISensorProvider
         var id when id.StartsWith("fan.aio", StringComparison.Ordinal) => "cooler:aio",
         var id when id.StartsWith("fan.", StringComparison.Ordinal) => "fan:0",
         var id when id.StartsWith("liquid.", StringComparison.Ordinal) => "cooler:liquid",
+        var id when id.StartsWith("disk.", StringComparison.Ordinal) => "storage:0",
         _ => "host:0"
     };
 
     private static string InferUnit(string metricId) => metricId switch
     {
-        var id when id.Contains(".temperature.", StringComparison.Ordinal) => "C",
+        var id when id.Contains(".temperature", StringComparison.Ordinal) => "C",
         var id when id.Contains(".power.", StringComparison.Ordinal) => "W",
         var id when id.EndsWith(".rpm", StringComparison.Ordinal) => "RPM",
+        SensorMetricCatalog.GpuFanSpeed => "RPM",
         SensorMetricCatalog.CpuClockLhm => "MHz",
         SensorMetricCatalog.CpuVoltage => "V",
         SensorMetricCatalog.LiquidFlowRate => "L/h",

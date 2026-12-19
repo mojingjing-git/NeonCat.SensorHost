@@ -927,6 +927,11 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             return BuildErrorResponse(request.RequestId, "CAPABILITY_NOT_AUTHORIZED");
         }
 
+        if (request.ProbePolicy is not null)
+        {
+            _lhmProvider.ApplyProbePolicy(request.ProbePolicy);
+        }
+
         bool accepted;
         long nowMs = _monotonicClockMs();
         lock (_rescanLock)

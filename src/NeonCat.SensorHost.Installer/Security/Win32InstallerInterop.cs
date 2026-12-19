@@ -32,6 +32,7 @@ public static unsafe partial class Win32InstallerInterop
     public const uint FileFlagOpenReparsePoint = 0x00200000;
     public const uint FileFlagBackupSemantics = 0x02000000;
     public const uint FileFlagSequentialScan = 0x08000000;
+    public const uint MoveFileDelayUntilReboot = 0x00000004;
 
     // NTFS reparse point IOCTL constants
     public const uint FsctlSetReparsePoint = 0x000900A4;
@@ -209,6 +210,13 @@ public static unsafe partial class Win32InstallerInterop
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     public static partial nint LocalFree(nint hMem);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "MoveFileExW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool MoveFileEx(
+        string lpExistingFileName,
+        string? lpNewFileName,
+        uint dwFlags);
 
     // advapi32.dll — Security descriptors & ACLs
 

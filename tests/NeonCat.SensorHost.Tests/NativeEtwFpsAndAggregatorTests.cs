@@ -276,6 +276,201 @@ public sealed class NativeEtwFpsAndAggregatorTests
         }
     }
 
+    [Fact]
+    public async Task NativeEtwFpsProvider_JoinsOutsideSyncLockWithoutReentrancyDeadlock_AndGuardsDrainingSession()
+    {
+        long clockMs = 10_000;
+        FakeEtwController etwController = new();
+        FakeInteractiveFilter sessionFilter = new(allowAll: true);
+        FakeNativeFpsTraceApi traceApi = new();
+
+        using NativeEtwFpsProvider provider = new(
+            etwFpsAuthorized: true,
+            etwController: etwController,
+            sessionFilter: sessionFilter,
+            monotonicClockMs: () => clockMs,
+            processInfoResolver: _ => (123_456UL, "TestGame.exe"),
+            foregroundPidResolver: () => 777u,
+            hostProcessId: 9101,
+            qpcFrequencyOverride: 10_000_000L,
+            traceApi: traceApi,
+            stopJoinTimeoutMs: 40);
+
+        // 1. ReadSamples auto-starts capture without holding _sync across TryEnsureCaptureStarted.
+        ProviderSampleSnapshot initial = provider.ReadSamples([SensorMetricCatalog.GameFps], clockMs);
+        Assert.True(provider.IsCaptureActive);
+        Assert.Equal(1, provider.ActivationCount);
+        Assert.Equal("NO_ACTIVE_INTERACTIVE_GAME_PRESENT", initial.Samples.Single().Reason);
+
+        // Emit consecutive 10ms (100 FPS) DXGI Present_Start frames through the real UnmanagedCallersOnly GCHandle callback.
+        for (int i = 0; i < 8; i++)
+        {
+            clockMs += 10;
+            traceApi.EmitDxgiPresent(processId: 777u, qpcTimestamp: (i + 1) * 100_000L);
+        }
+
+        ProviderSampleSnapshot activeSnap = provider.ReadSamples([SensorMetricCatalog.GameFps], clockMs);
+        Assert.Equal(100.0, activeSnap.Samples.Single().Value!.Value, precision: 1);
+
+        // 2. Concurrent ReadSamples + StopCapture + restart stress completes without deadlock.
+        Task stopAndRestartTask = Task.Run(() =>
+        {
+            for (int round = 0; round < 6; round++)
+            {
+                provider.StopCapture();
+                Assert.True(provider.TryEnsureCaptureStarted());
+            }
+        });
+        Task concurrentReadTask = Task.Run(() =>
+        {
+            for (int round = 0; round < 12; round++)
+            {
+                _ = provider.ReadSamples([SensorMetricCatalog.GameFps], Interlocked.Add(ref clockMs, 16));
+            }
+        });
+
+        await Task.WhenAll(stopAndRestartTask, concurrentReadTask).WaitAsync(TimeSpan.FromSeconds(4));
+
+        // 3. Simulate a slow-draining ProcessTrace thread exceeding stopJoinTimeoutMs (40ms):
+        //    StopCapture returns cleanly without deadlocking, and TryEnsureCaptureStarted refuses overlapping session until drain completes.
+        using ManualResetEventSlim releaseSlowDrain = new(false);
+        traceApi.HoldAfterCloseSignal = releaseSlowDrain;
+
+        provider.StopCapture();
+        Assert.False(provider.IsCaptureActive);
+
+        Assert.False(provider.TryEnsureCaptureStarted());
+        Assert.Equal("NATIVE_ETW_SESSION_DRAINING", provider.StatusCode);
+
+        releaseSlowDrain.Set();
+        Assert.True(SpinWait.SpinUntil(() => traceApi.ActiveProcessTraceThreads == 0, millisecondsTimeout: 2000));
+        traceApi.HoldAfterCloseSignal = null;
+
+        Assert.True(provider.TryEnsureCaptureStarted());
+        Assert.True(provider.IsCaptureActive);
+    }
+
+    private sealed unsafe class FakeNativeFpsTraceApi : INativeFpsTraceApi
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<ulong, ManualResetEventSlim> _activeConsumers = [];
+        private ulong _nextHandle = 100;
+        private nint _latestEventCallback;
+        private nint _latestBufferCallback;
+        private nint _latestContext;
+        private int _activeThreads;
+
+        public ManualResetEventSlim? HoldAfterCloseSignal { get; set; }
+        public int ActiveProcessTraceThreads => Volatile.Read(ref _activeThreads);
+
+        public uint StartTrace(out ulong traceHandle, string instanceName, nint properties)
+        {
+            lock (_gate)
+            {
+                traceHandle = ++_nextHandle;
+                return Win32PipeInterop.ErrorSuccess;
+            }
+        }
+
+        public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) =>
+            Win32PipeInterop.ErrorSuccess;
+
+        public ulong OpenTrace(ref NativeEtwFpsProvider.EtwEventTraceLogfileW logfile, out int lastWin32Error)
+        {
+            lastWin32Error = 0;
+            lock (_gate)
+            {
+                ulong consumer = ++_nextHandle;
+                _activeConsumers[consumer] = new ManualResetEventSlim(false);
+                _latestBufferCallback = logfile.BufferCallback;
+                _latestEventCallback = logfile.EventRecordCallback;
+                _latestContext = logfile.Context;
+                return consumer;
+            }
+        }
+
+        public uint ProcessTrace(ulong consumerHandle)
+        {
+            ManualResetEventSlim? waitSignal;
+            nint bufCb;
+            nint ctx;
+            lock (_gate)
+            {
+                _activeConsumers.TryGetValue(consumerHandle, out waitSignal);
+                bufCb = _latestBufferCallback;
+                ctx = _latestContext;
+            }
+
+            Interlocked.Increment(ref _activeThreads);
+            try
+            {
+                waitSignal?.Wait(3000);
+                ManualResetEventSlim? hold = HoldAfterCloseSignal;
+                hold?.Wait(2000);
+
+                if (bufCb != nint.Zero && ctx != nint.Zero)
+                {
+                    NativeEtwFpsProvider.EtwEventTraceLogfileW lf = default;
+                    lf.Context = ctx;
+                    var fn = (delegate* unmanaged[Stdcall]<NativeEtwFpsProvider.EtwEventTraceLogfileW*, uint>)bufCb;
+                    _ = fn(&lf);
+                }
+
+                return Win32PipeInterop.ErrorSuccess;
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    if (_activeConsumers.Remove(consumerHandle, out ManualResetEventSlim? removed))
+                    {
+                        removed.Dispose();
+                    }
+                }
+                Interlocked.Decrement(ref _activeThreads);
+            }
+        }
+
+        public uint CloseTrace(ulong consumerHandle)
+        {
+            lock (_gate)
+            {
+                if (_activeConsumers.TryGetValue(consumerHandle, out ManualResetEventSlim? signal))
+                {
+                    signal.Set();
+                }
+            }
+
+            return Win32PipeInterop.ErrorSuccess;
+        }
+
+        public void EmitDxgiPresent(uint processId, long qpcTimestamp)
+        {
+            nint cb;
+            nint ctx;
+            lock (_gate)
+            {
+                cb = _latestEventCallback;
+                ctx = _latestContext;
+            }
+
+            if (cb == nint.Zero || ctx == nint.Zero)
+            {
+                return;
+            }
+
+            NativeEtwFpsProvider.EtwEventRecord rec = default;
+            rec.EventHeader.ProcessId = processId;
+            rec.EventHeader.TimeStamp = qpcTimestamp;
+            rec.EventHeader.ProviderId = NativeEtwFpsProvider.MicrosoftWindowsDxgiProviderGuid;
+            rec.EventHeader.EventDescriptor.Id = NativeEtwFpsProvider.DxgiPresentStartEventId;
+            rec.UserContext = ctx;
+
+            var fn = (delegate* unmanaged[Stdcall]<NativeEtwFpsProvider.EtwEventRecord*, void>)cb;
+            fn(&rec);
+        }
+    }
+
     private sealed class FakeNativeEtwBackend : INativeEtwFpsBackend
     {
         public int StartCalls { get; private set; }

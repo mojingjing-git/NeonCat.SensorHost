@@ -315,6 +315,179 @@ public sealed class NativeEtwNetworkProviderTests
         Assert.Equal(1, runner.StopCalls);
     }
 
+    [Fact]
+    public unsafe void NativeEtwNetworkProvider_NativeTraceLifecycle_JoinsOutsideLock_AndBlocksOverlapWhileDraining()
+    {
+        FakeEtwController etwController = new();
+        FakeHostLocalAddressResolver resolver = new(new Dictionary<string, int[]>
+        {
+            ["192.168.1.10"] = [7]
+        });
+        FakeNativeNetTraceApi traceApi = new();
+
+        using NativeEtwNetworkProvider provider = new(
+            authorized: true,
+            etwController: etwController,
+            addressResolver: resolver,
+            customRunner: null,
+            monotonicClockMs: () => 1_000,
+            hostProcessId: 9202,
+            traceApi: traceApi,
+            stopJoinTimeoutMs: 40);
+
+        NetworkExclusionConfigDto activeCfg = new(Enabled: true, Rules: ["10.0.0.0/8"], TargetInterfaceIndex: 7);
+        NetworkExclusionStatusDto started = provider.Configure(activeCfg);
+        Assert.Equal("Running", started.State);
+        Assert.True(provider.IsCaptureActive);
+
+        // Emit excluded IPv4 TCP receive via real UnmanagedCallersOnly callback & per-session GCHandle.
+        byte[] payload = BuildIpv4Payload(pid: 1234, sizeBytes: 8192, remoteIp: "10.1.2.3", localIp: "192.168.1.10", hasSeq: true);
+        traceApi.EmitKernelNetworkRecord(NativeEtwNetworkProvider.TcpTaskId, NativeEtwNetworkProvider.TcpRecvOpcode, payload);
+
+        NetworkExclusionStatusDto drained = provider.DrainStatusSnapshot();
+        Assert.Equal(8192, drained.ExcludedRxBytesDelta);
+
+        // Hold draining ProcessTrace thread past stopJoinTimeoutMs (40ms): StopCapture exits lock cleanly without deadlock,
+        // and re-enabling while draining refuses overlapping session until the draining thread exits.
+        using ManualResetEventSlim releaseDrain = new(false);
+        traceApi.HoldAfterCloseSignal = releaseDrain;
+
+        provider.StopCapture();
+        Assert.False(provider.IsCaptureActive);
+
+        NetworkExclusionStatusDto whileDraining = provider.Configure(activeCfg);
+        Assert.Equal("Faulted", whileDraining.State);
+        Assert.Equal("NATIVE_NET_ETW_SESSION_DRAINING", whileDraining.Detail);
+        Assert.False(provider.IsCaptureActive);
+
+        releaseDrain.Set();
+        Assert.True(SpinWait.SpinUntil(() => traceApi.ActiveProcessTraceThreads == 0, millisecondsTimeout: 2000));
+        traceApi.HoldAfterCloseSignal = null;
+
+        NetworkExclusionStatusDto recovered = provider.Configure(activeCfg);
+        Assert.Equal("Running", recovered.State);
+        Assert.True(provider.IsCaptureActive);
+    }
+
+    private sealed unsafe class FakeNativeNetTraceApi : INativeNetTraceApi
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<ulong, ManualResetEventSlim> _activeConsumers = [];
+        private ulong _nextHandle = 200;
+        private nint _latestEventCallback;
+        private nint _latestBufferCallback;
+        private nint _latestContext;
+        private int _activeThreads;
+
+        public ManualResetEventSlim? HoldAfterCloseSignal { get; set; }
+        public int ActiveProcessTraceThreads => Volatile.Read(ref _activeThreads);
+
+        public uint StartTrace(out ulong traceHandle, string instanceName, nint properties)
+        {
+            lock (_gate)
+            {
+                traceHandle = ++_nextHandle;
+                return Win32PipeInterop.ErrorSuccess;
+            }
+        }
+
+        public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) =>
+            Win32PipeInterop.ErrorSuccess;
+
+        public ulong OpenTrace(ref NativeEtwNetworkProvider.NetEtwEventTraceLogfileW logfile, out int lastWin32Error)
+        {
+            lastWin32Error = 0;
+            lock (_gate)
+            {
+                ulong consumer = ++_nextHandle;
+                _activeConsumers[consumer] = new ManualResetEventSlim(false);
+                _latestBufferCallback = logfile.BufferCallback;
+                _latestEventCallback = logfile.EventRecordCallback;
+                _latestContext = logfile.Context;
+                return consumer;
+            }
+        }
+
+        public uint ProcessTrace(ulong consumerHandle)
+        {
+            ManualResetEventSlim? waitSignal;
+            nint bufCb;
+            nint ctx;
+            lock (_gate)
+            {
+                _activeConsumers.TryGetValue(consumerHandle, out waitSignal);
+                bufCb = _latestBufferCallback;
+                ctx = _latestContext;
+            }
+
+            Interlocked.Increment(ref _activeThreads);
+            try
+            {
+                waitSignal?.Wait(3000);
+                ManualResetEventSlim? hold = HoldAfterCloseSignal;
+                hold?.Wait(2000);
+
+                if (bufCb != nint.Zero && ctx != nint.Zero)
+                {
+                    NativeEtwNetworkProvider.NetEtwEventTraceLogfileW lf = default;
+                    lf.Context = ctx;
+                    var fn = (delegate* unmanaged[Stdcall]<NativeEtwNetworkProvider.NetEtwEventTraceLogfileW*, uint>)bufCb;
+                    _ = fn(&lf);
+                }
+
+                return Win32PipeInterop.ErrorSuccess;
+            }
+            finally
+            {
+                lock (_gate)
+                {
+                    if (_activeConsumers.Remove(consumerHandle, out ManualResetEventSlim? removed))
+                    {
+                        removed.Dispose();
+                    }
+                }
+                Interlocked.Decrement(ref _activeThreads);
+            }
+        }
+
+        public uint CloseTrace(ulong consumerHandle)
+        {
+            lock (_gate)
+            {
+                if (_activeConsumers.TryGetValue(consumerHandle, out ManualResetEventSlim? signal))
+                {
+                    signal.Set();
+                }
+            }
+
+            return Win32PipeInterop.ErrorSuccess;
+        }
+
+        public void EmitKernelNetworkRecord(ushort task, byte opcode, byte[] payload)
+        {
+            nint cb;
+            nint ctx;
+            lock (_gate)
+            {
+                cb = _latestEventCallback;
+                ctx = _latestContext;
+            }
+
+            if (cb == nint.Zero || ctx == nint.Zero)
+            {
+                return;
+            }
+
+            fixed (byte* pPayload = payload)
+            {
+                NativeEtwNetworkProvider.NetEtwEventRecord rec = BuildEventRecord(task, opcode, pPayload, (ushort)payload.Length);
+                rec.UserContext = ctx;
+                var fn = (delegate* unmanaged[Stdcall]<NativeEtwNetworkProvider.NetEtwEventRecord*, void>)cb;
+                fn(&rec);
+            }
+        }
+    }
+
     private static unsafe NativeEtwNetworkProvider.NetEtwEventRecord BuildEventRecord(
         ushort task,
         byte opcode,

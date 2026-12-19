@@ -144,7 +144,9 @@ public sealed unsafe class WindowsEtwSessionController : IEtwSessionController
                     }
 
                     string suffix = name[sessionPrefix.Length..];
-                    if (int.TryParse(suffix, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ownerPid) &&
+                    int underscoreIdx = suffix.IndexOf('_');
+                    ReadOnlySpan<char> pidPart = underscoreIdx >= 0 ? suffix.AsSpan(0, underscoreIdx) : suffix.AsSpan();
+                    if (int.TryParse(pidPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ownerPid) &&
                         ownerPid != currentProcessId &&
                         !IsProcessAlive(ownerPid))
                     {
@@ -548,10 +550,43 @@ public sealed class PresentMonFpsProvider : ISensorProvider
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        bool delegateToNativeFallback = false;
         lock (_sync)
         {
-            return TryEnsureCaptureStartedLocked(_monotonicClockMs());
+            if (!_etwFpsAuthorized || _instantlyDisabled)
+            {
+                return false;
+            }
+
+            if (!_processRunner.IsBinaryAvailable(_presentMonExecutablePath))
+            {
+                StopCaptureLocked();
+                _usingNativeFallback = true;
+                delegateToNativeFallback = true;
+            }
+            else
+            {
+                return TryEnsureCaptureStartedLocked(_monotonicClockMs());
+            }
         }
+
+        if (delegateToNativeFallback)
+        {
+            bool wasActive = _nativeFallback.IsCaptureActive;
+            bool started = wasActive || _nativeFallback.TryEnsureCaptureStarted();
+            lock (_sync)
+            {
+                _captureActive = started && _etwFpsAuthorized && !_instantlyDisabled;
+                if (started && !wasActive && _captureActive)
+                {
+                    Interlocked.Increment(ref _activationCount);
+                }
+
+                return _captureActive;
+            }
+        }
+
+        return false;
     }
 
     private bool TryEnsureCaptureStartedLocked(long nowMs)
@@ -649,8 +684,9 @@ public sealed class PresentMonFpsProvider : ISensorProvider
             _instantlyDisabled = true;
             _etwFpsAuthorized = false;
             StopCaptureLocked();
-            _nativeFallback.DisableImmediately();
         }
+
+        _nativeFallback.DisableImmediately();
     }
 
     public void StopCapture()
@@ -676,6 +712,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        bool useNativeFallback = false;
         lock (_sync)
         {
             if (!_etwFpsAuthorized || _instantlyDisabled)
@@ -692,12 +729,26 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                     _usingNativeFallback = true;
                 }
 
-                if (!_nativeFallback.IsCaptureActive)
-                {
-                    TryEnsureCaptureStartedLocked(monotonicTimestampMs);
-                }
+                useNativeFallback = true;
+            }
+        }
 
-                return _nativeFallback.ReadSamples(requestedMetricIds, monotonicTimestampMs);
+        if (useNativeFallback)
+        {
+            if (!_nativeFallback.IsCaptureActive)
+            {
+                _ = TryEnsureCaptureStarted();
+            }
+
+            return _nativeFallback.ReadSamples(requestedMetricIds, monotonicTimestampMs);
+        }
+
+        lock (_sync)
+        {
+            if (!_etwFpsAuthorized || _instantlyDisabled)
+            {
+                string reason = _instantlyDisabled ? "ETW_FPS_DISABLED_FOR_ANTICHEAT" : "ETW_FPS_NOT_AUTHORIZED";
+                return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.PermissionDenied, reason);
             }
 
             // Detect helper process crash (!IsRunning) and trigger backoff-protected auto-restart.

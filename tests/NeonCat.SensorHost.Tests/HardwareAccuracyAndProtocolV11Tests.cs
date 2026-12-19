@@ -1007,6 +1007,341 @@ public sealed class HardwareAccuracyAndProtocolV11Tests
         Assert.Equal(74.0, sub.Batch!.Samples.Single().Value);
     }
 
+    [Fact]
+    public void DynamicGpuSessionGuard_BlocksOpenInD3_HealsOnD0_ReleasesOnReturnToD3_AndRespectsActiveSubsystems()
+    {
+        const string dgpuPnp = @"PCI\VEN_10DE&DEV_2820&SUBSYS_12341043\4&abc";
+        const string igpuPnp = @"PCI\VEN_8086&DEV_A780&SUBSYS_12341043\3&def";
+
+        List<(bool GpuFlagAtOpen, FakeLhmSession Session)> openLog = [];
+        FakeLhmHardware dgpu = new(
+            "NVIDIA GeForce RTX 4070 Laptop GPU",
+            "/gpu-nvidia/0",
+            HardwareType.GpuNvidia,
+            [
+                new FakeLhmSensor("GPU Core", "/gpu-nvidia/0/temperature/0", SensorType.Temperature, 68.5f),
+                new FakeLhmSensor("GPU Hot Spot", "/gpu-nvidia/0/temperature/1", SensorType.Temperature, 81.0f)
+            ],
+            deviceId: dgpuPnp);
+
+        FakeLhmHardware intelIgpu = new(
+            "Intel(R) Iris(R) Xe Graphics",
+            "/gpu-intel/0",
+            HardwareType.GpuIntel,
+            [new FakeLhmSensor("GPU Package", "/gpu-intel/0/temperature/0", SensorType.Temperature, 45.0f)],
+            deviceId: igpuPnp,
+            onUpdate: hw =>
+            {
+                if (!hw.MutableSensors.Any(s => s.SensorType == SensorType.Load))
+                {
+                    hw.MutableSensors.Add(new FakeLhmSensor("D3D 3D", "/gpu-intel/0/load/0", SensorType.Load, 14.0f, TimeSpan.FromHours(24)));
+                }
+            });
+
+        FakeLhmHardware cpu = new(
+            "Intel Core i7-13700H",
+            "/cpu/0",
+            HardwareType.Cpu,
+            [new FakeLhmSensor("CPU Package", "/cpu/0/temperature/0", SensorType.Temperature, 54.0f)]);
+
+        FakeGpuPowerProbe powerProbe = new();
+        powerProbe.RegisterGpu(dgpuPnp, "NVIDIA GeForce RTX 4070 Laptop GPU", isDiscrete: true, powerState: "D3", pciBus: 1, pciDevice: 0, pciFunction: 0);
+        powerProbe.RegisterGpu(igpuPnp, "Intel(R) Iris(R) Xe Graphics", isDiscrete: false, powerState: "D0", pciBus: 0, pciDevice: 2, pciFunction: 0);
+
+        FakeLhmSession BuildRealisticSession()
+        {
+            FakeLhmSession session = new(
+                [cpu, dgpu, intelIgpu],
+                onOpen: s => openLog.Add((s.IsGpuEnabled, s)),
+                respectSubsystemFlags: true);
+            return session;
+        }
+
+        using LibreHardwareMonitorReader reader = new(
+            sessionFactory: BuildRealisticSession,
+            gpuPowerStateProbe: powerProbe);
+        using LhmSensorProvider provider = new(
+            new PawnIoDetector(new FakePawnIoBackend(installed: true)),
+            reader,
+            hasElevatedDriverPrivilege: () => true);
+
+        string[] requested =
+        [
+            SensorMetricCatalog.CpuTemperaturePackage,
+            SensorMetricCatalog.GpuTemperatureCore,
+            SensorMetricCatalog.GpuTemperatureHotspot
+        ];
+
+        // 1. Initial D3 state with AllowWakeDiscreteGpu = false -> session opens with IsGpuEnabled == false,
+        //    zero GPU Update() calls, and synthesizes SkippedSleepingDevice from InspectPresentGpus().
+        ProviderSampleSnapshot d3Initial = provider.ReadSamples(requested, 1_000);
+        Assert.Single(openLog);
+        Assert.False(openLog[0].GpuFlagAtOpen);
+        Assert.False(provider.IsGpuEnabled);
+        Assert.Equal(0, dgpu.UpdateCount);
+
+        DeviceDescriptor sleepingDesc = d3Initial.Devices.Single(d => d.Kind == "gpu" && d.IsDiscrete);
+        Assert.Contains("RTX 4070", sleepingDesc.Name, StringComparison.Ordinal);
+        Assert.Equal("D3", sleepingDesc.PowerState);
+        Assert.Equal(1, sleepingDesc.PciBus);
+
+        MetricSample sleepingCore = d3Initial.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore && s.DeviceId == sleepingDesc.DeviceId);
+        MetricSample sleepingHotspot = d3Initial.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureHotspot && s.DeviceId == sleepingDesc.DeviceId);
+        Assert.Equal(MetricAvailability.SkippedSleepingDevice, sleepingCore.Availability);
+        Assert.Equal(MetricAvailability.SkippedSleepingDevice, sleepingHotspot.Availability);
+        Assert.Null(sleepingCore.Value);
+
+        // 2. Discrete GPU wakes to D0 (e.g. game launched) -> session rebuilds with IsGpuEnabled == true,
+        //    warms Intel iGPU with zeroed history window, and reads live core & hotspot temperatures.
+        powerProbe.SetState(dgpuPnp, "D0");
+        ProviderSampleSnapshot d0Awake = provider.ReadSamples(requested, 2_000);
+        Assert.Equal(2, openLog.Count);
+        Assert.True(openLog[0].Session.Closed);
+        Assert.True(openLog[1].GpuFlagAtOpen);
+        Assert.True(provider.IsGpuEnabled);
+        Assert.Equal(1, reader.GpuWarmupCount);
+        Assert.Contains(intelIgpu.MutableSensors, s => s.SensorType == SensorType.Load && s.ValuesTimeWindow == TimeSpan.Zero);
+        Assert.Equal(1, dgpu.UpdateCount);
+
+        DeviceDescriptor awakeDesc = d0Awake.Devices.Single(d => d.Kind == "gpu" && d.IsDiscrete);
+        Assert.Equal("D0", awakeDesc.PowerState);
+        Assert.Equal(68.5, d0Awake.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore && s.DeviceId == awakeDesc.DeviceId).Value);
+        Assert.Equal(81.0, d0Awake.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureHotspot && s.DeviceId == awakeDesc.DeviceId).Value);
+
+        // 3. Discrete GPU returns to D3 -> session closes NVAPI/ADL handles and rebuilds with IsGpuEnabled == false,
+        //    restoring synthesized SkippedSleepingDevice output without touching dgpu.Update().
+        powerProbe.SetState(dgpuPnp, "D3");
+        ProviderSampleSnapshot d3Returned = provider.ReadSamples(requested, 3_000);
+        Assert.Equal(3, openLog.Count);
+        Assert.True(openLog[1].Session.Closed);
+        Assert.False(openLog[2].GpuFlagAtOpen);
+        Assert.False(provider.IsGpuEnabled);
+        Assert.Equal(1, dgpu.UpdateCount);
+
+        DeviceDescriptor returnedDesc = d3Returned.Devices.Single(d => d.Kind == "gpu" && d.IsDiscrete);
+        Assert.Equal("D3", returnedDesc.PowerState);
+        Assert.Equal(
+            MetricAvailability.SkippedSleepingDevice,
+            d3Returned.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore && s.DeviceId == returnedDesc.DeviceId).Availability);
+
+        // 4. Non-empty ActiveSubsystems without "Gpu" forces IsGpuEnabled == false even when discrete GPU is D0.
+        powerProbe.SetState(dgpuPnp, "D0");
+        _ = provider.ReadSamples(requested, 4_000);
+        Assert.True(provider.IsGpuEnabled);
+
+        provider.ApplyProbePolicy(new SensorProbePolicyDto(ActiveSubsystems: ["Cpu"]));
+        Assert.False(provider.IsGpuEnabled);
+        Assert.False(openLog[^1].GpuFlagAtOpen);
+    }
+
+    [Fact]
+    public void DiskProbeMode_AndExcludeUsbStorage_GatesStorageSession_AndPreferredSensorsCoverAllLhmMetrics()
+    {
+        List<(bool StorageFlagAtOpen, FakeLhmSession Session)> openLog = [];
+
+        FakeLhmHardware cpu = new("AMD Ryzen 9", "/amdcpu/0", HardwareType.Cpu,
+        [
+            new FakeLhmSensor("Core (Tctl/Tdie)", "/amdcpu/0/temperature/0", SensorType.Temperature, 68.0f),
+            new FakeLhmSensor("CCD1 (Tdie)", "/amdcpu/0/temperature/1", SensorType.Temperature, 59.5f),
+            new FakeLhmSensor("Package", "/amdcpu/0/power/0", SensorType.Power, 95.0f),
+            new FakeLhmSensor("Cores", "/amdcpu/0/power/1", SensorType.Power, 74.2f),
+            new FakeLhmSensor("Core #1", "/amdcpu/0/clock/1", SensorType.Clock, 4800.0f),
+            new FakeLhmSensor("Core #2", "/amdcpu/0/clock/2", SensorType.Clock, 5250.0f)
+        ]);
+
+        FakeLhmHardware mobo = new("ASUS X670E", "/lpc/0", HardwareType.Motherboard,
+        [
+            new FakeLhmSensor("VRM", "/lpc/0/temperature/0", SensorType.Temperature, 51.0f),
+            new FakeLhmSensor("Temperature #4", "/lpc/0/temperature/3", SensorType.Temperature, 56.5f),
+            new FakeLhmSensor("Chipset", "/lpc/0/temperature/1", SensorType.Temperature, 48.0f),
+            new FakeLhmSensor("Temperature #6", "/lpc/0/temperature/5", SensorType.Temperature, 44.5f)
+        ]);
+
+        FakeLhmHardware cooler = new("AquaComputer Quadro", "/cooler/0", HardwareType.Cooler,
+        [
+            new FakeLhmSensor("Coolant", "/cooler/0/temperature/0", SensorType.Temperature, 31.0f),
+            new FakeLhmSensor("Sensor In", "/cooler/0/temperature/1", SensorType.Temperature, 33.4f),
+            new FakeLhmSensor("Flow", "/cooler/0/flow/0", SensorType.Flow, 145.0f),
+            new FakeLhmSensor("Loop 2", "/cooler/0/flow/1", SensorType.Flow, 182.5f)
+        ]);
+
+        FakeLhmHardware gpu = new("NVIDIA GeForce RTX 4080", "/gpu-nvidia/0", HardwareType.GpuNvidia,
+        [
+            new FakeLhmSensor("GPU Core", "/gpu-nvidia/0/temperature/0", SensorType.Temperature, 60.0f),
+            new FakeLhmSensor("GPU Core Alt", "/gpu-nvidia/0/temperature/3", SensorType.Temperature, 61.5f),
+            new FakeLhmSensor("GPU Hot Spot", "/gpu-nvidia/0/temperature/1", SensorType.Temperature, 72.0f),
+            new FakeLhmSensor("GPU Hot Spot Alt", "/gpu-nvidia/0/temperature/4", SensorType.Temperature, 74.5f),
+            new FakeLhmSensor("GPU Memory Junction", "/gpu-nvidia/0/temperature/2", SensorType.Temperature, 66.0f),
+            new FakeLhmSensor("GPU Memory Alt", "/gpu-nvidia/0/temperature/5", SensorType.Temperature, 68.0f),
+            new FakeLhmSensor("GPU Fan 1", "/gpu-nvidia/0/fan/0", SensorType.Fan, 1350.0f),
+            new FakeLhmSensor("GPU Fan 2", "/gpu-nvidia/0/fan/1", SensorType.Fan, 1620.0f)
+        ], deviceId: @"PCI\VEN_10DE&DEV_2704\4&1");
+
+        FakeLhmHardware nvme0 = new("Samsung 990 PRO 2TB", "/nvme/0", HardwareType.Storage,
+        [
+            new FakeLhmSensor("Temperature", "/nvme/0/temperature/0", SensorType.Temperature, 42.0f),
+            new FakeLhmSensor("Temperature 2", "/nvme/0/temperature/1", SensorType.Temperature, 47.5f)
+        ]);
+
+        FakeLhmHardware usbDisk = new("External USB HDD", "/usb/storage/1", HardwareType.Storage,
+        [
+            new FakeLhmSensor("Temperature", "/usb/storage/1/temperature/0", SensorType.Temperature, 36.0f)
+        ]);
+        usbDisk.Properties["BusType"] = "USB";
+
+        FakeGpuPowerProbe powerProbe = new(new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        {
+            [@"PCI\VEN_10DE&DEV_2704\4&1"] = "D0"
+        });
+
+        using LibreHardwareMonitorReader reader = new(
+            sessionFactory: () => new FakeLhmSession(
+                [cpu, mobo, cooler, gpu, nvme0, usbDisk],
+                onOpen: s => openLog.Add((s.IsStorageEnabled, s)),
+                respectSubsystemFlags: true),
+            gpuPowerStateProbe: powerProbe);
+        using LhmSensorProvider provider = new(
+            new PawnIoDetector(new FakePawnIoBackend(installed: true)),
+            reader,
+            hasElevatedDriverPrivilege: () => true);
+
+        // 1. Default policy (CountersOnly / null) keeps IsStorageEnabled == false.
+        ProviderSampleSnapshot defaultSnap = provider.ReadSamples(
+            [SensorMetricCatalog.CpuTemperaturePackage, SensorMetricCatalog.DiskTemperature],
+            1_000);
+        Assert.Single(openLog);
+        Assert.False(openLog[0].StorageFlagAtOpen);
+        Assert.False(provider.IsStorageEnabled);
+        Assert.Equal(0, nvme0.UpdateCount);
+        Assert.Equal(0, usbDisk.UpdateCount);
+        Assert.Equal(
+            MetricAvailability.Unavailable,
+            defaultSnap.Samples.Single(s => s.MetricId == SensorMetricCatalog.DiskTemperature).Availability);
+
+        // 2. SmartAllowed + ExcludeUsbStorage == true rebuilds with IsStorageEnabled == true,
+        //    updates internal NVMe while skipping USB/Removable storage Update(), and honors all PreferredSensors overrides.
+        Dictionary<string, string> preferred = new(StringComparer.OrdinalIgnoreCase)
+        {
+            [SensorMetricCatalog.CpuTemperaturePackage] = "/amdcpu/0/temperature/1",
+            [SensorMetricCatalog.CpuPowerPackage] = "/amdcpu/0/power/1",
+            [SensorMetricCatalog.CpuClockLhm] = "/amdcpu/0/clock/2",
+            [SensorMetricCatalog.MotherboardTemperatureVrm] = "/lpc/0/temperature/3",
+            [SensorMetricCatalog.MotherboardTemperatureChipset] = "/lpc/0/temperature/5",
+            [SensorMetricCatalog.LiquidTemperatureCoolant] = "/cooler/0/temperature/1",
+            [SensorMetricCatalog.LiquidFlowRate] = "/cooler/0/flow/1",
+            [SensorMetricCatalog.GpuTemperatureCore] = "/gpu-nvidia/0/temperature/3",
+            [SensorMetricCatalog.GpuTemperatureHotspot] = "/gpu-nvidia/0/temperature/4",
+            [SensorMetricCatalog.GpuTemperatureMemory] = "/gpu-nvidia/0/temperature/5",
+            [SensorMetricCatalog.GpuFanSpeed] = "/gpu-nvidia/0/fan/1",
+            [SensorMetricCatalog.DiskTemperature] = "/nvme/0/temperature/1"
+        };
+
+        provider.ApplyProbePolicy(new SensorProbePolicyDto(
+            ControllerProbeMode: "On",
+            PreferredSensors: preferred,
+            DiskProbeMode: "SmartAllowed",
+            ExcludeUsbStorage: true));
+
+        Assert.True(provider.IsStorageEnabled);
+        Assert.True(openLog[^1].StorageFlagAtOpen);
+
+        ProviderSampleSnapshot smartSnap = provider.ReadSamples(preferred.Keys.ToArray(), 5_000);
+        Assert.Equal(1, nvme0.UpdateCount);
+        Assert.Equal(0, usbDisk.UpdateCount);
+
+        double Val(string id) => smartSnap.Samples.Single(s => s.MetricId == id).Value!.Value;
+        Assert.Equal(59.5, Val(SensorMetricCatalog.CpuTemperaturePackage));
+        Assert.Equal(74.2, Val(SensorMetricCatalog.CpuPowerPackage));
+        Assert.Equal(5250.0, Val(SensorMetricCatalog.CpuClockLhm));
+        Assert.Equal(56.5, Val(SensorMetricCatalog.MotherboardTemperatureVrm));
+        Assert.Equal(44.5, Val(SensorMetricCatalog.MotherboardTemperatureChipset));
+        Assert.Equal(33.4, Val(SensorMetricCatalog.LiquidTemperatureCoolant));
+        Assert.Equal(182.5, Val(SensorMetricCatalog.LiquidFlowRate));
+        Assert.Equal(61.5, Val(SensorMetricCatalog.GpuTemperatureCore));
+        Assert.Equal(74.5, Val(SensorMetricCatalog.GpuTemperatureHotspot));
+        Assert.Equal(68.0, Val(SensorMetricCatalog.GpuTemperatureMemory));
+        Assert.Equal(1620.0, Val(SensorMetricCatalog.GpuFanSpeed));
+        Assert.Equal(47.5, Val(SensorMetricCatalog.DiskTemperature));
+
+        // 3. SmartAllowed when ActiveSubsystems excludes Storage/Disk disables IsStorageEnabled via session rebuild.
+        provider.ApplyProbePolicy(new SensorProbePolicyDto(
+            ActiveSubsystems: ["Cpu"],
+            DiskProbeMode: "SmartAllowed",
+            ExcludeUsbStorage: true));
+        Assert.False(provider.IsStorageEnabled);
+        Assert.False(openLog[^1].StorageFlagAtOpen);
+    }
+
+    [Fact]
+    public async Task HandleRequestRescan_AppliesInlineProbePolicyBeforeRebuildingCatalog()
+    {
+        string pipeName = $"NeonCat.Test.RescanPolicy.{Guid.NewGuid():N}";
+        long clockMs = 20_000;
+
+        FakeLhmHardware cpu = new("Test CPU", "/cpu/0", HardwareType.Cpu,
+            [new FakeLhmSensor("CPU Package", "/cpu/0/temperature/0", SensorType.Temperature, 51.0f)]);
+        FakeLhmHardware nvme = new("Internal NVMe", "/nvme/0", HardwareType.Storage,
+            [new FakeLhmSensor("Composite Temperature", "/nvme/0/temperature/0", SensorType.Temperature, 41.0f)]);
+        FakeLhmHardware usb = new("Portable USB SSD", "/usb/0", HardwareType.Storage,
+            [new FakeLhmSensor("Temperature", "/usb/0/temperature/0", SensorType.Temperature, 38.0f)]);
+        usb.Properties["IsRemovable"] = "true";
+
+        using LibreHardwareMonitorReader reader = new(
+            sessionFactory: () => new FakeLhmSession([cpu, nvme, usb], respectSubsystemFlags: true),
+            gpuPowerStateProbe: new FakeGpuPowerProbe());
+        using LhmSensorProvider lhmProvider = new(
+            new PawnIoDetector(new FakePawnIoBackend(installed: true)),
+            reader,
+            hasElevatedDriverPrivilege: () => true);
+
+        SensorHostConfiguration config = new()
+        {
+            PipeName = pipeName,
+            HostIdentityMode = "TestRescanPolicyHost",
+            AuthorizedCapabilities = [SensorCapabilityKind.AdvancedHardwareSensors],
+            RequireIdentificationSqos = true,
+            MaxPipeInstances = 2
+        };
+
+        await using HardenedSensorPipeServer server = new(
+            config,
+            lhmProvider,
+            monotonicClockMs: () => clockMs,
+            rescanCooldownMs: 5_000);
+        server.Start();
+
+        (SafePipeHandle? h, int err) = SecurePipeFactory.TryConnectHardenedClient(pipeName);
+        Assert.Equal(Win32PipeInterop.ErrorSuccess, err);
+        using NamedPipeClientStream client = new(PipeDirection.InOut, isAsync: true, isConnected: true, safePipeHandle: h!);
+
+        // Initial catalog under CountersOnly has no storage entries.
+        SensorPipeResponse catBefore = await SendRequestAsync(client, new SensorPipeRequest(
+            1, 1, "cat-before", SensorPipeOperation.GetCatalogPage));
+        Assert.True(catBefore.Ok);
+        Assert.DoesNotContain(catBefore.CatalogPage!.Entries, e => e.HardwareId == "/nvme/0");
+        Assert.False(lhmProvider.IsStorageEnabled);
+
+        // RequestRescan carrying ProbePolicy(DiskProbeMode: "SmartAllowed", ExcludeUsbStorage: true) applies policy before rebuild.
+        clockMs += 6_000;
+        SensorPipeResponse rescan = await SendRequestAsync(client, new SensorPipeRequest(
+            1, 1, "rescan-with-policy", SensorPipeOperation.RequestRescan,
+            ProbePolicy: new SensorProbePolicyDto(
+                ControllerProbeMode: "On",
+                DiskProbeMode: "SmartAllowed",
+                ExcludeUsbStorage: true)));
+        Assert.True(rescan.Ok);
+        Assert.True(rescan.RescanAccepted);
+        Assert.Equal("SmartAllowed", lhmProvider.CurrentProbePolicy.DiskProbeMode);
+        Assert.True(lhmProvider.IsControllerEnabled);
+        Assert.True(lhmProvider.IsStorageEnabled);
+
+        SensorPipeResponse catAfter = await SendRequestAsync(client, new SensorPipeRequest(
+            1, 1, "cat-after", SensorPipeOperation.GetCatalogPage));
+        Assert.True(catAfter.Ok);
+        Assert.Contains(catAfter.CatalogPage!.Entries, e => e.HardwareId == "/nvme/0");
+        Assert.DoesNotContain(catAfter.CatalogPage.Entries, e => e.HardwareId == "/usb/0");
+    }
+
     private static int MeasureMaxJsonDepth(ReadOnlySpan<byte> utf8Json)
     {
         Utf8JsonReader reader = new(utf8Json);
@@ -1048,6 +1383,7 @@ public sealed class HardwareAccuracyAndProtocolV11Tests
 internal sealed class FakeGpuPowerProbe : IGpuPowerStateProbe
 {
     private readonly Dictionary<string, string> _states;
+    private readonly Dictionary<string, SleepingGpuInfo> _metadata = new(StringComparer.OrdinalIgnoreCase);
 
     public FakeGpuPowerProbe(Dictionary<string, string>? states = null)
     {
@@ -1058,6 +1394,32 @@ internal sealed class FakeGpuPowerProbe : IGpuPowerStateProbe
 
     public void SetState(string pnpId, string state) => _states[pnpId] = state;
 
+    public void RegisterGpu(
+        string pnpId,
+        string deviceName,
+        bool isDiscrete,
+        string powerState,
+        int? pciBus = null,
+        int? pciDevice = null,
+        int? pciFunction = null)
+    {
+        string normalized = GpuPowerStateProbe.NormalizePnpInstanceId(pnpId) ?? pnpId;
+        (uint ven, uint dev) = GpuPowerStateProbe.ParsePciVenDev(normalized);
+        (string vendor, _) = GpuPowerStateProbe.InferVendorAndDiscrete(ven, deviceName);
+        _states[normalized] = powerState;
+        _metadata[normalized] = new SleepingGpuInfo(
+            PnpInstanceId: normalized,
+            DeviceName: deviceName,
+            Vendor: vendor,
+            VendorId: ven,
+            DeviceIdHex: dev,
+            PciBus: pciBus,
+            PciDevice: pciDevice,
+            PciFunction: pciFunction,
+            IsDiscrete: isDiscrete,
+            PowerState: powerState);
+    }
+
     public string QueryPowerState(string? rawOrNormalizedPnpInstanceId)
     {
         if (string.IsNullOrWhiteSpace(rawOrNormalizedPnpInstanceId))
@@ -1065,9 +1427,53 @@ internal sealed class FakeGpuPowerProbe : IGpuPowerStateProbe
             return GpuPowerStateProbe.PowerStateUnknown;
         }
 
-        return _states.TryGetValue(rawOrNormalizedPnpInstanceId, out string? state)
+        string normalized = GpuPowerStateProbe.NormalizePnpInstanceId(rawOrNormalizedPnpInstanceId) ?? rawOrNormalizedPnpInstanceId;
+        return _states.TryGetValue(normalized, out string? state) || _states.TryGetValue(rawOrNormalizedPnpInstanceId, out state)
             ? state
             : GpuPowerStateProbe.PowerStateUnknown;
+    }
+
+    public IReadOnlyList<SleepingGpuInfo> InspectPresentGpus()
+    {
+        if (_states.Count == 0)
+        {
+            return Array.Empty<SleepingGpuInfo>();
+        }
+
+        List<SleepingGpuInfo> list = new(_states.Count);
+        foreach ((string rawKey, string state) in _states)
+        {
+            string normalized = GpuPowerStateProbe.NormalizePnpInstanceId(rawKey) ?? rawKey;
+            if (_metadata.TryGetValue(normalized, out SleepingGpuInfo? meta))
+            {
+                list.Add(meta with { PowerState = state });
+                continue;
+            }
+
+            (uint ven, uint dev) = GpuPowerStateProbe.ParsePciVenDev(normalized);
+            (string vendor, bool isDiscrete) = GpuPowerStateProbe.InferVendorAndDiscrete(ven, deviceName: null);
+            string fallbackName = ven switch
+            {
+                0x10DE => $"NVIDIA GeForce GPU ({dev:X4})",
+                0x1002 => $"AMD Radeon RX GPU ({dev:X4})",
+                0x8086 => $"Intel(R) Graphics ({dev:X4})",
+                _ => $"Display Adapter ({dev:X4})"
+            };
+
+            list.Add(new SleepingGpuInfo(
+                PnpInstanceId: normalized,
+                DeviceName: fallbackName,
+                Vendor: vendor,
+                VendorId: ven,
+                DeviceIdHex: dev,
+                PciBus: null,
+                PciDevice: null,
+                PciFunction: null,
+                IsDiscrete: isDiscrete,
+                PowerState: state));
+        }
+
+        return list;
     }
 }
 
@@ -1075,21 +1481,36 @@ internal sealed class FakeLhmSession : ILhmComputerSession
 {
     private readonly IReadOnlyList<IHardware> _hardware;
     private readonly Action<FakeLhmSession>? _onOpen;
+    private readonly bool _respectSubsystemFlags;
 
     public bool IsCpuEnabled { get; set; }
     public bool IsMotherboardEnabled { get; set; }
     public bool IsControllerEnabled { get; set; }
     public bool IsGpuEnabled { get; set; }
+    public bool IsStorageEnabled { get; set; }
     public bool Opened { get; private set; }
     public bool Closed { get; private set; }
-    public IReadOnlyList<IHardware> Hardware => _hardware;
 
-    public IEnumerable<FakeLhmSensor> AllSensors => EnumerateSensors(_hardware);
+    public IReadOnlyList<IHardware> Hardware => !_respectSubsystemFlags
+        ? _hardware
+        : _hardware.Where(hw =>
+            (!LhmSensorProvider.IsGpuHardwareType(hw.HardwareType) || IsGpuEnabled) &&
+            (hw.HardwareType != HardwareType.Storage || IsStorageEnabled) &&
+            (hw.HardwareType != HardwareType.Cooler || IsControllerEnabled) &&
+            (hw.HardwareType != HardwareType.Cpu || IsCpuEnabled) &&
+            (hw.HardwareType is not (HardwareType.Motherboard or HardwareType.SuperIO or HardwareType.EmbeddedController) || IsMotherboardEnabled))
+            .ToArray();
 
-    public FakeLhmSession(IReadOnlyList<IHardware> hardware, Action<FakeLhmSession>? onOpen = null)
+    public IEnumerable<FakeLhmSensor> AllSensors => EnumerateSensors(Hardware);
+
+    public FakeLhmSession(
+        IReadOnlyList<IHardware> hardware,
+        Action<FakeLhmSession>? onOpen = null,
+        bool respectSubsystemFlags = false)
     {
         _hardware = hardware;
         _onOpen = onOpen;
+        _respectSubsystemFlags = respectSubsystemFlags;
     }
 
     public void Open()

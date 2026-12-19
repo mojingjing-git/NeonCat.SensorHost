@@ -7,6 +7,21 @@ using System.Text.RegularExpressions;
 namespace NeonCat.SensorHost.Providers;
 
 /// <summary>
+/// Read-only snapshot of a present physical display adapter enumerated purely from Windows PnP/cfgmgr32 cache.
+/// </summary>
+public sealed record SleepingGpuInfo(
+    string PnpInstanceId,
+    string DeviceName,
+    string Vendor,
+    uint VendorId,
+    uint DeviceIdHex,
+    int? PciBus,
+    int? PciDevice,
+    int? PciFunction,
+    bool IsDiscrete,
+    string PowerState);
+
+/// <summary>
 /// Read-only PnP power state probe for GPU devices so SensorHost can detect sleeping discrete GPUs (D3)
 /// before invoking hardware polling that would otherwise wake the GPU.
 /// </summary>
@@ -27,6 +42,11 @@ public interface IGpuPowerStateProbe
         int? pciBus,
         int? pciDevice,
         int? pciFunction) => "Unknown";
+
+    /// <summary>
+    /// Enumerates all present physical display GPUs and their cached PnP power states with zero hardware I/O.
+    /// </summary>
+    IReadOnlyList<SleepingGpuInfo> InspectPresentGpus() => Array.Empty<SleepingGpuInfo>();
 }
 
 /// <summary>
@@ -40,9 +60,13 @@ public sealed unsafe partial class CfgMgr32GpuPowerStateProbe : IGpuPowerStatePr
     private const uint CmGetIdListFilterClass = 0x00000200;
     private const uint CrSuccess = 0;
     private const uint DevPropTypeUint32 = 0x00000007;
+    private const uint DevPropTypeString = 0x00000012;
+    private const uint MicrosoftBasicDisplayVendorId = 0x1414;
     private const string DisplayClassGuid = "{4d36e968-e325-11ce-bfc1-08002be10318}";
 
     private static readonly Guid DevPkeyDeviceFmtid = new("A45C254E-DF1C-4EFD-8020-67D146A850E0");
+    private static readonly DevPropKey DevPkeyDeviceDesc = new(DevPkeyDeviceFmtid, 2);
+    private static readonly DevPropKey DevPkeyDeviceFriendlyName = new(DevPkeyDeviceFmtid, 14);
     private static readonly DevPropKey DevPkeyDeviceBusNumber = new(DevPkeyDeviceFmtid, 23);
     private static readonly DevPropKey DevPkeyDeviceAddress = new(DevPkeyDeviceFmtid, 30);
     private static readonly DevPropKey DevPkeyDevicePowerData = new(DevPkeyDeviceFmtid, 32);
@@ -122,6 +146,68 @@ public sealed unsafe partial class CfgMgr32GpuPowerStateProbe : IGpuPowerStatePr
         return "Unknown";
     }
 
+    public IReadOnlyList<SleepingGpuInfo> InspectPresentGpus()
+    {
+        try
+        {
+            IReadOnlyList<string> displayIds = EnumeratePresentDisplayPnpIds();
+            if (displayIds.Count == 0)
+            {
+                return Array.Empty<SleepingGpuInfo>();
+            }
+
+            List<SleepingGpuInfo> gpus = new(displayIds.Count);
+            foreach (string rawPnpId in displayIds)
+            {
+                string? normalized = GpuPowerStateProbe.NormalizePnpInstanceId(rawPnpId);
+                if (string.IsNullOrWhiteSpace(normalized) ||
+                    !normalized.StartsWith(@"PCI\", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                (uint ven, uint dev) = GpuPowerStateProbe.ParsePciVenDev(normalized);
+                if (ven == 0 || ven == MicrosoftBasicDisplayVendorId)
+                {
+                    continue;
+                }
+
+                if (CM_Locate_DevNodeW(out uint devInst, normalized, CmLocateDevNodeNormal) != CrSuccess)
+                {
+                    continue;
+                }
+
+                string powerState = ReadPowerStateFromDevInst(devInst);
+                _ = TryReadPnpPciBdfFromDevInst(devInst, out int? pciBus, out int? pciDevice, out int? pciFunction);
+                string? rawName = ReadStringPropertyFromDevInst(devInst, DevPkeyDeviceFriendlyName)
+                    ?? ReadStringPropertyFromDevInst(devInst, DevPkeyDeviceDesc);
+
+                (string vendor, bool isDiscrete) = GpuPowerStateProbe.InferVendorAndDiscrete(ven, rawName);
+                string deviceName = string.IsNullOrWhiteSpace(rawName)
+                    ? $"{vendor} Display Adapter ({dev:X4})"
+                    : rawName.Trim();
+
+                gpus.Add(new SleepingGpuInfo(
+                    PnpInstanceId: normalized,
+                    DeviceName: deviceName,
+                    Vendor: vendor,
+                    VendorId: ven,
+                    DeviceIdHex: dev,
+                    PciBus: pciBus,
+                    PciDevice: pciDevice,
+                    PciFunction: pciFunction,
+                    IsDiscrete: isDiscrete,
+                    PowerState: powerState));
+            }
+
+            return gpus;
+        }
+        catch
+        {
+            return Array.Empty<SleepingGpuInfo>();
+        }
+    }
+
     public static bool TryReadPnpPciBdf(string? rawOrNormalizedPnpId, out int? pciBus, out int? pciDevice, out int? pciFunction)
     {
         pciBus = null;
@@ -195,6 +281,29 @@ public sealed unsafe partial class CfgMgr32GpuPowerStateProbe : IGpuPowerStatePr
         }
 
         return false;
+    }
+
+    private static string? ReadStringPropertyFromDevInst(uint devInst, DevPropKey key)
+    {
+        const int maxChars = 256;
+        char* buf = stackalloc char[maxChars];
+        uint bufSize = maxChars * sizeof(char);
+        uint rc = CM_Get_DevNode_PropertyW(devInst, ref key, out uint propType, (nint)buf, ref bufSize, 0);
+        if (rc != CrSuccess || propType != DevPropTypeString || bufSize < sizeof(char))
+        {
+            return null;
+        }
+
+        int charLen = (int)Math.Min(bufSize / sizeof(char), (uint)maxChars);
+        ReadOnlySpan<char> span = new(buf, charLen);
+        int nullIdx = span.IndexOf('\0');
+        if (nullIdx >= 0)
+        {
+            span = span[..nullIdx];
+        }
+
+        span = span.Trim();
+        return span.IsEmpty ? null : new string(span);
     }
 
     private static IReadOnlyList<string> EnumeratePresentDisplayPnpIds()
@@ -383,9 +492,32 @@ public static partial class GpuPowerStateProbe
         return (ven, dev);
     }
 
+    public static (string Vendor, bool IsDiscrete) InferVendorAndDiscrete(uint vendorId, string? deviceName)
+    {
+        string safeName = deviceName?.Trim() ?? string.Empty;
+        return vendorId switch
+        {
+            0x10DE => ("NVIDIA", true),
+            0x1002 => ("AMD",
+                safeName.Length == 0 ||
+                safeName.Contains("RX ", StringComparison.OrdinalIgnoreCase) ||
+                safeName.Contains("PRO ", StringComparison.OrdinalIgnoreCase) ||
+                safeName.Contains("Radeon VII", StringComparison.OrdinalIgnoreCase) ||
+                !safeName.Contains("Graphics", StringComparison.OrdinalIgnoreCase)),
+            0x8086 => ("Intel",
+                safeName.Contains("Arc", StringComparison.OrdinalIgnoreCase) &&
+                (!safeName.Contains("Graphics", StringComparison.OrdinalIgnoreCase) ||
+                 IntelDiscreteArcRegex().IsMatch(safeName))),
+            _ => ("Hardware", false)
+        };
+    }
+
     [GeneratedRegex(@"VEN_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase)]
     private static partial Regex VenRegex();
 
     [GeneratedRegex(@"DEV_([0-9A-Fa-f]{4})", RegexOptions.IgnoreCase)]
     private static partial Regex DevRegex();
+
+    [GeneratedRegex(@"\bArc(?:\(TM\))?\s+(?:Pro\s+)?[AB]\d{3}", RegexOptions.IgnoreCase)]
+    private static partial Regex IntelDiscreteArcRegex();
 }

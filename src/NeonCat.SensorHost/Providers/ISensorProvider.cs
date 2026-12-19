@@ -31,6 +31,7 @@ public static class SensorMetricCatalog
     public const string GpuTemperatureHotspot = "gpu.temperature.hotspot";
     public const string GpuTemperatureCore = "gpu.temperature.core";
     public const string GpuTemperatureMemory = "gpu.temperature.memory";
+    public const string GpuFanSpeed = "gpu.fan.speed";
     public const string MotherboardTemperaturePrimary = "motherboard.temperature.primary";
     public const string MotherboardTemperatureVrm = "motherboard.temperature.vrm";
     public const string MotherboardTemperatureChipset = "motherboard.temperature.chipset";
@@ -39,6 +40,7 @@ public static class SensorMetricCatalog
     public const string FanAioPumpRpm = "fan.aio.pump.rpm";
     public const string LiquidTemperatureCoolant = "liquid.temperature.coolant";
     public const string LiquidFlowRate = "liquid.flow.rate";
+    public const string DiskTemperature = "disk.temperature";
     public const string GameFps = "game.fps";
     public const string GameFrameTimeMs = "game.frametime.ms";
     public const string GameFrameTimeP99Ms = "game.frametime.p99.ms";
@@ -55,6 +57,7 @@ public static class SensorMetricCatalog
             [GpuTemperatureHotspot] = SensorCapabilityKind.AdvancedHardwareSensors,
             [GpuTemperatureCore] = SensorCapabilityKind.AdvancedHardwareSensors,
             [GpuTemperatureMemory] = SensorCapabilityKind.AdvancedHardwareSensors,
+            [GpuFanSpeed] = SensorCapabilityKind.AdvancedHardwareSensors,
             [MotherboardTemperaturePrimary] = SensorCapabilityKind.AdvancedHardwareSensors,
             [MotherboardTemperatureVrm] = SensorCapabilityKind.AdvancedHardwareSensors,
             [MotherboardTemperatureChipset] = SensorCapabilityKind.AdvancedHardwareSensors,
@@ -63,6 +66,7 @@ public static class SensorMetricCatalog
             [FanAioPumpRpm] = SensorCapabilityKind.AdvancedHardwareSensors,
             [LiquidTemperatureCoolant] = SensorCapabilityKind.AdvancedHardwareSensors,
             [LiquidFlowRate] = SensorCapabilityKind.AdvancedHardwareSensors,
+            [DiskTemperature] = SensorCapabilityKind.AdvancedHardwareSensors,
 
             [GameFps] = SensorCapabilityKind.GameFpsEtw,
             [GameFrameTimeMs] = SensorCapabilityKind.GameFpsEtw,

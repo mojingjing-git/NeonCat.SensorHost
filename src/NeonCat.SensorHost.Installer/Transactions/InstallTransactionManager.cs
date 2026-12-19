@@ -12,7 +12,10 @@ namespace NeonCat.SensorHost.Installer.Transactions;
 /// </summary>
 public sealed class InstallTransactionManager
 {
+    public const string PersistedInstallerFileName = "NeonCat.SensorHost.Installer.exe";
+
     public string InstallRoot { get; }
+    public string PersistedInstallerPath => Path.Combine(InstallRoot, PersistedInstallerFileName);
     public string StagingRoot => Path.Combine(InstallRoot, "staging");
     public string VersionsRoot => Path.Combine(InstallRoot, "versions");
     public string StateRoot => Path.Combine(InstallRoot, "state");
@@ -26,6 +29,8 @@ public sealed class InstallTransactionManager
     private readonly IPawnIoPresenceChecker _pawnIoChecker;
     private readonly ServiceAccountMode? _serviceAccountMode;
     private readonly string _installerExecutablePath;
+    private readonly string? _currentProcessPath;
+    private readonly Func<string, bool> _scheduleDeleteOnReboot;
     private readonly bool? _enableEtwFps;
 
     public InstallTransactionManager(
@@ -36,7 +41,9 @@ public sealed class InstallTransactionManager
         IPawnIoPresenceChecker? pawnIoChecker = null,
         ServiceAccountMode? serviceAccountMode = null,
         string? installerExecutablePath = null,
-        bool? enableEtwFps = null)
+        bool? enableEtwFps = null,
+        string? currentProcessPath = null,
+        Func<string, bool>? scheduleDeleteOnReboot = null)
     {
         InstallRoot = Path.GetFullPath(installRoot);
         _pinnedPublicKeySpki = (pinnedPublicKeySpki ?? EmbeddedReleaseTrustAnchor.GetDefaultPublicKeySpki()).ToArray();
@@ -44,7 +51,10 @@ public sealed class InstallTransactionManager
         _enableEtwFps = enableEtwFps;
         _installerExecutablePath = installerExecutablePath
             ?? Environment.ProcessPath
-            ?? Path.Combine(InstallRoot, "NeonCat.SensorHost.Installer.exe");
+            ?? Path.Combine(InstallRoot, PersistedInstallerFileName);
+        _currentProcessPath = currentProcessPath ?? Environment.ProcessPath;
+        _scheduleDeleteOnReboot = scheduleDeleteOnReboot
+            ?? (static path => Win32InstallerInterop.MoveFileEx(path, null, Win32InstallerInterop.MoveFileDelayUntilReboot));
 
         Directory.CreateDirectory(InstallRoot);
         Directory.CreateDirectory(StagingRoot);
@@ -93,6 +103,10 @@ public sealed class InstallTransactionManager
     {
         string txId = Guid.NewGuid().ToString("N");
         string stagingDir = Path.Combine(StagingRoot, txId);
+        Directory.CreateDirectory(InstallRoot);
+        Directory.CreateDirectory(StagingRoot);
+        Directory.CreateDirectory(VersionsRoot);
+        Directory.CreateDirectory(StateRoot);
 
         // 1. Cryptographic signature verification against pinned ECDSA P-256 public key
         (bool sigOk, DeploymentManifest? manifest, string? sigErr) =
@@ -220,7 +234,7 @@ public sealed class InstallTransactionManager
             bool effectiveEnableEtwFps = _enableEtwFps ?? false;
             ServiceAccountMode effectiveAccountMode = _serviceAccountMode
                 ?? previousRelease?.AccountMode
-                ?? ServiceAccountMode.RestrictedLocalService;
+                ?? ServiceAccountMode.LocalSystemWithServiceSid;
             ServiceRegistrationRecord switchedConfig = _serviceAdapter.RegisterOrSwitchService(
                 serviceName: ScmServiceRegistrationHelper.DefaultServiceName,
                 displayName: ScmServiceRegistrationHelper.DefaultDisplayName,
@@ -263,10 +277,13 @@ public sealed class InstallTransactionManager
                 AccountMode: effectiveAccountMode);
             WriteAtomicJson(CurrentReleasePath, newCurrentRelease, InstallJsonContext.Default.CurrentReleaseRecord);
 
+            string persistedInstallerPath = Path.Combine(InstallRoot, PersistedInstallerFileName);
+            string uninstallInstallerPath = PersistInstallerBinaryIfApplicable(persistedInstallerPath);
+
             AddRemoveProgramsEntry arpEntry = ScmServiceRegistrationHelper.BuildAddRemoveProgramsEntry(
                 InstallRoot,
                 manifest.Version,
-                _installerExecutablePath);
+                uninstallInstallerPath);
             _uninstallStore.WriteEntry(arpEntry);
 
             record = PersistTransition(record, history, InstallTransactionState.Committed,
@@ -423,8 +440,33 @@ public sealed class InstallTransactionManager
 
         TryDeleteDirectory(StagingRoot);
         TryDeleteDirectory(VersionsRoot);
-        Directory.CreateDirectory(StagingRoot);
-        Directory.CreateDirectory(VersionsRoot);
+        TryDeleteDirectory(StateRoot);
+
+        string persistedInstallerPath = Path.Combine(InstallRoot, PersistedInstallerFileName);
+        string? selfFullPath = string.IsNullOrWhiteSpace(_currentProcessPath)
+            ? null
+            : Path.GetFullPath(_currentProcessPath);
+
+        if (IsPathInsideDirectory(selfFullPath, InstallRoot))
+        {
+            if (File.Exists(persistedInstallerPath) &&
+                !string.Equals(selfFullPath, Path.GetFullPath(persistedInstallerPath), StringComparison.OrdinalIgnoreCase))
+            {
+                try { File.Delete(persistedInstallerPath); } catch { }
+            }
+
+            _ = _scheduleDeleteOnReboot(selfFullPath!);
+            _ = _scheduleDeleteOnReboot(InstallRoot);
+        }
+        else
+        {
+            if (File.Exists(persistedInstallerPath))
+            {
+                File.Delete(persistedInstallerPath);
+            }
+
+            TryDeleteDirectoryIfEmpty(InstallRoot);
+        }
 
         string detail = pawnIoPresent
             ? "NeonCatSensorHost uninstalled cleanly. Shared PawnIO driver was intentionally preserved because other monitoring applications may depend on it; remove PawnIO separately via Windows Installed Apps or 'winget uninstall namazso.PawnIO' if no longer needed."
@@ -599,6 +641,92 @@ public sealed class InstallTransactionManager
             stream.Dispose();
         }
         lockedFiles.Clear();
+    }
+
+    private string PersistInstallerBinaryIfApplicable(string persistedInstallerPath)
+    {
+        string dstFull = Path.GetFullPath(persistedInstallerPath);
+        if (string.IsNullOrWhiteSpace(_installerExecutablePath))
+        {
+            return dstFull;
+        }
+
+        string srcFull = Path.GetFullPath(_installerExecutablePath);
+        bool isNamedInstaller = string.Equals(
+            Path.GetFileName(srcFull),
+            PersistedInstallerFileName,
+            StringComparison.OrdinalIgnoreCase);
+
+        if (isNamedInstaller && File.Exists(srcFull))
+        {
+            if (!string.Equals(srcFull, dstFull, StringComparison.OrdinalIgnoreCase))
+            {
+                Directory.CreateDirectory(InstallRoot);
+                string tempPath = $"{dstFull}.tmp.{Guid.NewGuid():N}";
+                try
+                {
+                    using (FileStream srcStream = new(
+                        srcFull,
+                        FileMode.Open,
+                        FileAccess.Read,
+                        FileShare.ReadWrite | FileShare.Delete,
+                        64 * 1024,
+                        FileOptions.SequentialScan))
+                    using (FileStream dstStream = new(
+                        tempPath,
+                        FileMode.CreateNew,
+                        FileAccess.Write,
+                        FileShare.None,
+                        64 * 1024,
+                        FileOptions.WriteThrough))
+                    {
+                        srcStream.CopyTo(dstStream);
+                        dstStream.Flush(flushToDisk: true);
+                    }
+
+                    File.Move(tempPath, dstFull, overwrite: true);
+                }
+                finally
+                {
+                    if (File.Exists(tempPath))
+                    {
+                        try { File.Delete(tempPath); } catch { }
+                    }
+                }
+            }
+
+            return dstFull;
+        }
+
+        return File.Exists(dstFull) ? dstFull : srcFull;
+    }
+
+    private static bool IsPathInsideDirectory(string? candidateFilePath, string directoryPath)
+    {
+        if (string.IsNullOrWhiteSpace(candidateFilePath) || string.IsNullOrWhiteSpace(directoryPath))
+        {
+            return false;
+        }
+
+        string fullCandidate = Path.GetFullPath(candidateFilePath);
+        string fullDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directoryPath)) + Path.DirectorySeparatorChar;
+        return fullCandidate.StartsWith(fullDir, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void TryDeleteDirectoryIfEmpty(string path)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(path) &&
+                Directory.Exists(path) &&
+                !Directory.EnumerateFileSystemEntries(path).Any())
+            {
+                Directory.Delete(path, recursive: false);
+            }
+        }
+        catch
+        {
+        }
     }
 
     private static void TryDeleteDirectory(string path)

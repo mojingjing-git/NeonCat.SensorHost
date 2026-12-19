@@ -409,6 +409,133 @@ public sealed class InstallerTransactionTests
         }
     }
 
+    [Fact]
+    public void FreshInstall_DefaultsToLocalSystem_PersistsInstallerBinaryAtomically_AndSchedulesSelfDeleteOnReboot()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.PersistInstaller.{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            // CLI --install without --account keeps ParsedCliOptions.AccountMode == null so upgrades preserve existing mode,
+            // while fresh installs default to LocalSystemWithServiceSid inside InstallTransactionManager.
+            Assert.True(InstallerProgram.TryParseCliArguments(
+                ["--install", "--source", "s", "--manifest", "m"],
+                out InstallerProgram.ParsedCliOptions? bareInstallOpts,
+                out string? cliErr));
+            Assert.Null(cliErr);
+            Assert.Null(bareInstallOpts!.AccountMode);
+
+            using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            byte[] spki = trusted.ExportSubjectPublicKeyInfo();
+
+            // 1. Source binary NOT named NeonCat.SensorHost.Installer.exe (e.g. testhost.exe) is NEVER copied into InstallRoot,
+            //    and fresh install with serviceAccountMode: null defaults to LocalSystemWithServiceSid.
+            string installRootNonInstaller = Path.Combine(workspace, "root-testhost");
+            string fakeTestHostExe = Path.Combine(workspace, "testhost.exe");
+            File.WriteAllText(fakeTestHostExe, "FAKE-TESTHOST");
+
+            string srcV1 = Path.Combine(workspace, "src-v1");
+            SignedManifestEnvelope envV1 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV1, "1.0.0", 100, trusted, "trusted");
+
+            InstallTransactionManager nonInstallerMgr = new(
+                installRoot: installRootNonInstaller,
+                pinnedPublicKeySpki: spki,
+                serviceAccountMode: null,
+                installerExecutablePath: fakeTestHostExe,
+                currentProcessPath: fakeTestHostExe);
+
+            InstallExecutionResult nonInstallerRes = nonInstallerMgr.ExecuteSignedInstall(
+                srcV1, envV1, _ => new HealthCheckOutcome(true, "ok"));
+            Assert.True(nonInstallerRes.Succeeded);
+            Assert.Equal(ServiceAccountMode.LocalSystemWithServiceSid, nonInstallerMgr.ReadCurrentRelease()!.AccountMode);
+            Assert.Equal("LocalSystem", nonInstallerMgr.ReadServiceRegistration()!.ServiceAccount);
+            Assert.Equal(Win32InstallerInterop.ServiceSidTypeUnrestricted, nonInstallerMgr.ReadServiceRegistration()!.ServiceSidType);
+            Assert.False(File.Exists(nonInstallerMgr.PersistedInstallerPath));
+
+            // 2. Source binary named NeonCat.SensorHost.Installer.exe outside InstallRoot is atomically copied into InstallRoot
+            //    and bound to Add/Remove Programs UninstallString.
+            string externalBinDir = Path.Combine(workspace, "external-installer");
+            Directory.CreateDirectory(externalBinDir);
+            string externalInstallerExe = Path.Combine(externalBinDir, InstallTransactionManager.PersistedInstallerFileName);
+            string installerPayload = "MZ-SIGNED-INSTALLER-PAYLOAD-" + new string('I', 2048);
+            File.WriteAllText(externalInstallerExe, installerPayload);
+            string expectedSha = SignedManifestCrypto.ComputeFileSha256Hex(externalInstallerExe);
+
+            string installRoot = Path.Combine(workspace, "Program Files", "NeonCat.SensorHost");
+            InstallTransactionManager installMgr = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAccountMode: null,
+                installerExecutablePath: externalInstallerExe,
+                currentProcessPath: externalInstallerExe);
+
+            InstallExecutionResult installRes = installMgr.ExecuteSignedInstall(
+                srcV1, envV1, _ => new HealthCheckOutcome(true, "ok"));
+            Assert.True(installRes.Succeeded);
+            Assert.Equal("LocalSystem", installMgr.ReadServiceRegistration()!.ServiceAccount);
+
+            string persistedPath = Path.Combine(installRoot, InstallTransactionManager.PersistedInstallerFileName);
+            Assert.True(File.Exists(persistedPath));
+            Assert.Equal(expectedSha, SignedManifestCrypto.ComputeFileSha256Hex(persistedPath));
+            Assert.Empty(Directory.GetFiles(installRoot, "*.tmp.*"));
+
+            AddRemoveProgramsEntry? arp = installMgr.ReadAddRemoveProgramsEntry();
+            Assert.NotNull(arp);
+            Assert.StartsWith($"\"{persistedPath}\" --uninstall", arp!.QuotedUninstallCommand, StringComparison.OrdinalIgnoreCase);
+
+            // 3. Uninstall invoked when current process IS running inside InstallRoot cleans subdirectories and registers
+            //    MoveFileExW(..., MOVEFILE_DELAY_UNTIL_REBOOT) on self + InstallRoot without spawning cmd.exe.
+            List<string> delayedDeletePaths = [];
+            InstallTransactionManager selfUninstallMgr = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                installerExecutablePath: persistedPath,
+                currentProcessPath: persistedPath,
+                scheduleDeleteOnReboot: path =>
+                {
+                    delayedDeletePaths.Add(path);
+                    return true;
+                });
+
+            LifecycleActionResult selfUninstallRes = selfUninstallMgr.UninstallSensorHost();
+            Assert.True(selfUninstallRes.Succeeded);
+            Assert.Equal(SensorHostInstallLifecycleState.Uninstalled, selfUninstallRes.ResultingState);
+            Assert.False(Directory.Exists(selfUninstallMgr.VersionsRoot));
+            Assert.False(Directory.Exists(selfUninstallMgr.StagingRoot));
+            Assert.False(Directory.Exists(selfUninstallMgr.StateRoot));
+            Assert.True(File.Exists(persistedPath)); // Still running in-place until reboot
+            Assert.Contains(delayedDeletePaths, p => string.Equals(Path.GetFullPath(p), Path.GetFullPath(persistedPath), StringComparison.OrdinalIgnoreCase));
+            Assert.Contains(delayedDeletePaths, p => string.Equals(Path.GetFullPath(p), Path.GetFullPath(installRoot), StringComparison.OrdinalIgnoreCase));
+
+            // 4. Uninstall invoked from outside InstallRoot deletes the persisted installer file immediately without reboot delay.
+            string installRootExternalUninstall = Path.Combine(workspace, "root-external-uninstall");
+            InstallTransactionManager extMgr = new(
+                installRoot: installRootExternalUninstall,
+                pinnedPublicKeySpki: spki,
+                installerExecutablePath: externalInstallerExe,
+                currentProcessPath: externalInstallerExe,
+                scheduleDeleteOnReboot: path =>
+                {
+                    delayedDeletePaths.Add("UNEXPECTED:" + path);
+                    return true;
+                });
+            Assert.True(extMgr.ExecuteSignedInstall(srcV1, envV1, _ => new HealthCheckOutcome(true, "ok")).Succeeded);
+            Assert.True(File.Exists(extMgr.PersistedInstallerPath));
+
+            Assert.True(extMgr.UninstallSensorHost().Succeeded);
+            Assert.False(File.Exists(extMgr.PersistedInstallerPath));
+            Assert.DoesNotContain(delayedDeletePaths, p => p.StartsWith("UNEXPECTED:", StringComparison.Ordinal));
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
     private sealed class RecordingServiceAdapter(IServiceControllerAdapter inner) : IServiceControllerAdapter
     {
         public List<string> RecordedCalls { get; } = [];
