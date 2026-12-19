@@ -2,19 +2,25 @@
   "version": 1,
   "dependencies": {
     "net10.0-windows7.0": {
+      "Microsoft.NET.ILLink.Tasks": {
+        "type": "Direct",
+        "requested": "[10.0.15, )",
+        "resolved": "10.0.15",
+        "contentHash": "u0WnRcZgBZYHlVFpbe/3Adpmb9rmNJ8/fmEwqc/xjB7fFppq+gfaLJd3Sdaw+J02zV0eP/T9dneQ3Dv5jWw6bw=="
+      },
       "NeonCat.Contracts": {
         "type": "Direct",
-        "requested": "[0.2.0, 0.2.0]",
-        "resolved": "0.2.0",
-        "contentHash": "UxpcfoaWSz+zcjloGMX4K6WObRQwkKiglJ7SC4IvMZtbXzJbUEn+mgaEHi/4fV1PZq4Egrq67rDwSGGNuMkChQ=="
+        "requested": "[0.3.0, 0.3.0]",
+        "resolved": "0.3.0",
+        "contentHash": "0soAksostm8A6z2B15HWtVWD/07peDaxYNYnwpYvy/HW8zggnbMalTMRL4CP+KpawWzMElb/yg8TMgFb4u6+EA=="
       },
       "NeonCat.Protocol": {
         "type": "Direct",
-        "requested": "[0.2.0, 0.2.0]",
-        "resolved": "0.2.0",
-        "contentHash": "fnMcjVDssxi1lqa3EHdk374RmgRlqKenHqji+mkHs0mVUSx6G4u1cSZcJHU5JMX4Jg9CYNNC9mdBWulu6G7maw==",
+        "requested": "[0.3.0, 0.3.0]",
+        "resolved": "0.3.0",
+        "contentHash": "sDfjJvFT10E0OQBTaLpYZ2EhPW3W4bdr3yqN+xFehkLkH6pQJwLxPzAVHylBQdW5jpzIzvhLI1qmhPcdmtnDAQ==",
         "dependencies": {
-          "NeonCat.Contracts": "0.2.0"
+          "NeonCat.Contracts": "0.3.0"
         }
       }
     },

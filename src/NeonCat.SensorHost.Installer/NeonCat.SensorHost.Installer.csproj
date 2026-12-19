@@ -10,8 +10,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="NeonCat.Contracts" Version="[0.2.0]" />
-    <PackageReference Include="NeonCat.Protocol" Version="[0.2.0]" />
+    <PackageReference Include="NeonCat.Contracts" Version="[0.3.0]" />
+    <PackageReference Include="NeonCat.Protocol" Version="[0.3.0]" />
   </ItemGroup>
 
   <ItemGroup>
