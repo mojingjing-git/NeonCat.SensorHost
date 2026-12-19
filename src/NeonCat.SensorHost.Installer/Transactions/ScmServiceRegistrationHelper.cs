@@ -54,6 +54,15 @@ public interface IServiceControllerAdapter
         long monotonicVersion,
         string versionDirectory,
         ServiceAccountMode accountMode);
+    ServiceRegistrationRecord RegisterOrSwitchService(
+        string serviceName,
+        string displayName,
+        string version,
+        long monotonicVersion,
+        string versionDirectory,
+        ServiceAccountMode accountMode,
+        bool enableEtwFps) => RegisterOrSwitchService(
+            serviceName, displayName, version, monotonicVersion, versionDirectory, accountMode);
     ServiceRegistrationRecord DisableService(string serviceName);
     void DeleteService(string serviceName);
 }
@@ -104,10 +113,10 @@ public static unsafe class ScmServiceRegistrationHelper
 
     /// <summary>
     /// Formats a strictly quoted service command line:
-    /// "&lt;versionDirectory&gt;\NeonCat.SensorHost.exe" --service
+    /// "&lt;versionDirectory&gt;\NeonCat.SensorHost.exe" --service [--enable-etw-fps]
     /// Rejects any embedded quote, newline, or control characters to prevent unquoted path hijacking.
     /// </summary>
-    public static string FormatQuotedServiceCommandLine(string versionDirectory)
+    public static string FormatQuotedServiceCommandLine(string versionDirectory, bool enableEtwFps = false)
     {
         if (string.IsNullOrWhiteSpace(versionDirectory))
         {
@@ -121,7 +130,9 @@ public static unsafe class ScmServiceRegistrationHelper
             throw new SecurityRejectionException("UNSAFE_SERVICE_BINARY_PATH", $"Rejected unsafe characters in service path '{exePath}'.");
         }
 
-        return $"\"{exePath}\" --service";
+        return enableEtwFps
+            ? $"\"{exePath}\" --service --enable-etw-fps"
+            : $"\"{exePath}\" --service";
     }
 
     public static (string ServiceAccountName, uint ServiceSidType) ResolveAccountConfiguration(ServiceAccountMode mode) =>
@@ -377,9 +388,20 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
         string version,
         long monotonicVersion,
         string versionDirectory,
-        ServiceAccountMode accountMode)
+        ServiceAccountMode accountMode) =>
+        RegisterOrSwitchService(
+            serviceName, displayName, version, monotonicVersion, versionDirectory, accountMode, enableEtwFps: false);
+
+    public ServiceRegistrationRecord RegisterOrSwitchService(
+        string serviceName,
+        string displayName,
+        string version,
+        long monotonicVersion,
+        string versionDirectory,
+        ServiceAccountMode accountMode,
+        bool enableEtwFps)
     {
-        string quotedCmd = ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine(versionDirectory);
+        string quotedCmd = ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine(versionDirectory, enableEtwFps);
         (string accountName, uint sidType) = ScmServiceRegistrationHelper.ResolveAccountConfiguration(accountMode);
         string? scmAccountParam = accountMode == ServiceAccountMode.LocalSystemWithServiceSid ? null : accountName;
 
@@ -656,9 +678,20 @@ public sealed class FileBackedServiceAdapter : IServiceControllerAdapter
         string version,
         long monotonicVersion,
         string versionDirectory,
-        ServiceAccountMode accountMode)
+        ServiceAccountMode accountMode) =>
+        RegisterOrSwitchService(
+            serviceName, displayName, version, monotonicVersion, versionDirectory, accountMode, enableEtwFps: false);
+
+    public ServiceRegistrationRecord RegisterOrSwitchService(
+        string serviceName,
+        string displayName,
+        string version,
+        long monotonicVersion,
+        string versionDirectory,
+        ServiceAccountMode accountMode,
+        bool enableEtwFps)
     {
-        string quotedCmd = ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine(versionDirectory);
+        string quotedCmd = ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine(versionDirectory, enableEtwFps);
         (string accountName, uint sidType) = ScmServiceRegistrationHelper.ResolveAccountConfiguration(accountMode);
 
         // Construct and validate the real Win32 SE_DACL_PROTECTED service security descriptor in-memory.

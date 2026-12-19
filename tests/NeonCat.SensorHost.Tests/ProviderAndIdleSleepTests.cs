@@ -260,4 +260,115 @@ public sealed class ProviderAndIdleSleepTests
         Assert.Equal(1, idle.SleepTransitionCount);
         Assert.Equal(1, idle.WakeTransitionCount);
     }
+
+    [Fact]
+    public void LhmSensorProvider_EmitsPerGpuDescriptorsAndHotspotsWithPciMetadata_ForMultipleGpus()
+    {
+        RawHardwareSensorReading[] readings =
+        [
+            new(
+                HardwareType.GpuNvidia,
+                "NVIDIA GeForce RTX 3080 Ti",
+                "/gpu-nvidia/0",
+                SensorType.Temperature,
+                "GPU Core",
+                52.0f,
+                VendorId: 0x10DE,
+                DeviceIdHex: 0x2208,
+                PciBus: 0x2E,
+                PciDevice: 0,
+                PciFunction: 0),
+            new(
+                HardwareType.GpuNvidia,
+                "NVIDIA GeForce RTX 3080 Ti",
+                "/gpu-nvidia/0",
+                SensorType.Temperature,
+                "GPU Hot Spot",
+                64.5f,
+                VendorId: 0x10DE,
+                DeviceIdHex: 0x2208,
+                PciBus: 0x2E,
+                PciDevice: 0,
+                PciFunction: 0),
+            new(
+                HardwareType.GpuNvidia,
+                "NVIDIA GeForce RTX 3080",
+                "/gpu-nvidia/1",
+                SensorType.Temperature,
+                "GPU Core",
+                36.0f,
+                VendorId: 0x10DE,
+                DeviceIdHex: 0x2206,
+                PciBus: 0x2D,
+                PciDevice: 0,
+                PciFunction: 0),
+            new(
+                HardwareType.GpuNvidia,
+                "NVIDIA GeForce RTX 3080",
+                "/gpu-nvidia/1",
+                SensorType.Temperature,
+                "GPU Hot Spot",
+                45.25f,
+                VendorId: 0x10DE,
+                DeviceIdHex: 0x2206,
+                PciBus: 0x2D,
+                PciDevice: 0,
+                PciFunction: 0)
+        ];
+
+        using LhmSensorProvider provider = new(
+            new PawnIoDetector(new FakePawnIoBackend(installed: true)),
+            new FakeLhmReader(readings),
+            hasElevatedDriverPrivilege: () => true);
+
+        ProviderSampleSnapshot snap = provider.ReadSamples(
+            [SensorMetricCatalog.GpuTemperatureHotspot, SensorMetricCatalog.GpuTemperatureCore],
+            monotonicTimestampMs: 77_000);
+
+        // Must emit a DeviceDescriptor for EVERY GPU using lhm-gpu:{n} (never collapsing to gpu:0).
+        List<DeviceDescriptor> gpus = snap.Devices.Where(d => d.Kind == "gpu").ToList();
+        Assert.Equal(2, gpus.Count);
+        Assert.DoesNotContain(gpus, d => d.DeviceId == "gpu:0");
+
+        DeviceDescriptor gpu0 = gpus.Single(d => d.DeviceId == "lhm-gpu:0");
+        Assert.Equal("NVIDIA", gpu0.Vendor);
+        Assert.Equal("NVIDIA GeForce RTX 3080 Ti", gpu0.Name);
+        Assert.Equal(0x10DEu, gpu0.VendorId);
+        Assert.Equal(0x2208u, gpu0.DeviceIdHex);
+        Assert.Equal(0x2E, gpu0.PciBus);
+        Assert.Equal(0, gpu0.PciDevice);
+        Assert.Equal(0, gpu0.PciFunction);
+        Assert.True(gpu0.IsDiscrete);
+
+        DeviceDescriptor gpu1 = gpus.Single(d => d.DeviceId == "lhm-gpu:1");
+        Assert.Equal("NVIDIA", gpu1.Vendor);
+        Assert.Equal("NVIDIA GeForce RTX 3080", gpu1.Name);
+        Assert.Equal(0x10DEu, gpu1.VendorId);
+        Assert.Equal(0x2206u, gpu1.DeviceIdHex);
+        Assert.Equal(0x2D, gpu1.PciBus);
+        Assert.Equal(0, gpu1.PciDevice);
+        Assert.Equal(0, gpu1.PciFunction);
+        Assert.True(gpu1.IsDiscrete);
+
+        // Hotspot and core samples must be emitted per GPU tagged with that GPU's lhm-gpu:{n} DeviceId.
+        List<MetricSample> hotspots = snap.Samples.Where(s => s.MetricId == SensorMetricCatalog.GpuTemperatureHotspot).ToList();
+        Assert.Equal(2, hotspots.Count);
+        Assert.Equal(64.5, hotspots.Single(s => s.DeviceId == "lhm-gpu:0").Value);
+        Assert.Equal(45.25, hotspots.Single(s => s.DeviceId == "lhm-gpu:1").Value);
+        Assert.All(hotspots, s => Assert.Equal("NeonCat.SensorHost.Lhm", s.Source));
+
+        List<MetricSample> cores = snap.Samples.Where(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore).ToList();
+        Assert.Equal(2, cores.Count);
+        Assert.Equal(52.0, cores.Single(s => s.DeviceId == "lhm-gpu:0").Value);
+        Assert.Equal(36.0, cores.Single(s => s.DeviceId == "lhm-gpu:1").Value);
+
+        // Verify PnP normalization helper handles both direct PnP IDs and device interface paths.
+        Assert.Equal(
+            @"PCI\VEN_10DE&DEV_2208&SUBSYS_88021043&REV_A1\4&14ed3518&0&001A",
+            LibreHardwareMonitorReader.NormalizePnpInstanceId(
+                @"\\?\PCI#VEN_10DE&DEV_2208&SUBSYS_88021043&REV_A1#4&14ed3518&0&001A#{1ca05180-a699-450a-9a0c-de4fbe3ddd89}"));
+        (uint ven, uint dev) = LibreHardwareMonitorReader.ParsePciVenDev(@"PCI\VEN_10DE&DEV_2206&SUBSYS_146D10DE\4&19aa7bb9");
+        Assert.Equal(0x10DEu, ven);
+        Assert.Equal(0x2206u, dev);
+    }
 }

@@ -21,8 +21,15 @@ public sealed class InstallerTransactionTests
         string cmd = ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine(@"C:\Program Files\NeonCat.SensorHost\versions\1.0.0-m100");
         Assert.Equal("\"C:\\Program Files\\NeonCat.SensorHost\\versions\\1.0.0-m100\\NeonCat.SensorHost.exe\" --service", cmd);
 
+        string cmdWithEtw = ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine(
+            @"C:\Program Files\NeonCat.SensorHost\versions\1.0.0-m100",
+            enableEtwFps: true);
+        Assert.Equal("\"C:\\Program Files\\NeonCat.SensorHost\\versions\\1.0.0-m100\\NeonCat.SensorHost.exe\" --service --enable-etw-fps", cmdWithEtw);
+
         Assert.Throws<SecurityRejectionException>(() =>
             ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine("C:\\Bad\"Path\\1.0.0"));
+        Assert.Throws<SecurityRejectionException>(() =>
+            ScmServiceRegistrationHelper.FormatQuotedServiceCommandLine("C:\\Bad\"Path\\1.0.0", enableEtwFps: true));
 
         using NativeSecurityDescriptorBox sd = ScmServiceRegistrationHelper.BuildHardenedServiceSecurityDescriptor();
         ServiceDaclAuditReport audit = ScmServiceRegistrationHelper.AuditServiceSecurityDescriptor(sd);

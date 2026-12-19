@@ -26,6 +26,7 @@ public sealed class InstallTransactionManager
     private readonly IPawnIoPresenceChecker _pawnIoChecker;
     private readonly ServiceAccountMode _serviceAccountMode;
     private readonly string _installerExecutablePath;
+    private readonly bool _enableEtwFps;
 
     public InstallTransactionManager(
         string installRoot,
@@ -34,11 +35,13 @@ public sealed class InstallTransactionManager
         IUninstallRegistryStore? uninstallStore = null,
         IPawnIoPresenceChecker? pawnIoChecker = null,
         ServiceAccountMode serviceAccountMode = ServiceAccountMode.RestrictedLocalService,
-        string? installerExecutablePath = null)
+        string? installerExecutablePath = null,
+        bool enableEtwFps = false)
     {
         InstallRoot = Path.GetFullPath(installRoot);
         _pinnedPublicKeySpki = (pinnedPublicKeySpki ?? EmbeddedReleaseTrustAnchor.GetDefaultPublicKeySpki()).ToArray();
         _serviceAccountMode = serviceAccountMode;
+        _enableEtwFps = enableEtwFps;
         _installerExecutablePath = installerExecutablePath
             ?? Environment.ProcessPath
             ?? Path.Combine(InstallRoot, "NeonCat.SensorHost.Installer.exe");
@@ -220,7 +223,8 @@ public sealed class InstallTransactionManager
                 version: manifest.Version,
                 monotonicVersion: manifest.MonotonicVersion,
                 versionDirectory: targetVersionDir,
-                accountMode: _serviceAccountMode);
+                accountMode: _serviceAccountMode,
+                enableEtwFps: _enableEtwFps);
             record = PersistTransition(record, history, InstallTransactionState.ServiceConfigurationSwitched,
                 $"Switched service binary command line to {switchedConfig.QuotedBinaryCommandLine}.",
                 onStatePersistedObserver);
@@ -369,7 +373,8 @@ public sealed class InstallTransactionManager
             current.Version,
             current.MonotonicVersion,
             current.VersionDirectory,
-            _serviceAccountMode);
+            _serviceAccountMode,
+            _enableEtwFps);
 
         return new LifecycleActionResult(
             Succeeded: true,
@@ -465,7 +470,8 @@ public sealed class InstallTransactionManager
             version: previousRelease.Version,
             monotonicVersion: previousRelease.MonotonicVersion,
             versionDirectory: previousRelease.VersionDirectory,
-            accountMode: _serviceAccountMode);
+            accountMode: _serviceAccountMode,
+            enableEtwFps: _enableEtwFps);
 
         // Clean up failed candidate and staging ONLY AFTER previous service configuration is restored
         if (!string.IsNullOrWhiteSpace(failedVersionDir) &&

@@ -27,6 +27,8 @@ public static class SensorMetricCatalog
     public const string CpuTemperaturePackage = "cpu.temperature.package";
     public const string CpuPowerPackage = "cpu.power.package";
     public const string GpuTemperatureHotspot = "gpu.temperature.hotspot";
+    public const string GpuTemperatureCore = "gpu.temperature.core";
+    public const string GpuTemperatureMemory = "gpu.temperature.memory";
     public const string MotherboardTemperaturePrimary = "motherboard.temperature.primary";
     public const string MotherboardTemperatureVrm = "motherboard.temperature.vrm";
     public const string MotherboardTemperatureChipset = "motherboard.temperature.chipset";
@@ -47,6 +49,8 @@ public static class SensorMetricCatalog
             [CpuTemperaturePackage] = SensorCapabilityKind.AdvancedHardwareSensors,
             [CpuPowerPackage] = SensorCapabilityKind.AdvancedHardwareSensors,
             [GpuTemperatureHotspot] = SensorCapabilityKind.AdvancedHardwareSensors,
+            [GpuTemperatureCore] = SensorCapabilityKind.AdvancedHardwareSensors,
+            [GpuTemperatureMemory] = SensorCapabilityKind.AdvancedHardwareSensors,
             [MotherboardTemperaturePrimary] = SensorCapabilityKind.AdvancedHardwareSensors,
             [MotherboardTemperatureVrm] = SensorCapabilityKind.AdvancedHardwareSensors,
             [MotherboardTemperatureChipset] = SensorCapabilityKind.AdvancedHardwareSensors,

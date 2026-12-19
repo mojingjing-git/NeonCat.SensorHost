@@ -29,6 +29,7 @@ public static class Program
         bool doUninstall = false;
         bool doRecover = false;
         bool doStatus = false;
+        bool enableEtwFps = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -51,6 +52,9 @@ public static class Program
                     break;
                 case "--status":
                     doStatus = true;
+                    break;
+                case "--enable-etw-fps":
+                    enableEtwFps = true;
                     break;
                 case "--install-root":
                     if (i + 1 >= args.Length) { Console.Error.WriteLine("Missing value for --install-root."); return 2; }
@@ -85,7 +89,8 @@ public static class Program
             pinnedPublicKeySpki: EmbeddedReleaseTrustAnchor.GetDefaultPublicKeySpki(),
             serviceAdapter: scmAdapter,
             uninstallStore: arpStore,
-            serviceAccountMode: accountMode);
+            serviceAccountMode: accountMode,
+            enableEtwFps: enableEtwFps);
 
         if (doStatus)
         {
@@ -164,7 +169,7 @@ public static class Program
         Console.WriteLine("NeonCat.SensorHost.Installer - Signed Transactional Service Installer");
         Console.WriteLine("Usage:");
         Console.WriteLine("  NeonCat.SensorHost.Installer --self-test");
-        Console.WriteLine("  NeonCat.SensorHost.Installer --install --source <dir> --manifest <manifest.json> [--install-root <dir>] [--account LocalService|LocalSystem]");
+        Console.WriteLine("  NeonCat.SensorHost.Installer --install --source <dir> --manifest <manifest.json> [--install-root <dir>] [--account LocalService|LocalSystem] [--enable-etw-fps]");
         Console.WriteLine("  NeonCat.SensorHost.Installer --disable [--install-root <dir>]");
         Console.WriteLine("  NeonCat.SensorHost.Installer --enable [--install-root <dir>]");
         Console.WriteLine("  NeonCat.SensorHost.Installer --uninstall [--install-root <dir>]");

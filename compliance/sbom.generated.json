@@ -1,7 +1,7 @@
 {
   "bomFormat": "NeonCat-Compliance-SBOM",
   "specVersion": "1.0.0",
-  "generatedAtUtc": "2026-12-18T21:40:21.1055227+00:00",
+  "generatedAtUtc": "2026-12-19T00:10:38.9060675+00:00",
   "component": {
     "name": "NeonCat.SensorHost",
     "version": "0.1.0",
