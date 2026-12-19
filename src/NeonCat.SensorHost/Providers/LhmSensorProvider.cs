@@ -525,7 +525,7 @@ public sealed class LhmSensorProvider : ISensorProvider
                 ResolvePerGpuTemperature(
                     metricId,
                     gpuGroups,
-                    ["GPU Hot Spot", "Hot Spot", "Hotspot", "GPU Core"],
+                    ["GPU Hot Spot", "Hot Spot", "Hotspot", "GPU Junction"],
                     requirePreferredMatch: true,
                     monotonicTimestampMs,
                     hasElevatedPrivilege,

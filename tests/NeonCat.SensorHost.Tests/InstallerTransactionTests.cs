@@ -1,8 +1,10 @@
 using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text.Json;
 using NeonCat.SensorHost.Installer.Security;
 using NeonCat.SensorHost.Installer.Transactions;
 using Xunit;
+using InstallerProgram = NeonCat.SensorHost.Installer.Program;
 
 namespace NeonCat.SensorHost.Tests;
 
@@ -88,6 +90,209 @@ public sealed class InstallerTransactionTests
             {
                 Directory.Delete(workspace, recursive: true);
             }
+        }
+    }
+
+    [Fact]
+    public void InstallerCli_ParsesTriStateEtwFpsFlags()
+    {
+        Assert.True(InstallerProgram.TryParseCliArguments(["--enable"], out InstallerProgram.ParsedCliOptions? bareEnable, out string? err1));
+        Assert.Null(err1);
+        Assert.True(bareEnable!.DoEnable);
+        Assert.Null(bareEnable.EnableEtwFps);
+
+        Assert.True(InstallerProgram.TryParseCliArguments(["--enable", "--enable-etw-fps"], out InstallerProgram.ParsedCliOptions? enableOn, out string? err2));
+        Assert.Null(err2);
+        Assert.True(enableOn!.DoEnable);
+        Assert.Equal(true, enableOn.EnableEtwFps);
+
+        Assert.True(InstallerProgram.TryParseCliArguments(["--enable", "--disable-etw-fps"], out InstallerProgram.ParsedCliOptions? enableOff, out string? err3));
+        Assert.Null(err3);
+        Assert.True(enableOff!.DoEnable);
+        Assert.Equal(false, enableOff.EnableEtwFps);
+
+        Assert.True(InstallerProgram.TryParseCliArguments(["--install", "--source", "s", "--manifest", "m", "--enable-etw-fps"], out InstallerProgram.ParsedCliOptions? installOn, out string? err4));
+        Assert.Null(err4);
+        Assert.True(installOn!.DoInstall);
+        Assert.Equal(true, installOn.EnableEtwFps);
+
+        Assert.True(InstallerProgram.TryParseCliArguments(["--install", "--source", "s", "--manifest", "m"], out InstallerProgram.ParsedCliOptions? installDefault, out string? err5));
+        Assert.Null(err5);
+        Assert.True(installDefault!.DoInstall);
+        Assert.Null(installDefault.EnableEtwFps);
+    }
+
+    [Fact]
+    public void CurrentReleaseRecord_DeserializesLegacyJsonWithoutEnableEtwFpsAsFalse()
+    {
+        const string legacyJson = """
+            {
+              "packageId": "NeonCat.SensorHost",
+              "version": "1.0.0",
+              "monotonicVersion": 100,
+              "versionDirectory": "C:\\Program Files\\NeonCat.SensorHost\\versions\\1.0.0-m100",
+              "committedAtUtc": "2026-01-01T00:00:00.0000000+00:00",
+              "files": []
+            }
+            """;
+
+        CurrentReleaseRecord? record = JsonSerializer.Deserialize(legacyJson, InstallJsonContext.Default.CurrentReleaseRecord);
+        Assert.NotNull(record);
+        Assert.Equal("1.0.0", record!.Version);
+        Assert.False(record.EnableEtwFps);
+    }
+
+    [Fact]
+    public void EtwFpsTriState_PersistsAcrossBareEnable_StopsRunningServiceOnToggle_AndRestoresOnRollback()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.EtwTriState.{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            byte[] spki = trusted.ExportSubjectPublicKeyInfo();
+            string installRoot = Path.Combine(workspace, "root");
+            string serviceConfigPath = Path.Combine(installRoot, "state", "service-config.json");
+            RecordingServiceAdapter spyAdapter = new(new FileBackedServiceAdapter(serviceConfigPath));
+
+            // 1. --install --enable-etw-fps persists EnableEtwFps = true
+            string srcV1 = Path.Combine(workspace, "src-v1");
+            SignedManifestEnvelope envV1 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV1, "1.0.0", 100, trusted, "trusted");
+            InstallTransactionManager installWithEtw = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: spyAdapter,
+                enableEtwFps: true);
+
+            InstallExecutionResult resV1 = installWithEtw.ExecuteSignedInstall(srcV1, envV1, _ => new HealthCheckOutcome(true, "ok"));
+            Assert.True(resV1.Succeeded);
+            Assert.True(installWithEtw.ReadCurrentRelease()!.EnableEtwFps);
+            Assert.Contains("--enable-etw-fps", installWithEtw.ReadServiceRegistration()!.QuotedBinaryCommandLine, StringComparison.Ordinal);
+
+            // 2. Bare --enable (enableEtwFps == null) preserves EnableEtwFps = true and stops before re-registering
+            spyAdapter.RecordedCalls.Clear();
+            InstallTransactionManager bareEnableMgr = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: spyAdapter,
+                enableEtwFps: null);
+
+            LifecycleActionResult bareEnableRes = bareEnableMgr.ReenableSensorHost();
+            Assert.True(bareEnableRes.Succeeded);
+            Assert.Equal(SensorHostInstallLifecycleState.Active, bareEnableRes.ResultingState);
+            Assert.True(bareEnableMgr.ReadCurrentRelease()!.EnableEtwFps);
+            Assert.Contains("--enable-etw-fps", bareEnableMgr.ReadServiceRegistration()!.QuotedBinaryCommandLine, StringComparison.Ordinal);
+            Assert.Equal(["StopService", "RegisterOrSwitchService(etw=True)"], spyAdapter.RecordedCalls);
+
+            // 3. --enable --disable-etw-fps (enableEtwFps == false) stops running service, switches to false, persists false
+            spyAdapter.RecordedCalls.Clear();
+            InstallTransactionManager disableEtwMgr = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: spyAdapter,
+                enableEtwFps: false);
+
+            LifecycleActionResult disableEtwRes = disableEtwMgr.ReenableSensorHost();
+            Assert.True(disableEtwRes.Succeeded);
+            Assert.False(disableEtwMgr.ReadCurrentRelease()!.EnableEtwFps);
+            Assert.DoesNotContain("--enable-etw-fps", disableEtwMgr.ReadServiceRegistration()!.QuotedBinaryCommandLine, StringComparison.Ordinal);
+            Assert.Equal("Running", disableEtwMgr.ReadServiceRegistration()!.RuntimeState);
+            Assert.Equal(["StopService", "RegisterOrSwitchService(etw=False)"], spyAdapter.RecordedCalls);
+
+            // 4. --enable --enable-etw-fps switches back to true and persists true, then a failing v2.0.0 upgrade rolls back and restores previousRelease.EnableEtwFps = true
+            spyAdapter.RecordedCalls.Clear();
+            InstallTransactionManager enableEtwMgr = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: spyAdapter,
+                enableEtwFps: true);
+            Assert.True(enableEtwMgr.ReenableSensorHost().Succeeded);
+            Assert.True(enableEtwMgr.ReadCurrentRelease()!.EnableEtwFps);
+            Assert.Equal(["StopService", "RegisterOrSwitchService(etw=True)"], spyAdapter.RecordedCalls);
+
+            spyAdapter.RecordedCalls.Clear();
+            string srcV2 = Path.Combine(workspace, "src-v2");
+            SignedManifestEnvelope envV2 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV2, "2.0.0", 200, trusted, "trusted");
+            InstallTransactionManager failingUpgradeMgr = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: spyAdapter,
+                enableEtwFps: false);
+
+            InstallExecutionResult rbRes = failingUpgradeMgr.ExecuteSignedInstall(
+                srcV2,
+                envV2,
+                _ => new HealthCheckOutcome(false, "simulated probe failure"));
+
+            Assert.False(rbRes.Succeeded);
+            Assert.True(rbRes.RolledBack);
+            Assert.Equal("1.0.0", failingUpgradeMgr.ReadCurrentRelease()!.Version);
+            Assert.True(failingUpgradeMgr.ReadCurrentRelease()!.EnableEtwFps);
+            Assert.Equal("1.0.0", failingUpgradeMgr.ReadServiceRegistration()!.ActiveVersion);
+            Assert.Contains("--enable-etw-fps", failingUpgradeMgr.ReadServiceRegistration()!.QuotedBinaryCommandLine, StringComparison.Ordinal);
+            Assert.Equal(
+                [
+                    "StopService",
+                    "RegisterOrSwitchService(etw=False)",
+                    "StopService",
+                    "RegisterOrSwitchService(etw=True)"
+                ],
+                spyAdapter.RecordedCalls);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    private sealed class RecordingServiceAdapter(IServiceControllerAdapter inner) : IServiceControllerAdapter
+    {
+        public List<string> RecordedCalls { get; } = [];
+
+        public ServiceRegistrationRecord? ReadRegistration() => inner.ReadRegistration();
+
+        public void StopService(string serviceName)
+        {
+            RecordedCalls.Add("StopService");
+            inner.StopService(serviceName);
+        }
+
+        public ServiceRegistrationRecord RegisterOrSwitchService(
+            string serviceName,
+            string displayName,
+            string version,
+            long monotonicVersion,
+            string versionDirectory,
+            ServiceAccountMode accountMode) =>
+            RegisterOrSwitchService(serviceName, displayName, version, monotonicVersion, versionDirectory, accountMode, enableEtwFps: false);
+
+        public ServiceRegistrationRecord RegisterOrSwitchService(
+            string serviceName,
+            string displayName,
+            string version,
+            long monotonicVersion,
+            string versionDirectory,
+            ServiceAccountMode accountMode,
+            bool enableEtwFps)
+        {
+            RecordedCalls.Add($"RegisterOrSwitchService(etw={enableEtwFps})");
+            return inner.RegisterOrSwitchService(serviceName, displayName, version, monotonicVersion, versionDirectory, accountMode, enableEtwFps);
+        }
+
+        public ServiceRegistrationRecord DisableService(string serviceName)
+        {
+            RecordedCalls.Add("DisableService");
+            return inner.DisableService(serviceName);
+        }
+
+        public void DeleteService(string serviceName)
+        {
+            RecordedCalls.Add("DeleteService");
+            inner.DeleteService(serviceName);
         }
     }
 }

@@ -6,19 +6,24 @@ namespace NeonCat.SensorHost.Installer;
 
 public static class Program
 {
-    public static int Main(string[] args)
+    internal sealed record ParsedCliOptions(
+        string InstallRoot,
+        string? SourceDir,
+        string? ManifestPath,
+        ServiceAccountMode AccountMode,
+        bool DoInstall,
+        bool DoDisable,
+        bool DoEnable,
+        bool DoUninstall,
+        bool DoRecover,
+        bool DoStatus,
+        bool? EnableEtwFps);
+
+    internal static bool TryParseCliArguments(
+        string[] args,
+        out ParsedCliOptions? options,
+        out string? errorMessage)
     {
-        if (args.Length == 0 || args.Any(a => a is "-h" or "--help" or "/?"))
-        {
-            PrintUsage();
-            return 0;
-        }
-
-        if (args.Any(a => string.Equals(a, "--self-test", StringComparison.OrdinalIgnoreCase)))
-        {
-            return InstallerSelfTestRunner.RunAll();
-        }
-
         string installRoot = ScmServiceRegistrationHelper.GetDefaultProgramFilesInstallRoot();
         string? sourceDir = null;
         string? manifestPath = null;
@@ -29,7 +34,7 @@ public static class Program
         bool doUninstall = false;
         bool doRecover = false;
         bool doStatus = false;
-        bool enableEtwFps = false;
+        bool? enableEtwFps = null;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -56,31 +61,85 @@ public static class Program
                 case "--enable-etw-fps":
                     enableEtwFps = true;
                     break;
+                case "--disable-etw-fps":
+                    enableEtwFps = false;
+                    break;
                 case "--install-root":
-                    if (i + 1 >= args.Length) { Console.Error.WriteLine("Missing value for --install-root."); return 2; }
+                    if (i + 1 >= args.Length) { options = null; errorMessage = "Missing value for --install-root."; return false; }
                     installRoot = args[++i];
                     break;
                 case "--source":
-                    if (i + 1 >= args.Length) { Console.Error.WriteLine("Missing value for --source."); return 2; }
+                    if (i + 1 >= args.Length) { options = null; errorMessage = "Missing value for --source."; return false; }
                     sourceDir = args[++i];
                     break;
                 case "--manifest":
-                    if (i + 1 >= args.Length) { Console.Error.WriteLine("Missing value for --manifest."); return 2; }
+                    if (i + 1 >= args.Length) { options = null; errorMessage = "Missing value for --manifest."; return false; }
                     manifestPath = args[++i];
                     break;
                 case "--account":
-                    if (i + 1 >= args.Length) { Console.Error.WriteLine("Missing value for --account."); return 2; }
+                    if (i + 1 >= args.Length) { options = null; errorMessage = "Missing value for --account."; return false; }
                     string acct = args[++i];
                     accountMode = string.Equals(acct, "LocalSystem", StringComparison.OrdinalIgnoreCase)
                         ? ServiceAccountMode.LocalSystemWithServiceSid
                         : ServiceAccountMode.RestrictedLocalService;
                     break;
                 default:
-                    Console.Error.WriteLine($"Unknown argument: {args[i]}");
-                    PrintUsage();
-                    return 2;
+                    options = null;
+                    errorMessage = $"Unknown argument: {args[i]}";
+                    return false;
             }
         }
+
+        options = new ParsedCliOptions(
+            installRoot,
+            sourceDir,
+            manifestPath,
+            accountMode,
+            doInstall,
+            doDisable,
+            doEnable,
+            doUninstall,
+            doRecover,
+            doStatus,
+            enableEtwFps);
+        errorMessage = null;
+        return true;
+    }
+
+    public static int Main(string[] args)
+    {
+        if (args.Length == 0 || args.Any(a => a is "-h" or "--help" or "/?"))
+        {
+            PrintUsage();
+            return 0;
+        }
+
+        if (args.Any(a => string.Equals(a, "--self-test", StringComparison.OrdinalIgnoreCase)))
+        {
+            return InstallerSelfTestRunner.RunAll();
+        }
+
+        if (!TryParseCliArguments(args, out ParsedCliOptions? parsed, out string? parseError) || parsed is null)
+        {
+            Console.Error.WriteLine(parseError ?? "Invalid arguments.");
+            if (parseError is not null && parseError.StartsWith("Unknown argument:", StringComparison.Ordinal))
+            {
+                PrintUsage();
+            }
+            return 2;
+        }
+
+        string installRoot = parsed.InstallRoot;
+        string? sourceDir = parsed.SourceDir;
+        string? manifestPath = parsed.ManifestPath;
+        ServiceAccountMode accountMode = parsed.AccountMode;
+        bool doInstall = parsed.DoInstall;
+        bool doDisable = parsed.DoDisable;
+        bool doEnable = parsed.DoEnable;
+        bool doUninstall = parsed.DoUninstall;
+        bool doRecover = parsed.DoRecover;
+        bool doStatus = parsed.DoStatus;
+        bool? enableEtwFps = parsed.EnableEtwFps;
 
         WindowsScmServiceAdapter scmAdapter = new(Path.Combine(installRoot, "state", "service-config.json"));
         WindowsUninstallRegistryStore arpStore = new();
@@ -97,7 +156,7 @@ public static class Program
             CurrentReleaseRecord? current = manager.ReadCurrentRelease();
             ServiceRegistrationRecord? svc = manager.ReadServiceRegistration();
             Console.WriteLine($"InstallRoot : {installRoot}");
-            Console.WriteLine($"Release     : {(current is null ? "Not installed" : $"{current.Version} (monotonic={current.MonotonicVersion})")}");
+            Console.WriteLine($"Release     : {(current is null ? "Not installed" : $"{current.Version} (monotonic={current.MonotonicVersion}, enableEtwFps={current.EnableEtwFps})")}");
             Console.WriteLine($"Service     : {(svc is null ? "Not registered" : $"{svc.ServiceName} [{svc.LifecycleState}/{svc.RuntimeState}] {svc.QuotedBinaryCommandLine}")}");
             return 0;
         }
@@ -169,9 +228,9 @@ public static class Program
         Console.WriteLine("NeonCat.SensorHost.Installer - Signed Transactional Service Installer");
         Console.WriteLine("Usage:");
         Console.WriteLine("  NeonCat.SensorHost.Installer --self-test");
-        Console.WriteLine("  NeonCat.SensorHost.Installer --install --source <dir> --manifest <manifest.json> [--install-root <dir>] [--account LocalService|LocalSystem] [--enable-etw-fps]");
+        Console.WriteLine("  NeonCat.SensorHost.Installer --install --source <dir> --manifest <manifest.json> [--install-root <dir>] [--account LocalService|LocalSystem] [--enable-etw-fps|--disable-etw-fps]");
         Console.WriteLine("  NeonCat.SensorHost.Installer --disable [--install-root <dir>]");
-        Console.WriteLine("  NeonCat.SensorHost.Installer --enable [--install-root <dir>]");
+        Console.WriteLine("  NeonCat.SensorHost.Installer --enable [--install-root <dir>] [--enable-etw-fps|--disable-etw-fps]");
         Console.WriteLine("  NeonCat.SensorHost.Installer --uninstall [--install-root <dir>]");
         Console.WriteLine("  NeonCat.SensorHost.Installer --recover [--install-root <dir>]");
         Console.WriteLine("  NeonCat.SensorHost.Installer --status [--install-root <dir>]");

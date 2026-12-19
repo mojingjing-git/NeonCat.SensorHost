@@ -371,4 +371,93 @@ public sealed class ProviderAndIdleSleepTests
         Assert.Equal(0x10DEu, ven);
         Assert.Equal(0x2206u, dev);
     }
+
+    [Fact]
+    public void LhmSensorProvider_DoesNotFallbackHotspotToGpuCoreOrMemoryJunction()
+    {
+        RawHardwareSensorReading[] readings =
+        [
+            new(
+                HardwareType.GpuNvidia,
+                "NVIDIA GeForce RTX 3080",
+                "/gpu-nvidia/0",
+                SensorType.Temperature,
+                "GPU Core",
+                54.0f,
+                VendorId: 0x10DE,
+                DeviceIdHex: 0x2206,
+                PciBus: 0x2D,
+                PciDevice: 0,
+                PciFunction: 0),
+            new(
+                HardwareType.GpuNvidia,
+                "NVIDIA GeForce RTX 3080",
+                "/gpu-nvidia/0",
+                SensorType.Temperature,
+                "GPU Memory Junction",
+                76.0f,
+                VendorId: 0x10DE,
+                DeviceIdHex: 0x2206,
+                PciBus: 0x2D,
+                PciDevice: 0,
+                PciFunction: 0),
+            new(
+                HardwareType.GpuAmd,
+                "AMD Radeon RX 7900 XTX",
+                "/gpu-amd/1",
+                SensorType.Temperature,
+                "GPU Core",
+                60.0f,
+                VendorId: 0x1002,
+                DeviceIdHex: 0x744C,
+                PciBus: 0x03,
+                PciDevice: 0,
+                PciFunction: 0),
+            new(
+                HardwareType.GpuAmd,
+                "AMD Radeon RX 7900 XTX",
+                "/gpu-amd/1",
+                SensorType.Temperature,
+                "GPU Junction",
+                78.5f,
+                VendorId: 0x1002,
+                DeviceIdHex: 0x744C,
+                PciBus: 0x03,
+                PciDevice: 0,
+                PciFunction: 0)
+        ];
+
+        using LhmSensorProvider provider = new(
+            new PawnIoDetector(new FakePawnIoBackend(installed: true)),
+            new FakeLhmReader(readings),
+            hasElevatedDriverPrivilege: () => true);
+
+        ProviderSampleSnapshot snap = provider.ReadSamples(
+            [
+                SensorMetricCatalog.GpuTemperatureCore,
+                SensorMetricCatalog.GpuTemperatureHotspot,
+                SensorMetricCatalog.GpuTemperatureMemory
+            ],
+            monotonicTimestampMs: 88_000);
+
+        // GPU 0 has only GPU Core + GPU Memory Junction -> hotspot must be Unavailable (never fall back to GPU Core or Memory Junction).
+        MetricSample gpu0Core = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore && s.DeviceId == "lhm-gpu:0");
+        MetricSample gpu0Hotspot = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureHotspot && s.DeviceId == "lhm-gpu:0");
+        MetricSample gpu0Mem = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureMemory && s.DeviceId == "lhm-gpu:0");
+
+        Assert.Equal(54.0, gpu0Core.Value);
+        Assert.Equal(MetricAvailability.Available, gpu0Core.Availability);
+        Assert.Equal(76.0, gpu0Mem.Value);
+        Assert.Null(gpu0Hotspot.Value);
+        Assert.Equal(SampleQuality.Missing, gpu0Hotspot.Quality);
+        Assert.Equal(MetricAvailability.Unavailable, gpu0Hotspot.Availability);
+        Assert.Equal("SENSOR_NOT_FOUND", gpu0Hotspot.Reason);
+
+        // GPU 1 has a real GPU Junction sensor -> hotspot emits 78.5 C while core emits 60.0 C.
+        MetricSample gpu1Core = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore && s.DeviceId == "lhm-gpu:1");
+        MetricSample gpu1Hotspot = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureHotspot && s.DeviceId == "lhm-gpu:1");
+        Assert.Equal(60.0, gpu1Core.Value);
+        Assert.Equal(78.5, gpu1Hotspot.Value);
+        Assert.Equal(MetricAvailability.Available, gpu1Hotspot.Availability);
+    }
 }

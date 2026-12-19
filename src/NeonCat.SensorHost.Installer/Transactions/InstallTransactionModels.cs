@@ -79,7 +79,8 @@ public sealed record CurrentReleaseRecord(
     long MonotonicVersion,
     string VersionDirectory,
     string CommittedAtUtc,
-    IReadOnlyList<ManifestFileEntry> Files);
+    IReadOnlyList<ManifestFileEntry> Files,
+    bool EnableEtwFps = false);
 
 public sealed record ServiceRegistrationRecord(
     string ServiceName,

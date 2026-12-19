@@ -26,7 +26,7 @@ public sealed class InstallTransactionManager
     private readonly IPawnIoPresenceChecker _pawnIoChecker;
     private readonly ServiceAccountMode _serviceAccountMode;
     private readonly string _installerExecutablePath;
-    private readonly bool _enableEtwFps;
+    private readonly bool? _enableEtwFps;
 
     public InstallTransactionManager(
         string installRoot,
@@ -36,7 +36,7 @@ public sealed class InstallTransactionManager
         IPawnIoPresenceChecker? pawnIoChecker = null,
         ServiceAccountMode serviceAccountMode = ServiceAccountMode.RestrictedLocalService,
         string? installerExecutablePath = null,
-        bool enableEtwFps = false)
+        bool? enableEtwFps = null)
     {
         InstallRoot = Path.GetFullPath(installRoot);
         _pinnedPublicKeySpki = (pinnedPublicKeySpki ?? EmbeddedReleaseTrustAnchor.GetDefaultPublicKeySpki()).ToArray();
@@ -217,6 +217,7 @@ public sealed class InstallTransactionManager
                 onStatePersistedObserver);
 
             // State 5: ServiceConfigurationSwitched
+            bool effectiveEnableEtwFps = _enableEtwFps ?? false;
             ServiceRegistrationRecord switchedConfig = _serviceAdapter.RegisterOrSwitchService(
                 serviceName: ScmServiceRegistrationHelper.DefaultServiceName,
                 displayName: ScmServiceRegistrationHelper.DefaultDisplayName,
@@ -224,7 +225,7 @@ public sealed class InstallTransactionManager
                 monotonicVersion: manifest.MonotonicVersion,
                 versionDirectory: targetVersionDir,
                 accountMode: _serviceAccountMode,
-                enableEtwFps: _enableEtwFps);
+                enableEtwFps: effectiveEnableEtwFps);
             record = PersistTransition(record, history, InstallTransactionState.ServiceConfigurationSwitched,
                 $"Switched service binary command line to {switchedConfig.QuotedBinaryCommandLine}.",
                 onStatePersistedObserver);
@@ -254,7 +255,8 @@ public sealed class InstallTransactionManager
                 MonotonicVersion: manifest.MonotonicVersion,
                 VersionDirectory: targetVersionDir,
                 CommittedAtUtc: UtcNowIso(),
-                Files: manifest.Files);
+                Files: manifest.Files,
+                EnableEtwFps: effectiveEnableEtwFps);
             WriteAtomicJson(CurrentReleasePath, newCurrentRelease, InstallJsonContext.Default.CurrentReleaseRecord);
 
             AddRemoveProgramsEntry arpEntry = ScmServiceRegistrationHelper.BuildAddRemoveProgramsEntry(
@@ -367,6 +369,10 @@ public sealed class InstallTransactionManager
         }
 
         VerifyDirectoryMatchesManifest(current.VersionDirectory, current.Files);
+        bool effectiveEnableEtwFps = _enableEtwFps ?? current.EnableEtwFps;
+
+        // Stop any running instance before reconfiguring SCM so updated command-line flags take effect immediately.
+        _serviceAdapter.StopService(ScmServiceRegistrationHelper.DefaultServiceName);
         _serviceAdapter.RegisterOrSwitchService(
             ScmServiceRegistrationHelper.DefaultServiceName,
             ScmServiceRegistrationHelper.DefaultDisplayName,
@@ -374,7 +380,12 @@ public sealed class InstallTransactionManager
             current.MonotonicVersion,
             current.VersionDirectory,
             _serviceAccountMode,
-            _enableEtwFps);
+            effectiveEnableEtwFps);
+
+        WriteAtomicJson(
+            CurrentReleasePath,
+            current with { EnableEtwFps = effectiveEnableEtwFps },
+            InstallJsonContext.Default.CurrentReleaseRecord);
 
         return new LifecycleActionResult(
             Succeeded: true,
@@ -464,6 +475,7 @@ public sealed class InstallTransactionManager
 
         VerifyDirectoryMatchesManifest(previousRelease.VersionDirectory, previousRelease.Files);
 
+        _serviceAdapter.StopService(ScmServiceRegistrationHelper.DefaultServiceName);
         _serviceAdapter.RegisterOrSwitchService(
             serviceName: ScmServiceRegistrationHelper.DefaultServiceName,
             displayName: ScmServiceRegistrationHelper.DefaultDisplayName,
@@ -471,7 +483,7 @@ public sealed class InstallTransactionManager
             monotonicVersion: previousRelease.MonotonicVersion,
             versionDirectory: previousRelease.VersionDirectory,
             accountMode: _serviceAccountMode,
-            enableEtwFps: _enableEtwFps);
+            enableEtwFps: previousRelease.EnableEtwFps);
 
         // Clean up failed candidate and staging ONLY AFTER previous service configuration is restored
         if (!string.IsNullOrWhiteSpace(failedVersionDir) &&
