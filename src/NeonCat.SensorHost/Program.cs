@@ -52,6 +52,7 @@ public static class Program
         bool jsonOutput = false;
         bool enableEtwFps = false;
         bool disableAdvancedSensors = false;
+        bool disableNetworkEtw = false;
         string? customPipeName = null;
         long idleSleepSeconds = 15;
 
@@ -76,6 +77,9 @@ public static class Program
                     break;
                 case "--disable-advanced-sensors":
                     disableAdvancedSensors = true;
+                    break;
+                case "--disable-network-etw":
+                    disableNetworkEtw = true;
                     break;
                 case "--pipe":
                     if (i + 1 >= args.Length)
@@ -114,6 +118,10 @@ public static class Program
         if (enableEtwFps)
         {
             capabilities.Add(SensorCapabilityKind.GameFpsEtw);
+        }
+        if (!disableNetworkEtw)
+        {
+            capabilities.Add(SensorCapabilityKind.NetworkTrafficEtw);
         }
 
         if (isService)
@@ -361,8 +369,8 @@ public static class Program
     {
         Console.WriteLine("NeonCat.SensorHost - Independent Open-Source Hardware Sensor & ETW FPS Host");
         Console.WriteLine("Usage:");
-        Console.WriteLine("  NeonCat.SensorHost --service [--pipe <name>] [--enable-etw-fps]");
-        Console.WriteLine("  NeonCat.SensorHost --console [--pipe <custom>] [--enable-etw-fps] [--disable-advanced-sensors] [--idle-sleep-seconds <N>]");
+        Console.WriteLine("  NeonCat.SensorHost --service [--pipe <name>] [--enable-etw-fps] [--disable-network-etw]");
+        Console.WriteLine("  NeonCat.SensorHost --console [--pipe <custom>] [--enable-etw-fps] [--disable-advanced-sensors] [--disable-network-etw] [--idle-sleep-seconds <N>]");
         Console.WriteLine("  NeonCat.SensorHost --dry-run-probe [--json]");
     }
 }

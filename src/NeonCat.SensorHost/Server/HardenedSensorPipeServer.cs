@@ -31,6 +31,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     private readonly SensorHostConfiguration _config;
     private readonly LhmSensorProvider _lhmProvider;
     private readonly PresentMonFpsProvider _fpsProvider;
+    private readonly NativeEtwNetworkProvider _networkExclusionProvider;
     private readonly IdleSleepController _idleController;
     private readonly Func<long> _monotonicClockMs;
     private readonly HashSet<SensorCapabilityKind> _authorizedCapabilities;
@@ -67,8 +68,10 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     public IdleSleepController IdleController => _idleController;
     public LhmSensorProvider LhmProvider => _lhmProvider;
     public PresentMonFpsProvider FpsProvider => _fpsProvider;
+    public NativeEtwNetworkProvider NetworkExclusionProvider => _networkExclusionProvider;
 
     public int EtwActivationCount => _fpsProvider.ActivationCount;
+    public int NetworkEtwActivationCount => _networkExclusionProvider.ActivationCount;
     public int OversizedFrameRejections => Volatile.Read(ref _oversizedFrameRejections);
     public int DeepJsonRejections => Volatile.Read(ref _deepJsonRejections);
     public int InvalidOperationRejections => Volatile.Read(ref _invalidOperationRejections);
@@ -91,7 +94,8 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         PresentMonFpsProvider? fpsProvider = null,
         IdleSleepController? idleController = null,
         Func<long>? monotonicClockMs = null,
-        long rescanCooldownMs = DefaultRescanCooldownMs)
+        long rescanCooldownMs = DefaultRescanCooldownMs,
+        NativeEtwNetworkProvider? networkExclusionProvider = null)
     {
         _config = config ?? throw new ArgumentNullException(nameof(config));
         _monotonicClockMs = monotonicClockMs ?? (() => Environment.TickCount64);
@@ -102,6 +106,9 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         _lhmProvider = lhmProvider ?? new LhmSensorProvider();
         _fpsProvider = fpsProvider ?? new PresentMonFpsProvider(
             etwFpsAuthorized: _authorizedCapabilities.Contains(SensorCapabilityKind.GameFpsEtw),
+            monotonicClockMs: _monotonicClockMs);
+        _networkExclusionProvider = networkExclusionProvider ?? new NativeEtwNetworkProvider(
+            authorized: _authorizedCapabilities.Contains(SensorCapabilityKind.NetworkTrafficEtw),
             monotonicClockMs: _monotonicClockMs);
         _idleController = idleController ?? new IdleSleepController(_config.IdleSleepThresholdMs, _monotonicClockMs);
 
@@ -188,6 +195,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         {
             _lhmProvider.EnterIdleSleep();
             _fpsProvider.EnterIdleSleep();
+            _networkExclusionProvider.EnterIdleSleep();
             return true;
         }
 
@@ -214,6 +222,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
 
         _lhmProvider.OnSystemPowerSuspend();
         _fpsProvider.EnterIdleSleep();
+        _networkExclusionProvider.EnterIdleSleep();
     }
 
     /// <summary>
@@ -228,6 +237,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
 
         _lhmProvider.OnSystemPowerResumeRebuild(_monotonicClockMs());
         _fpsProvider.WakeFromIdle();
+        _networkExclusionProvider.WakeFromIdle();
     }
 
     private async Task IdleMonitorLoopAsync(CancellationToken ct)
@@ -594,8 +604,8 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                     statusCode = !authorized ? "CAPABILITY_NOT_AUTHORIZED" : _fpsProvider.StatusCode;
                     break;
                 case SensorCapabilityKind.NetworkTrafficEtw:
-                    available = false;
-                    statusCode = !authorized ? "CAPABILITY_NOT_AUTHORIZED" : "NETWORK_ETW_PROVIDER_NOT_REGISTERED";
+                    available = authorized && _networkExclusionProvider.IsAvailable;
+                    statusCode = !authorized ? "CAPABILITY_NOT_AUTHORIZED" : _networkExclusionProvider.StatusCode;
                     break;
                 default:
                     available = false;
@@ -678,6 +688,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             {
                 _lhmProvider.WakeFromIdle();
                 _fpsProvider.WakeFromIdle();
+                _networkExclusionProvider.WakeFromIdle();
             }
         }
 
@@ -948,9 +959,30 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
 
     private SensorPipeResponse HandleConfigureNetworkExclusion(SensorPipeRequest request)
     {
-        // Network ETW exclusion provider is not registered in this host configuration.
-        Interlocked.Increment(ref _unauthorizedCapabilityRejections);
-        return BuildErrorResponse(request.RequestId, "CAPABILITY_NOT_AUTHORIZED");
+        if (!IsCapabilityAuthorized(SensorCapabilityKind.NetworkTrafficEtw))
+        {
+            Interlocked.Increment(ref _unauthorizedCapabilityRejections);
+            return BuildErrorResponse(request.RequestId, "CAPABILITY_NOT_AUTHORIZED");
+        }
+
+        if (request.NetworkExclusionConfig is null)
+        {
+            return BuildErrorResponse(request.RequestId, "MISSING_NETWORK_EXCLUSION_CONFIG");
+        }
+
+        if (request.NetworkExclusionConfig.Rules is { Count: > 512 })
+        {
+            return BuildErrorResponse(request.RequestId, "NETWORK_EXCLUSION_RULE_QUOTA_EXCEEDED");
+        }
+
+        NetworkExclusionStatusDto status = _networkExclusionProvider.Configure(request.NetworkExclusionConfig);
+        return new SensorPipeResponse(
+            ProtocolMajor: SensorProtocolConstants.ProtocolMajor,
+            ProtocolMinor: SensorProtocolConstants.ProtocolMinor,
+            RequestId: request.RequestId,
+            Ok: true,
+            ErrorCode: null,
+            NetworkExclusionStatus: status);
     }
 
     private bool IsCapabilityAuthorized(SensorCapabilityKind kind)
@@ -958,6 +990,11 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         if (kind == SensorCapabilityKind.GameFpsEtw)
         {
             return _authorizedCapabilities.Contains(kind) && _fpsProvider.EtwFpsAuthorized;
+        }
+
+        if (kind == SensorCapabilityKind.NetworkTrafficEtw)
+        {
+            return _authorizedCapabilities.Contains(kind) && _networkExclusionProvider.IsAuthorized;
         }
 
         return _authorizedCapabilities.Contains(kind);
@@ -1080,6 +1117,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             }
         }
 
+        _networkExclusionProvider.Dispose();
         _fpsProvider.Dispose();
         _lhmProvider.Dispose();
         _securityDescriptor.Dispose();
