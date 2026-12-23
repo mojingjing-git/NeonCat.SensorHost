@@ -61,6 +61,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     private int _clientIsolationRejections;
     private int _sqosRejections;
     private int _droppedOutboundFrames;
+    private int _unhandledSessionErrors;
     private bool _disposed;
 
     public string PipeName => _config.PipeName;
@@ -79,6 +80,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     public int ClientIsolationRejections => Volatile.Read(ref _clientIsolationRejections);
     public int SqosRejections => Volatile.Read(ref _sqosRejections);
     public int DroppedOutboundFrames => Volatile.Read(ref _droppedOutboundFrames);
+    public int UnhandledSessionErrors => Volatile.Read(ref _unhandledSessionErrors);
 
     public IReadOnlyList<ClientPipeIdentity> GetObservedClients()
     {
@@ -290,6 +292,18 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             {
                 await HandleClientSessionAsync(serverPipeHandle, pipeStream, ct).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (ObjectDisposedException) when (ct.IsCancellationRequested || _disposed)
+            {
+                break;
+            }
+            catch (Exception)
+            {
+                Interlocked.Increment(ref _unhandledSessionErrors);
+            }
             finally
             {
                 if (pipeStream.IsConnected)
@@ -395,7 +409,17 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                     }
                 }
 
-                SensorPipeResponse response = ProcessRequest(request, ref hasSubscribedInSession);
+                SensorPipeResponse response;
+                try
+                {
+                    response = ProcessRequest(request, ref hasSubscribedInSession);
+                }
+                catch (Exception)
+                {
+                    Interlocked.Increment(ref _unhandledSessionErrors);
+                    response = BuildErrorResponse(request.RequestId ?? string.Empty, "INTERNAL_SERVER_ERROR");
+                }
+
                 await EnqueueResponseAsync(outboundQueue, response, sessionCts.Token).ConfigureAwait(false);
             }
         }
@@ -416,6 +440,14 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             }
             catch (IOException)
             {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+            catch (Exception)
+            {
+                Interlocked.Increment(ref _unhandledSessionErrors);
+                sessionCts.Cancel();
             }
         }
     }

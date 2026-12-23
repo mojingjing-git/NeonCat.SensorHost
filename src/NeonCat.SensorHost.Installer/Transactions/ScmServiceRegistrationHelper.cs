@@ -382,7 +382,7 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
                     }
                 }
 
-                WaitForServiceState(svc, Win32InstallerInterop.ServiceStopped, timeoutMs: 15_000);
+                _ = WaitForServiceState(svc, Win32InstallerInterop.ServiceStopped, timeoutMs: 15_000, out _);
             }
             finally
             {
@@ -515,7 +515,11 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
                     }
                 }
 
-                WaitForServiceState(svc, Win32InstallerInterop.ServiceRunning, timeoutMs: 15_000);
+                if (!WaitForServiceState(svc, Win32InstallerInterop.ServiceRunning, timeoutMs: 15_000, out uint actualState))
+                {
+                    throw new InvalidOperationException(
+                        $"Windows service '{serviceName}' did not reach Running state within 15000ms (observed state={FormatServiceState(actualState)}).");
+                }
             }
             finally
             {
@@ -634,24 +638,68 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
         }
     }
 
-    private static void WaitForServiceState(nint svc, uint desiredState, int timeoutMs)
-    {
-        long deadline = Environment.TickCount64 + timeoutMs;
-        while (Environment.TickCount64 < deadline)
-        {
-            if (Win32InstallerInterop.QueryServiceStatusEx(
+    private static bool WaitForServiceState(nint svc, uint desiredState, int timeoutMs, out uint lastObservedState) =>
+        WaitForServiceState(
+            () =>
+            {
+                bool ok = Win32InstallerInterop.QueryServiceStatusEx(
                     svc,
                     Win32InstallerInterop.ScStatusProcessInfo,
                     out Win32InstallerInterop.ServiceStatusProcess ssp,
                     (uint)Marshal.SizeOf<Win32InstallerInterop.ServiceStatusProcess>(),
-                    out _) &&
-                ssp.CurrentState == desiredState)
+                    out _);
+                return (ok, ok ? ssp.CurrentState : 0u);
+            },
+            desiredState,
+            timeoutMs,
+            out lastObservedState);
+
+    internal static bool WaitForServiceState(
+        Func<(bool Ok, uint State)> queryStatus,
+        uint desiredState,
+        int timeoutMs,
+        out uint lastObservedState,
+        Func<long>? clockMs = null,
+        Action<int>? sleep = null)
+    {
+        Func<long> now = clockMs ?? (() => Environment.TickCount64);
+        Action<int> delay = sleep ?? Thread.Sleep;
+        lastObservedState = 0;
+
+        long deadline = now() + Math.Max(0, timeoutMs);
+        while (true)
+        {
+            (bool ok, uint currentState) = queryStatus();
+            if (ok)
             {
-                return;
+                lastObservedState = currentState;
+                if (currentState == desiredState)
+                {
+                    return true;
+                }
             }
-            Thread.Sleep(100);
+
+            if (now() >= deadline)
+            {
+                return false;
+            }
+
+            delay(100);
         }
     }
+
+    internal static string FormatServiceState(uint state) =>
+        state switch
+        {
+            Win32InstallerInterop.ServiceStopped => "Stopped",
+            2 => "StartPending",
+            3 => "StopPending",
+            Win32InstallerInterop.ServiceRunning => "Running",
+            5 => "ContinuePending",
+            6 => "PausePending",
+            7 => "Paused",
+            _ => $"Unknown({state})"
+        };
 
     private void SaveRecord(ServiceRegistrationRecord rec)
     {
