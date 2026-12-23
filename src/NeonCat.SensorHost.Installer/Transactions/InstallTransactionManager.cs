@@ -316,6 +316,50 @@ public sealed class InstallTransactionManager
                 ErrorDetail: ex.Message,
                 TransactionRecord: record.CurrentState == InstallTransactionState.Pending ? null : record);
         }
+        catch (Exception ex)
+        {
+            ReleaseLockedStreams(lockedFiles);
+            if (record.CurrentState is InstallTransactionState.Installed
+                or InstallTransactionState.ServiceStopped
+                or InstallTransactionState.ServiceConfigurationSwitched
+                or InstallTransactionState.HealthChecked)
+            {
+                return PerformAutomaticRollback(
+                    record,
+                    history,
+                    previousRelease,
+                    targetVersionDir,
+                    stagingDir,
+                    ex.Message,
+                    onStatePersistedObserver,
+                    failureCode: "INSTALL_TRANSACTION_EXCEPTION",
+                    rolledBackErrorCode: "INSTALL_FAILED_ROLLED_BACK",
+                    noRollbackTargetErrorCode: "INSTALL_FAILED_NO_ROLLBACK_TARGET");
+            }
+
+            TryDeleteDirectory(stagingDir);
+            if (record.CurrentState != InstallTransactionState.Pending)
+            {
+                record = record with
+                {
+                    FailureCode = "INSTALL_TRANSACTION_EXCEPTION",
+                    FailureDetail = ex.Message
+                };
+                record = PersistTransition(
+                    record,
+                    history,
+                    InstallTransactionState.Failed,
+                    $"Transaction aborted due to unexpected error: {ex.Message}",
+                    onStatePersistedObserver);
+            }
+
+            return new InstallExecutionResult(
+                Succeeded: false,
+                RolledBack: false,
+                ErrorCode: "INSTALL_TRANSACTION_EXCEPTION",
+                ErrorDetail: ex.Message,
+                TransactionRecord: record.CurrentState == InstallTransactionState.Pending ? null : record);
+        }
         finally
         {
             ReleaseLockedStreams(lockedFiles);
@@ -487,11 +531,14 @@ public sealed class InstallTransactionManager
         string failedVersionDir,
         string stagingDir,
         string failureDetail,
-        Action<InstallTransactionState>? observer)
+        Action<InstallTransactionState>? observer,
+        string failureCode = "HEALTH_CHECK_FAILED",
+        string rolledBackErrorCode = "HEALTH_CHECK_FAILED_ROLLED_BACK",
+        string noRollbackTargetErrorCode = "HEALTH_CHECK_FAILED_NO_ROLLBACK_TARGET")
     {
         record = record with
         {
-            FailureCode = "HEALTH_CHECK_FAILED",
+            FailureCode = failureCode,
             FailureDetail = failureDetail
         };
         record = PersistTransition(
@@ -503,19 +550,36 @@ public sealed class InstallTransactionManager
 
         if (previousRelease is null || !Directory.Exists(previousRelease.VersionDirectory))
         {
+            // Clean up any newly registered service on failed first-time installation before deleting files.
+            try
+            {
+                _serviceAdapter.StopService(ScmServiceRegistrationHelper.DefaultServiceName);
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                _serviceAdapter.DeleteService(ScmServiceRegistrationHelper.DefaultServiceName);
+            }
+            catch
+            {
+            }
+
             TryDeleteDirectory(failedVersionDir);
             TryDeleteDirectory(stagingDir);
             record = PersistTransition(
                 record,
                 history,
                 InstallTransactionState.Failed,
-                "No previous verified version available for rollback.",
+                "No previous verified version available for rollback; cleaned up registered service and candidate files.",
                 observer);
 
             return new InstallExecutionResult(
                 Succeeded: false,
                 RolledBack: false,
-                ErrorCode: "HEALTH_CHECK_FAILED_NO_ROLLBACK_TARGET",
+                ErrorCode: noRollbackTargetErrorCode,
                 ErrorDetail: failureDetail,
                 TransactionRecord: record);
         }
@@ -550,7 +614,7 @@ public sealed class InstallTransactionManager
         return new InstallExecutionResult(
             Succeeded: false,
             RolledBack: true,
-            ErrorCode: "HEALTH_CHECK_FAILED_ROLLED_BACK",
+            ErrorCode: rolledBackErrorCode,
             ErrorDetail: failureDetail,
             TransactionRecord: record);
     }
