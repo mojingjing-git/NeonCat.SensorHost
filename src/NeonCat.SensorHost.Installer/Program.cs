@@ -128,9 +128,20 @@ public static class Program
                 case "--account":
                     if (i + 1 >= args.Length) { options = null; errorMessage = "Missing value for --account."; return false; }
                     string acct = args[++i];
-                    accountMode = string.Equals(acct, "LocalSystem", StringComparison.OrdinalIgnoreCase)
-                        ? ServiceAccountMode.LocalSystemWithServiceSid
-                        : ServiceAccountMode.RestrictedLocalService;
+                    if (string.Equals(acct, "LocalSystem", StringComparison.OrdinalIgnoreCase))
+                    {
+                        accountMode = ServiceAccountMode.LocalSystemWithServiceSid;
+                    }
+                    else if (string.Equals(acct, "LocalService", StringComparison.OrdinalIgnoreCase))
+                    {
+                        accountMode = ServiceAccountMode.RestrictedLocalService;
+                    }
+                    else
+                    {
+                        options = null;
+                        errorMessage = $"Invalid value '{acct}' for --account. Expected 'LocalSystem' or 'LocalService'.";
+                        return false;
+                    }
                     break;
                 default:
                     options = null;
@@ -164,6 +175,19 @@ public static class Program
 
     public static int Main(string[] args)
     {
+        try
+        {
+            return RunMain(args);
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"Unhandled installer error: {ex.Message}");
+            return 1;
+        }
+    }
+
+    private static int RunMain(string[] args)
+    {
         if (args.Length == 0 || args.Any(a => a is "-h" or "--help" or "/?"))
         {
             PrintUsage();
@@ -172,7 +196,8 @@ public static class Program
 
         if (args.Any(a => string.Equals(a, "--self-test", StringComparison.OrdinalIgnoreCase)))
         {
-            return InstallerSelfTestRunner.RunAll();
+            bool jsonOutput = args.Any(a => string.Equals(a, "--json", StringComparison.OrdinalIgnoreCase));
+            return InstallerSelfTestRunner.RunAll(jsonOutput);
         }
 
         if (!TryParseCliArguments(args, out ParsedCliOptions? parsed, out string? parseError) || parsed is null)
@@ -276,9 +301,8 @@ public static class Program
             InstallExecutionResult res = manager.ExecuteSignedInstall(
                 sourceDir,
                 envelope,
-                svc => new HealthCheckOutcome(
-                    string.Equals(svc.RuntimeState, "Running", StringComparison.OrdinalIgnoreCase),
-                    $"Service runtime state: {svc.RuntimeState}"));
+                svc => manager.VerifyLiveServiceHealth(svc),
+                sourceManifestPath: Path.GetFullPath(manifestPath));
 
             Console.WriteLine(res.Succeeded
                 ? "Installed NeonCat.SensorHost successfully."
@@ -372,7 +396,11 @@ public static class Program
 
             byte[] spki = pinnedPublicKeySpkiOverride ?? EmbeddedReleaseTrustAnchor.GetDefaultPublicKeySpki();
             (bool valid, DeploymentManifest? manifest, string? errorCode, string? errorDetail) =
-                SignedManifestCrypto.VerifyEnvelopeAndSource(envelope, spki, parsed.SourceDir);
+                SignedManifestCrypto.VerifyEnvelopeAndSource(
+                    envelope,
+                    spki,
+                    parsed.SourceDir,
+                    Path.GetFullPath(parsed.ManifestPath));
 
             if (!valid || manifest is null)
             {

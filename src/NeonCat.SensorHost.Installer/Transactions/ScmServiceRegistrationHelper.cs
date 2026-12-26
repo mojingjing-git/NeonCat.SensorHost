@@ -43,9 +43,23 @@ public sealed class NativeSecurityDescriptorBox : IDisposable
     }
 }
 
+public sealed class ServiceStopTimeoutException : TimeoutException
+{
+    public string ServiceName { get; }
+    public string ObservedState { get; }
+
+    public ServiceStopTimeoutException(string serviceName, string observedState, int timeoutMs)
+        : base($"Windows service '{serviceName}' did not reach Stopped state within {timeoutMs}ms (observed state={observedState}).")
+    {
+        ServiceName = serviceName;
+        ObservedState = observedState;
+    }
+}
+
 public interface IServiceControllerAdapter
 {
     ServiceRegistrationRecord? ReadRegistration();
+    LiveServiceStatus QueryLiveServiceStatus(string serviceName);
     void StopService(string serviceName);
     ServiceRegistrationRecord RegisterOrSwitchService(
         string serviceName,
@@ -161,7 +175,19 @@ public static unsafe class ScmServiceRegistrationHelper
         string version,
         string installerExecutablePath)
     {
-        string fullInstallRoot = Path.GetFullPath(installRoot);
+        if (string.IsNullOrWhiteSpace(installRoot))
+        {
+            throw new SecurityRejectionException("INVALID_INSTALL_ROOT", "InstallRoot cannot be empty.");
+        }
+
+        string fullInstallRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installRoot.Trim()));
+        string? rootDir = Path.GetPathRoot(fullInstallRoot)?.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.IsNullOrEmpty(fullInstallRoot) ||
+            string.Equals(fullInstallRoot, rootDir, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new SecurityRejectionException("INVALID_INSTALL_ROOT", "InstallRoot cannot be a drive or filesystem root.");
+        }
+
         string fullInstaller = Path.GetFullPath(installerExecutablePath);
         if (fullInstaller.Any(c => c == '"' || char.IsControl(c)))
         {
@@ -347,6 +373,64 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
         return JsonSerializer.Deserialize(File.ReadAllBytes(_stateFilePath), InstallJsonContext.Default.ServiceRegistrationRecord);
     }
 
+    public LiveServiceStatus QueryLiveServiceStatus(string serviceName)
+    {
+        nint scm = Win32InstallerInterop.OpenSCManager(null, null, Win32InstallerInterop.ScManagerConnect);
+        if (scm == nint.Zero)
+        {
+            throw new Win32Exception(Marshal.GetLastPInvokeError(), "OpenSCManagerW failed.");
+        }
+
+        try
+        {
+            nint svc = Win32InstallerInterop.OpenService(
+                scm,
+                serviceName,
+                Win32InstallerInterop.ServiceQueryStatus | Win32InstallerInterop.ServiceQueryConfig);
+            if (svc == nint.Zero)
+            {
+                int err = Marshal.GetLastPInvokeError();
+                if (err == Win32InstallerInterop.ErrorServiceDoesNotExist)
+                {
+                    return new LiveServiceStatus(false, "NotInstalled", 0, null, null);
+                }
+
+                throw new Win32Exception(err, $"OpenServiceW('{serviceName}') failed.");
+            }
+
+            try
+            {
+                if (!Win32InstallerInterop.QueryServiceStatusEx(
+                        svc,
+                        Win32InstallerInterop.ScStatusProcessInfo,
+                        out Win32InstallerInterop.ServiceStatusProcess ssp,
+                        (uint)Marshal.SizeOf<Win32InstallerInterop.ServiceStatusProcess>(),
+                        out _))
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), $"QueryServiceStatusEx('{serviceName}') failed.");
+                }
+
+                string? binaryCmd = QueryServiceBinaryCommandLine(svc);
+                uint pid = ssp.CurrentState == Win32InstallerInterop.ServiceRunning ? ssp.ProcessId : 0u;
+                string? imagePath = pid != 0 ? TryQueryProcessImagePath(pid) : null;
+                return new LiveServiceStatus(
+                    Exists: true,
+                    RuntimeState: FormatServiceState(ssp.CurrentState),
+                    ProcessId: pid,
+                    BinaryCommandLine: binaryCmd,
+                    ProcessImagePath: imagePath);
+            }
+            finally
+            {
+                Win32InstallerInterop.CloseServiceHandle(svc);
+            }
+        }
+        finally
+        {
+            Win32InstallerInterop.CloseServiceHandle(scm);
+        }
+    }
+
     public void StopService(string serviceName)
     {
         nint scm = Win32InstallerInterop.OpenSCManager(null, null, Win32InstallerInterop.ScManagerConnect);
@@ -373,16 +457,35 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
 
             try
             {
-                if (!Win32InstallerInterop.ControlService(svc, Win32InstallerInterop.ServiceControlStop, out _))
+                bool hasStatus = Win32InstallerInterop.QueryServiceStatusEx(
+                    svc,
+                    Win32InstallerInterop.ScStatusProcessInfo,
+                    out Win32InstallerInterop.ServiceStatusProcess current,
+                    (uint)Marshal.SizeOf<Win32InstallerInterop.ServiceStatusProcess>(),
+                    out _);
+
+                if (hasStatus && current.CurrentState == Win32InstallerInterop.ServiceStopped)
                 {
-                    int err = Marshal.GetLastPInvokeError();
-                    if (err != Win32InstallerInterop.ErrorServiceNotActive)
+                    return;
+                }
+
+                if (!hasStatus || current.CurrentState != Win32InstallerInterop.ServiceStopPending)
+                {
+                    if (!Win32InstallerInterop.ControlService(svc, Win32InstallerInterop.ServiceControlStop, out _))
                     {
-                        throw new Win32Exception(err, $"ControlService(STOP, '{serviceName}') failed.");
+                        int err = Marshal.GetLastPInvokeError();
+                        if (err != Win32InstallerInterop.ErrorServiceNotActive)
+                        {
+                            throw new Win32Exception(err, $"ControlService(STOP, '{serviceName}') failed.");
+                        }
                     }
                 }
 
-                _ = WaitForServiceState(svc, Win32InstallerInterop.ServiceStopped, timeoutMs: 15_000, out _);
+                const int stopTimeoutMs = 15_000;
+                if (!WaitForServiceState(svc, Win32InstallerInterop.ServiceStopped, timeoutMs: stopTimeoutMs, out uint observedState))
+                {
+                    throw new ServiceStopTimeoutException(serviceName, FormatServiceState(observedState), stopTimeoutMs);
+                }
             }
             finally
             {
@@ -484,7 +587,10 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
                 }
 
                 Win32InstallerInterop.ServiceSidInfo sidInfo = new() { ServiceSidType = sidType };
-                Win32InstallerInterop.ChangeServiceConfig2(svc, Win32InstallerInterop.ServiceConfigServiceSidInfo, (nint)(&sidInfo));
+                if (!Win32InstallerInterop.ChangeServiceConfig2(svc, Win32InstallerInterop.ServiceConfigServiceSidInfo, (nint)(&sidInfo)))
+                {
+                    throw new Win32Exception(Marshal.GetLastPInvokeError(), "ChangeServiceConfig2W(SERVICE_CONFIG_SERVICE_SID_INFO) failed.");
+                }
 
                 nint descStr = Marshal.StringToHGlobalUni(ScmServiceRegistrationHelper.DefaultServiceDescription);
                 try
@@ -506,19 +612,41 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
                     throw new Win32Exception(Marshal.GetLastPInvokeError(), "SetServiceObjectSecurity failed.");
                 }
 
+                if (Win32InstallerInterop.QueryServiceStatusEx(
+                        svc,
+                        Win32InstallerInterop.ScStatusProcessInfo,
+                        out Win32InstallerInterop.ServiceStatusProcess preStartStatus,
+                        (uint)Marshal.SizeOf<Win32InstallerInterop.ServiceStatusProcess>(),
+                        out _) &&
+                    preStartStatus.CurrentState != Win32InstallerInterop.ServiceStopped)
+                {
+                    throw new InvalidOperationException(
+                        $"Refusing to start switched service '{serviceName}' because existing service is in state {FormatServiceState(preStartStatus.CurrentState)} (pid={preStartStatus.ProcessId}).");
+                }
+
                 if (!Win32InstallerInterop.StartService(svc, 0, nint.Zero))
                 {
                     int err = Marshal.GetLastPInvokeError();
-                    if (err != Win32InstallerInterop.ErrorServiceAlreadyRunning)
-                    {
-                        throw new Win32Exception(err, $"StartServiceW('{serviceName}') failed.");
-                    }
+                    throw new Win32Exception(err, $"StartServiceW('{serviceName}') failed.");
                 }
 
                 if (!WaitForServiceState(svc, Win32InstallerInterop.ServiceRunning, timeoutMs: 15_000, out uint actualState))
                 {
                     throw new InvalidOperationException(
                         $"Windows service '{serviceName}' did not reach Running state within 15000ms (observed state={FormatServiceState(actualState)}).");
+                }
+
+                if (!Win32InstallerInterop.QueryServiceStatusEx(
+                        svc,
+                        Win32InstallerInterop.ScStatusProcessInfo,
+                        out Win32InstallerInterop.ServiceStatusProcess runningStatus,
+                        (uint)Marshal.SizeOf<Win32InstallerInterop.ServiceStatusProcess>(),
+                        out _) ||
+                    runningStatus.CurrentState != Win32InstallerInterop.ServiceRunning ||
+                    runningStatus.ProcessId == 0)
+                {
+                    throw new InvalidOperationException(
+                        $"Windows service '{serviceName}' reported Running without an active process ID.");
                 }
             }
             finally
@@ -701,6 +829,71 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
             _ => $"Unknown({state})"
         };
 
+    private static string? QueryServiceBinaryCommandLine(nint svc)
+    {
+        uint bytesNeeded = 0;
+        if (!Win32InstallerInterop.QueryServiceConfig(svc, nint.Zero, 0, out bytesNeeded))
+        {
+            int err = Marshal.GetLastPInvokeError();
+            if (err != Win32InstallerInterop.ErrorInsufficientBuffer || bytesNeeded == 0)
+            {
+                return null;
+            }
+        }
+
+        if (bytesNeeded == 0 || bytesNeeded > 64 * 1024)
+        {
+            return null;
+        }
+
+        nint buffer = Marshal.AllocHGlobal((int)bytesNeeded);
+        try
+        {
+            if (!Win32InstallerInterop.QueryServiceConfig(svc, buffer, bytesNeeded, out _))
+            {
+                return null;
+            }
+
+            Win32InstallerInterop.QueryServiceConfigStruct cfg =
+                Marshal.PtrToStructure<Win32InstallerInterop.QueryServiceConfigStruct>(buffer);
+            return cfg.BinaryPathName != nint.Zero ? Marshal.PtrToStringUni(cfg.BinaryPathName) : null;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buffer);
+        }
+    }
+
+    private static string? TryQueryProcessImagePath(uint processId)
+    {
+        if (processId == 0)
+        {
+            return null;
+        }
+
+        nint hProcess = Win32InstallerInterop.OpenProcess(Win32InstallerInterop.ProcessQueryLimitedInformation, false, processId);
+        if (hProcess == nint.Zero)
+        {
+            return null;
+        }
+
+        try
+        {
+            uint capacity = 1024;
+            char* buf = stackalloc char[(int)capacity];
+            if (!Win32InstallerInterop.QueryFullProcessImageName(hProcess, 0, buf, ref capacity) || capacity == 0)
+            {
+                return null;
+            }
+
+            return new string(buf, 0, (int)capacity);
+        }
+        finally
+        {
+            Win32InstallerInterop.CloseHandle(hProcess);
+        }
+    }
+
     private void SaveRecord(ServiceRegistrationRecord rec)
     {
         string? dir = Path.GetDirectoryName(_stateFilePath);
@@ -708,7 +901,15 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
         {
             Directory.CreateDirectory(dir);
         }
-        File.WriteAllBytes(_stateFilePath, JsonSerializer.SerializeToUtf8Bytes(rec, InstallJsonContext.Default.ServiceRegistrationRecord));
+
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(rec, InstallJsonContext.Default.ServiceRegistrationRecord);
+        string tempPath = $"{_stateFilePath}.tmp.{Guid.NewGuid():N}";
+        using (FileStream fs = new(tempPath, FileMode.CreateNew, FileAccess.Write, FileShare.None, 4096, FileOptions.WriteThrough))
+        {
+            fs.Write(bytes, 0, bytes.Length);
+            fs.Flush(flushToDisk: true);
+        }
+        File.Move(tempPath, _stateFilePath, overwrite: true);
     }
 }
 
@@ -719,6 +920,8 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
 public sealed class FileBackedServiceAdapter : IServiceControllerAdapter
 {
     private readonly string _configPath;
+    private uint _nextSimulatedPid = 10_000;
+    private uint _activeSimulatedPid;
 
     public FileBackedServiceAdapter(string configPath)
     {
@@ -735,8 +938,28 @@ public sealed class FileBackedServiceAdapter : IServiceControllerAdapter
         return JsonSerializer.Deserialize(File.ReadAllBytes(_configPath), InstallJsonContext.Default.ServiceRegistrationRecord);
     }
 
+    public LiveServiceStatus QueryLiveServiceStatus(string serviceName)
+    {
+        ServiceRegistrationRecord? rec = ReadRegistration();
+        if (rec is null)
+        {
+            return new LiveServiceStatus(false, "NotInstalled", 0, null, null);
+        }
+
+        bool isRunning = string.Equals(rec.RuntimeState, "Running", StringComparison.OrdinalIgnoreCase);
+        uint pid = isRunning ? (_activeSimulatedPid != 0 ? _activeSimulatedPid : (_activeSimulatedPid = ++_nextSimulatedPid)) : 0u;
+        string? imagePath = ExtractQuotedExecutablePath(rec.QuotedBinaryCommandLine);
+        return new LiveServiceStatus(
+            Exists: true,
+            RuntimeState: rec.RuntimeState,
+            ProcessId: pid,
+            BinaryCommandLine: rec.QuotedBinaryCommandLine,
+            ProcessImagePath: isRunning ? imagePath : null);
+    }
+
     public void StopService(string serviceName)
     {
+        _activeSimulatedPid = 0;
         ServiceRegistrationRecord? prev = ReadRegistration();
         if (prev is not null)
         {
@@ -787,12 +1010,14 @@ public sealed class FileBackedServiceAdapter : IServiceControllerAdapter
             RuntimeState: "Running",
             UpdatedAtUtc: DateTimeOffset.UtcNow.ToString("O"));
 
+        _activeSimulatedPid = ++_nextSimulatedPid;
         WriteAtomic(rec);
         return rec;
     }
 
     public ServiceRegistrationRecord DisableService(string serviceName)
     {
+        _activeSimulatedPid = 0;
         ServiceRegistrationRecord? existing = ReadRegistration();
         ServiceRegistrationRecord updated = (existing ?? new ServiceRegistrationRecord(
             serviceName, ScmServiceRegistrationHelper.DefaultDisplayName, "0.0.0", 0, string.Empty,
@@ -809,10 +1034,32 @@ public sealed class FileBackedServiceAdapter : IServiceControllerAdapter
 
     public void DeleteService(string serviceName)
     {
+        _activeSimulatedPid = 0;
         if (File.Exists(_configPath))
         {
             File.Delete(_configPath);
         }
+    }
+
+    internal static string? ExtractQuotedExecutablePath(string? quotedCommandLine)
+    {
+        if (string.IsNullOrWhiteSpace(quotedCommandLine))
+        {
+            return null;
+        }
+
+        string trimmed = quotedCommandLine.Trim();
+        if (trimmed.StartsWith('"'))
+        {
+            int endQuote = trimmed.IndexOf('"', 1);
+            if (endQuote > 1)
+            {
+                return trimmed[1..endQuote];
+            }
+        }
+
+        int space = trimmed.IndexOf(' ');
+        return space > 0 ? trimmed[..space] : trimmed;
     }
 
     private void WriteAtomic(ServiceRegistrationRecord rec)

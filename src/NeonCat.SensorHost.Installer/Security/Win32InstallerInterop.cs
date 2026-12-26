@@ -11,9 +11,11 @@ public static unsafe partial class Win32InstallerInterop
     public const int ErrorSuccess = 0;
     public const int ErrorAccessDenied = 5;
     public const int ErrorSharingViolation = 32;
+    public const int ErrorInsufficientBuffer = 122;
     public const int ErrorServiceDoesNotExist = 1060;
     public const int ErrorServiceNotActive = 1062;
     public const int ErrorServiceAlreadyRunning = 1056;
+    public const uint ProcessQueryLimitedInformation = 0x1000;
 
     // File access, share, disposition, attribute, and flag constants
     public const uint FileReadData = 0x00000001;
@@ -33,6 +35,8 @@ public static unsafe partial class Win32InstallerInterop
     public const uint FileFlagBackupSemantics = 0x02000000;
     public const uint FileFlagSequentialScan = 0x08000000;
     public const uint MoveFileDelayUntilReboot = 0x00000004;
+    public const uint FileTypeDisk = 0x00000001;
+    public const uint VolumeNameDos = 0x00000000;
 
     // NTFS reparse point IOCTL constants
     public const uint FsctlSetReparsePoint = 0x000900A4;
@@ -86,8 +90,24 @@ public static unsafe partial class Win32InstallerInterop
     public const uint ServiceSidTypeRestricted = 3;
     public const uint ServiceControlStop = 1;
     public const uint ServiceStopped = 1;
+    public const uint ServiceStartPending = 2;
+    public const uint ServiceStopPending = 3;
     public const uint ServiceRunning = 4;
     public const uint ScStatusProcessInfo = 0;
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct QueryServiceConfigStruct
+    {
+        public uint ServiceType;
+        public uint StartType;
+        public uint ErrorControl;
+        public nint BinaryPathName;
+        public nint LoadOrderGroup;
+        public uint TagId;
+        public nint Dependencies;
+        public nint ServiceStartName;
+        public nint DisplayName;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct FileTime
@@ -197,6 +217,16 @@ public static unsafe partial class Win32InstallerInterop
         out ByHandleFileInformation lpFileInformation);
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial uint GetFileType(SafeFileHandle hFile);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "GetFinalPathNameByHandleW", SetLastError = true)]
+    public static partial uint GetFinalPathNameByHandle(
+        SafeFileHandle hFile,
+        char* lpszFilePath,
+        uint cchFilePath,
+        uint dwFlags);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool DeviceIoControl(
         SafeFileHandle hDevice,
@@ -217,6 +247,24 @@ public static unsafe partial class Win32InstallerInterop
         string lpExistingFileName,
         string? lpNewFileName,
         uint dwFlags);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial nint OpenProcess(
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwProcessId);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool CloseHandle(nint hObject);
+
+    [LibraryImport("kernel32.dll", EntryPoint = "QueryFullProcessImageNameW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool QueryFullProcessImageName(
+        nint hProcess,
+        uint dwFlags,
+        char* lpExeName,
+        ref uint lpdwSize);
 
     // advapi32.dll — Security descriptors & ACLs
 
@@ -348,6 +396,14 @@ public static unsafe partial class Win32InstallerInterop
         out ServiceStatusProcess buffer,
         uint bufSize,
         out uint bytesNeeded);
+
+    [LibraryImport("advapi32.dll", EntryPoint = "QueryServiceConfigW", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool QueryServiceConfig(
+        nint service,
+        nint lpServiceConfig,
+        uint cbBufSize,
+        out uint pcbBytesNeeded);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

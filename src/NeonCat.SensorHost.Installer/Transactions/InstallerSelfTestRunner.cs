@@ -13,14 +13,27 @@ namespace NeonCat.SensorHost.Installer.Transactions;
 /// </summary>
 public static class InstallerSelfTestRunner
 {
-    public static int RunAll()
+    public static int RunAll(bool jsonOutput = false)
     {
         string workspaceRoot = Path.Combine(Path.GetTempPath(), $"NeonCat.SensorHost.Installer.SelfTest.{Guid.NewGuid():N}");
         Directory.CreateDirectory(workspaceRoot);
+        var checks = new List<InstallerSelfTestCheck>(10);
 
-        Console.WriteLine("========================================================================");
-        Console.WriteLine("NeonCat.SensorHost.Installer - Isolated Self-Test Suite (Non-Elevated)");
-        Console.WriteLine("========================================================================");
+        void RecordPass(string name, string detail)
+        {
+            checks.Add(new InstallerSelfTestCheck(name, true, detail));
+            if (!jsonOutput)
+            {
+                Console.WriteLine($"[PASS] {detail}");
+            }
+        }
+
+        if (!jsonOutput)
+        {
+            Console.WriteLine("========================================================================");
+            Console.WriteLine("NeonCat.SensorHost.Installer - Isolated Self-Test Suite (Non-Elevated)");
+            Console.WriteLine("========================================================================");
+        }
 
         try
         {
@@ -29,7 +42,7 @@ public static class InstallerSelfTestRunner
             {
                 anchorCheck.ImportSubjectPublicKeyInfo(EmbeddedReleaseTrustAnchor.GetDefaultPublicKeySpki(), out _);
             }
-            Console.WriteLine("[PASS] Embedded ECDSA P-256 release public key SPKI verified.");
+            RecordPass("EmbeddedTrustAnchor", "Embedded ECDSA P-256 release public key SPKI verified.");
 
             using ECDsa trustedKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             using ECDsa untrustedKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
@@ -59,7 +72,7 @@ public static class InstallerSelfTestRunner
                     "Staging directory must remain empty on tampered payload.");
                 Assert(manager.ReadTransactionJournal() is null,
                     "Journal must not advance on tampered payload.");
-                Console.WriteLine("[PASS] 1. Tampered payload (PresentMon.exe) rejected BEFORE staging.");
+                RecordPass("TamperedPayloadRejected", "1. Tampered payload (PresentMon.exe) rejected BEFORE staging.");
             }
 
             // 2. Untrusted ECDSA P-256 key & mutated manifest rejected
@@ -77,7 +90,7 @@ public static class InstallerSelfTestRunner
                 InstallExecutionResult mRes = manager.ExecuteSignedInstall(srcDir, mutatedEnv, _ => new HealthCheckOutcome(true, "ok"));
                 Assert(!mRes.Succeeded && mRes.ErrorCode == "UNTRUSTED_OR_INVALID_SIGNATURE",
                     $"Expected UNTRUSTED_OR_INVALID_SIGNATURE for mutated manifest, got {mRes.ErrorCode}.");
-                Console.WriteLine("[PASS] 2. Untrusted ECDSA P-256 key & mutated manifest payload rejected.");
+                RecordPass("UntrustedKeyAndMutatedManifestRejected", "2. Untrusted ECDSA P-256 key & mutated manifest payload rejected.");
             }
 
             // 3. Initial v1.0.0 install with live handle-locked TOCTOU probes + 7-state persisted machine + SCM quoting/DACL audit
@@ -151,7 +164,7 @@ public static class InstallerSelfTestRunner
                                     Win32InstallerInterop.WriteDac | Win32InstallerInterop.WriteOwner;
                 Assert((nonAdminAce.AccessMask & forbiddenScm) == 0, "Non-admin SCM ACE contains privileged bits.");
             }
-            Console.WriteLine($"[PASS] 3. v1.0.0 7-state install + TOCTOU lock (Win32=32) + quoted SCM path + hardened SCM DACL (0x{Win32InstallerInterop.ServiceReadOnlyAuditMask:X8}) + ARP entry.");
+            RecordPass("InitialInstallAndToctouHardening", $"3. v1.0.0 7-state install + TOCTOU lock (Win32=32) + quoted SCM path + hardened SCM DACL (0x{Win32InstallerInterop.ServiceReadOnlyAuditMask:X8}) + ARP entry.");
 
             // 4. Side-by-side upgrade v1.0.0 -> v1.1.0 preserving old version until Committed
             string v100Dir = manager.ReadCurrentRelease()!.VersionDirectory;
@@ -168,7 +181,7 @@ public static class InstallerSelfTestRunner
                 });
             Assert(resV110.Succeeded && oldIntactAtHealthCheck && !Directory.Exists(v100Dir),
                 "Upgrade v1.0.0 -> v1.1.0 failed side-by-side retention/cleanup invariants.");
-            Console.WriteLine("[PASS] 4. Upgrade v1.0.0 -> v1.1.0 retained previous version through HealthChecked and pruned post-Committed.");
+            RecordPass("SideBySideUpgrade", "4. Upgrade v1.0.0 -> v1.1.0 retained previous version through HealthChecked and pruned post-Committed.");
 
             // 5. NTFS directory junction reparse point rejection
             {
@@ -192,7 +205,7 @@ public static class InstallerSelfTestRunner
                 InstallExecutionResult jRes = manager.ExecuteSignedInstall(srcJunction, jEnv, _ => new HealthCheckOutcome(true, "ok"));
                 Assert(!jRes.Succeeded && jRes.ErrorCode == "REPARSE_POINT_REJECTED",
                     $"Expected REPARSE_POINT_REJECTED, got {jRes.ErrorCode}.");
-                Console.WriteLine("[PASS] 5. NTFS directory junction reparse point rejected (REPARSE_POINT_REJECTED).");
+                RecordPass("NtfsJunctionRejected", "5. NTFS directory junction reparse point rejected (REPARSE_POINT_REJECTED).");
             }
 
             // 6. Anti-downgrade & replay rejection
@@ -203,7 +216,7 @@ public static class InstallerSelfTestRunner
                 InstallExecutionResult rRes = manager.ExecuteSignedInstall(srcV110, envV110, _ => new HealthCheckOutcome(true, "ok"));
                 Assert(!dRes.Succeeded && dRes.ErrorCode == "DOWNGRADE_REJECTED", $"Expected DOWNGRADE_REJECTED, got {dRes.ErrorCode}.");
                 Assert(!rRes.Succeeded && rRes.ErrorCode == "DOWNGRADE_REJECTED", $"Expected replay DOWNGRADE_REJECTED, got {rRes.ErrorCode}.");
-                Console.WriteLine("[PASS] 6. Downgrade (110 -> 105) and replay (110 -> 110) rejected.");
+                RecordPass("AntiDowngradeAndReplayRejected", "6. Downgrade (110 -> 105) and replay (110 -> 110) rejected.");
             }
 
             // 7. Failed HealthCheck on v1.2.0 triggers automatic rollback to verified v1.1.0
@@ -230,7 +243,7 @@ public static class InstallerSelfTestRunner
                     Assert(string.Equals(SignedManifestCrypto.ComputeFileSha256Hex(restoredPath), f.Sha256Hex, StringComparison.Ordinal),
                         $"Restored file SHA-256 mismatch for {f.RelativePath}.");
                 }
-                Console.WriteLine("[PASS] 7. Failed HealthCheck on v1.2.0 automatically rolled back to SHA-256 verified v1.1.0.");
+                RecordPass("AutomaticHealthCheckRollback", "7. Failed HealthCheck on v1.2.0 automatically rolled back to SHA-256 verified v1.1.0.");
             }
 
             // 8. Crash recovery from interrupted non-terminal journal
@@ -263,7 +276,7 @@ public static class InstallerSelfTestRunner
                     "Interrupted transaction crash recovery did not cleanly restore previous release.");
                 Assert(manager.ReadServiceRegistration()!.ActiveVersion == "1.1.0",
                     "Recovered service registration must point to v1.1.0.");
-                Console.WriteLine("[PASS] 8. Interrupted transaction crash recovery restored verified v1.1.0.");
+                RecordPass("InterruptedTransactionCrashRecovery", "8. Interrupted transaction crash recovery restored verified v1.1.0.");
             }
 
             // 9. Clean 3-state disable / re-enable / uninstall NEVER removing shared PawnIO
@@ -286,16 +299,46 @@ public static class InstallerSelfTestRunner
                     "UninstallSensorHost failed or did not preserve shared PawnIO.");
                 Assert(manager.ReadServiceRegistration() is null && manager.ReadAddRemoveProgramsEntry() is null,
                     "Uninstall must remove service registration and Add/Remove Programs entry.");
-                Console.WriteLine("[PASS] 9. 3-state lifecycle (Active -> Disabled -> Active -> Uninstalled) verified; shared PawnIO preserved.");
+                RecordPass("ThreeStateLifecyclePreservesPawnIo", "9. 3-state lifecycle (Active -> Disabled -> Active -> Uninstalled) verified; shared PawnIO preserved.");
             }
 
-            Console.WriteLine("------------------------------------------------------------------------");
-            Console.WriteLine("SELF-TEST SUMMARY: 9/9 checks PASSED.");
+            if (jsonOutput)
+            {
+                var report = new InstallerSelfTestReport(
+                    OverallPass: true,
+                    PassedCount: checks.Count,
+                    FailedCount: 0,
+                    TotalCount: checks.Count,
+                    Checks: checks);
+                Console.WriteLine(JsonSerializer.Serialize(report, InstallJsonContext.Default.InstallerSelfTestReport));
+            }
+            else
+            {
+                Console.WriteLine("------------------------------------------------------------------------");
+                Console.WriteLine($"SELF-TEST SUMMARY: {checks.Count}/{checks.Count} checks PASSED.");
+            }
+
             return 0;
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[FAIL] Self-test failed: {ex}");
+            if (jsonOutput)
+            {
+                checks.Add(new InstallerSelfTestCheck("Failure", false, ex.Message));
+                int passed = checks.Count(c => c.Passed);
+                var report = new InstallerSelfTestReport(
+                    OverallPass: false,
+                    PassedCount: passed,
+                    FailedCount: checks.Count - passed,
+                    TotalCount: checks.Count,
+                    Checks: checks);
+                Console.WriteLine(JsonSerializer.Serialize(report, InstallJsonContext.Default.InstallerSelfTestReport));
+            }
+            else
+            {
+                Console.Error.WriteLine($"[FAIL] Self-test failed: {ex}");
+            }
+
             return 1;
         }
         finally

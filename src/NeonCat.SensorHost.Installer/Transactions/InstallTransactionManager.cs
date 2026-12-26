@@ -56,14 +56,17 @@ public sealed class InstallTransactionManager
         _scheduleDeleteOnReboot = scheduleDeleteOnReboot
             ?? (static path => Win32InstallerInterop.MoveFileEx(path, null, Win32InstallerInterop.MoveFileDelayUntilReboot));
 
+        _serviceAdapter = serviceAdapter ?? new FileBackedServiceAdapter(ServiceConfigPath);
+        _uninstallStore = uninstallStore ?? new FileBackedUninstallRegistryStore(Path.Combine(StateRoot, "add-remove-programs.json"));
+        _pawnIoChecker = pawnIoChecker ?? new WindowsPawnIoPresenceChecker();
+    }
+
+    private void EnsureWorkingDirectories()
+    {
         Directory.CreateDirectory(InstallRoot);
         Directory.CreateDirectory(StagingRoot);
         Directory.CreateDirectory(VersionsRoot);
         Directory.CreateDirectory(StateRoot);
-
-        _serviceAdapter = serviceAdapter ?? new FileBackedServiceAdapter(ServiceConfigPath);
-        _uninstallStore = uninstallStore ?? new FileBackedUninstallRegistryStore(Path.Combine(StateRoot, "add-remove-programs.json"));
-        _pawnIoChecker = pawnIoChecker ?? new WindowsPawnIoPresenceChecker();
     }
 
     public CurrentReleaseRecord? ReadCurrentRelease()
@@ -99,14 +102,35 @@ public sealed class InstallTransactionManager
         Func<ServiceRegistrationRecord, HealthCheckOutcome> healthCheck,
         bool isControlledRollback = false,
         Action<string, string>? onLockedFileCopyHook = null,
-        Action<InstallTransactionState>? onStatePersistedObserver = null)
+        Action<InstallTransactionState>? onStatePersistedObserver = null,
+        string? sourceManifestPath = null)
     {
+        using IDisposable txLock = AcquireTransactionLock();
+        EnsureWorkingDirectories();
+
+        InstallTransactionRecord? existingJournal = ReadTransactionJournal();
+        if (existingJournal is not null &&
+            existingJournal.CurrentState is not (InstallTransactionState.Committed or InstallTransactionState.RolledBack or InstallTransactionState.Failed))
+        {
+            InstallExecutionResult recovery = RecoverInterruptedTransactionLocked();
+            InstallTransactionRecord? afterRecovery = ReadTransactionJournal();
+            bool recoveryBlocked =
+                recovery.ErrorCode is "RECOVERY_CLEANUP_INCOMPLETE" or "ROLLBACK_INCOMPLETE" ||
+                (afterRecovery is not null &&
+                 afterRecovery.CurrentState is not (InstallTransactionState.Committed or InstallTransactionState.RolledBack or InstallTransactionState.Failed));
+            if (recoveryBlocked)
+            {
+                return new InstallExecutionResult(
+                    Succeeded: false,
+                    RolledBack: false,
+                    ErrorCode: "INTERRUPTED_TRANSACTION_RECOVERY_FAILED",
+                    ErrorDetail: recovery.ErrorDetail ?? "Interrupted transaction recovery could not reach a terminal state.",
+                    TransactionRecord: afterRecovery);
+            }
+        }
+
         string txId = Guid.NewGuid().ToString("N");
         string stagingDir = Path.Combine(StagingRoot, txId);
-        Directory.CreateDirectory(InstallRoot);
-        Directory.CreateDirectory(StagingRoot);
-        Directory.CreateDirectory(VersionsRoot);
-        Directory.CreateDirectory(StateRoot);
 
         // 1. Cryptographic signature verification against pinned ECDSA P-256 public key
         (bool sigOk, DeploymentManifest? manifest, string? sigErr) =
@@ -151,13 +175,49 @@ public sealed class InstallTransactionManager
                         ErrorDetail: "Controlled rollback denied by manifest rollback policy.",
                         TransactionRecord: null);
                 }
+
+                if (previousRelease.RollbackPolicy is { } prevPolicy &&
+                    (!prevPolicy.AllowControlledRollback ||
+                     manifest.MonotonicVersion < prevPolicy.MinimumAllowedMonotonicVersion))
+                {
+                    return new InstallExecutionResult(
+                        Succeeded: false,
+                        RolledBack: false,
+                        ErrorCode: "ROLLBACK_POLICY_REJECTED",
+                        ErrorDetail: "Controlled rollback denied by active release rollback policy.",
+                        TransactionRecord: null);
+                }
             }
         }
 
-        // 3. Handle-locked TOCTOU defense + pre-staging payload hash verification
+        // 3. Allocate a transaction-exclusive candidate directory (never deleting pre-existing unowned dirs)
         List<(ManifestFileEntry Entry, string FullSourcePath, FileStream LockedStream)> lockedFiles = [];
         List<TransactionStateTransition> history = [];
-        string targetVersionDir = Path.Combine(VersionsRoot, $"{manifest.Version}-m{manifest.MonotonicVersion}");
+        string baseTargetVersionDir = Path.Combine(VersionsRoot, $"{manifest.Version}-m{manifest.MonotonicVersion}");
+        string targetVersionDir = baseTargetVersionDir;
+        if ((previousRelease is not null && ArePathsEqual(targetVersionDir, previousRelease.VersionDirectory)) ||
+            Directory.Exists(targetVersionDir))
+        {
+            targetVersionDir = Path.Combine(VersionsRoot, $"{manifest.Version}-m{manifest.MonotonicVersion}-{txId[..8]}");
+            if (Directory.Exists(targetVersionDir))
+            {
+                return new InstallExecutionResult(
+                    Succeeded: false,
+                    RolledBack: false,
+                    ErrorCode: "TARGET_VERSION_DIRECTORY_CONFLICT",
+                    ErrorDetail: $"Candidate version directory already exists: '{targetVersionDir}'.",
+                    TransactionRecord: null);
+            }
+        }
+
+        ServiceRegistrationRecord? previousServiceReg = _serviceAdapter.ReadRegistration();
+        LiveServiceStatus preStopLiveStatus = _serviceAdapter.QueryLiveServiceStatus(ScmServiceRegistrationHelper.DefaultServiceName);
+        string persistedInstallerPath = Path.Combine(InstallRoot, PersistedInstallerFileName);
+        bool hadPreExistingInstaller = File.Exists(persistedInstallerPath);
+        bool hadPreExistingArp = _uninstallStore.ReadEntry(ScmServiceRegistrationHelper.DefaultUninstallKeyName) is not null;
+        bool hadPreExistingService = previousServiceReg is not null || preStopLiveStatus.Exists;
+        bool isGenuineFirstInstall = previousRelease is null && !hadPreExistingService && !hadPreExistingInstaller && !hadPreExistingArp;
+        string? installerBackupPath = null;
 
         InstallTransactionRecord record = new(
             TransactionId: txId,
@@ -171,24 +231,29 @@ public sealed class InstallTransactionManager
             CurrentState: InstallTransactionState.Pending,
             FailureCode: null,
             FailureDetail: null,
-            TransitionHistory: history);
+            TransitionHistory: history)
+        {
+            HasCapturedPreviousReleaseSnapshot = true,
+            WasFirstInstall = isGenuineFirstInstall,
+            StagingDirectory = stagingDir,
+            CandidateDirectoryOwnedByTx = false,
+            CandidateDirectoryPromoted = false,
+            HadPreExistingInstaller = hadPreExistingInstaller,
+            HadPreExistingArpEntry = hadPreExistingArp,
+            HadPreExistingService = hadPreExistingService,
+            PreviousReleaseSnapshot = previousRelease,
+            PreviousServiceRegistration = previousServiceReg
+        };
+
+        bool committedPersisted = false;
 
         try
         {
-            foreach (ManifestFileEntry entry in manifest.Files)
-            {
-                string fullSourcePath = HandleLockedFileAccess.ValidateAndCheckAncestorDirectories(sourceDirectory, entry.RelativePath);
-                SafeFileHandle lockedHandle = HandleLockedFileAccess.OpenLockedSourceFile(fullSourcePath);
-                FileStream lockedStream = new(lockedHandle, FileAccess.Read, bufferSize: 64 * 1024, isAsync: false);
-                lockedFiles.Add((entry, fullSourcePath, lockedStream));
-
-                (long actualSize, byte[] actualHash) = HandleLockedFileAccess.HashLockedStreamFromStart(lockedStream);
-                AssertHashAndSize(entry, actualSize, actualHash);
-            }
+            lockedFiles = SignedManifestCrypto.OpenAndVerifyLockedSourceInventory(sourceDirectory, manifest, sourceManifestPath);
 
             // State 1: Verified
-            record = PersistTransition(record, history, InstallTransactionState.Verified,
-                "ECDSA P-256 signature, monotonic policy, reparse checks, and payload SHA-256 verified.",
+            PersistTransition(ref record, history, InstallTransactionState.Verified,
+                "ECDSA P-256 signature, monotonic policy, reparse checks, inventory, and payload SHA-256 verified.",
                 onStatePersistedObserver);
 
             // State 2: Staged (stream-copy from the exact still-locked handles, re-verifying SHA-256)
@@ -209,29 +274,52 @@ public sealed class InstallTransactionManager
             }
 
             ReleaseLockedStreams(lockedFiles);
-            record = PersistTransition(record, history, InstallTransactionState.Staged,
+            PersistTransition(ref record, history, InstallTransactionState.Staged,
                 $"All {manifest.Files.Count} files staged with handle-locked SHA-256 verification.",
                 onStatePersistedObserver);
 
-            // State 3: Installed (promote staging dir side-by-side into versions\, keeping previous version untouched)
+            // State 3: Installed (record exclusive ownership BEFORE moving staging dir into versions\)
             if (Directory.Exists(targetVersionDir))
             {
-                Directory.Delete(targetVersionDir, recursive: true);
+                throw new SecurityRejectionException("TARGET_VERSION_DIRECTORY_CONFLICT", $"Candidate version directory already exists: '{targetVersionDir}'.");
             }
+            record = record with { CandidateDirectoryOwnedByTx = true };
+            WriteAtomicJson(TransactionJournalPath, record, InstallJsonContext.Default.InstallTransactionRecord);
+
             Directory.Move(stagingDir, targetVersionDir);
+            record = record with { CandidateDirectoryPromoted = true };
             VerifyDirectoryMatchesManifest(targetVersionDir, manifest.Files);
-            record = PersistTransition(record, history, InstallTransactionState.Installed,
+            PersistTransition(ref record, history, InstallTransactionState.Installed,
                 $"Promoted to '{targetVersionDir}'; previous version retained.",
                 onStatePersistedObserver);
 
-            // State 4: ServiceStopped
-            _serviceAdapter.StopService(ScmServiceRegistrationHelper.DefaultServiceName);
-            record = PersistTransition(record, history, InstallTransactionState.ServiceStopped,
+            // State 4: ServiceStopped (if stop fails before SCM is mutated, never issue a second stop)
+            try
+            {
+                _serviceAdapter.StopService(ScmServiceRegistrationHelper.DefaultServiceName);
+            }
+            catch (Exception stopEx)
+            {
+                string stopCode = stopEx is ServiceStopTimeoutException
+                    ? "SERVICE_STOP_TIMEOUT"
+                    : "SERVICE_STOP_FAILED";
+                return HandlePreSwitchStopFailure(
+                    ref record,
+                    history,
+                    previousRelease,
+                    targetVersionDir,
+                    stagingDir,
+                    stopCode,
+                    stopEx.Message,
+                    onStatePersistedObserver);
+            }
+
+            PersistTransition(ref record, history, InstallTransactionState.ServiceStopped,
                 "SensorHost service stopped.",
                 onStatePersistedObserver);
 
             // State 5: ServiceConfigurationSwitched
-            bool effectiveEnableEtwFps = _enableEtwFps ?? false;
+            bool effectiveEnableEtwFps = _enableEtwFps ?? previousRelease?.EnableEtwFps ?? false;
             ServiceAccountMode effectiveAccountMode = _serviceAccountMode
                 ?? previousRelease?.AccountMode
                 ?? ServiceAccountMode.LocalSystemWithServiceSid;
@@ -243,16 +331,19 @@ public sealed class InstallTransactionManager
                 versionDirectory: targetVersionDir,
                 accountMode: effectiveAccountMode,
                 enableEtwFps: effectiveEnableEtwFps);
-            record = PersistTransition(record, history, InstallTransactionState.ServiceConfigurationSwitched,
+            PersistTransition(ref record, history, InstallTransactionState.ServiceConfigurationSwitched,
                 $"Switched service binary command line to {switchedConfig.QuotedBinaryCommandLine}.",
                 onStatePersistedObserver);
 
-            // State 6: HealthChecked (previous version MUST remain intact on disk here!)
-            HealthCheckOutcome healthOutcome = healthCheck(switchedConfig);
+            // State 6: HealthChecked (verify live SCM process identity + caller health callback; previous version remains intact)
+            HealthCheckOutcome liveIdentityCheck = VerifyLiveSwitchedProcess(targetVersionDir, preStopLiveStatus);
+            HealthCheckOutcome healthOutcome = liveIdentityCheck.Healthy
+                ? healthCheck(switchedConfig)
+                : liveIdentityCheck;
             if (!healthOutcome.Healthy)
             {
                 return PerformAutomaticRollback(
-                    record,
+                    ref record,
                     history,
                     previousRelease,
                     targetVersionDir,
@@ -261,23 +352,18 @@ public sealed class InstallTransactionManager
                     onStatePersistedObserver);
             }
 
-            record = PersistTransition(record, history, InstallTransactionState.HealthChecked,
+            PersistTransition(ref record, history, InstallTransactionState.HealthChecked,
                 $"HealthCheck passed: {healthOutcome.Detail}",
                 onStatePersistedObserver);
 
-            // State 7: Committed (durably update current release + Add/Remove Programs first, then persist Committed)
-            CurrentReleaseRecord newCurrentRelease = new(
-                PackageId: manifest.PackageId,
-                Version: manifest.Version,
-                MonotonicVersion: manifest.MonotonicVersion,
-                VersionDirectory: targetVersionDir,
-                CommittedAtUtc: UtcNowIso(),
-                Files: manifest.Files,
-                EnableEtwFps: effectiveEnableEtwFps,
-                AccountMode: effectiveAccountMode);
-            WriteAtomicJson(CurrentReleasePath, newCurrentRelease, InstallJsonContext.Default.CurrentReleaseRecord);
+            // State 7: Committed (backup previous installer first, update installer & ARP, atomically update CurrentRelease, then persist Committed)
+            installerBackupPath = BackupExistingPersistedInstallerIfPresent(persistedInstallerPath);
+            if (!string.IsNullOrEmpty(installerBackupPath))
+            {
+                record = record with { PreviousInstallerBackupPath = installerBackupPath };
+                WriteAtomicJson(TransactionJournalPath, record, InstallJsonContext.Default.InstallTransactionRecord);
+            }
 
-            string persistedInstallerPath = Path.Combine(InstallRoot, PersistedInstallerFileName);
             string uninstallInstallerPath = PersistInstallerBinaryIfApplicable(persistedInstallerPath);
 
             AddRemoveProgramsEntry arpEntry = ScmServiceRegistrationHelper.BuildAddRemoveProgramsEntry(
@@ -286,17 +372,46 @@ public sealed class InstallTransactionManager
                 uninstallInstallerPath);
             _uninstallStore.WriteEntry(arpEntry);
 
-            record = PersistTransition(record, history, InstallTransactionState.Committed,
-                $"Committed version {manifest.Version} (monotonic={manifest.MonotonicVersion}).",
-                onStatePersistedObserver);
+            CurrentReleaseRecord newCurrentRelease = new(
+                PackageId: manifest.PackageId,
+                Version: manifest.Version,
+                MonotonicVersion: manifest.MonotonicVersion,
+                VersionDirectory: targetVersionDir,
+                CommittedAtUtc: UtcNowIso(),
+                Files: manifest.Files,
+                EnableEtwFps: effectiveEnableEtwFps,
+                AccountMode: effectiveAccountMode,
+                RollbackPolicy: manifest.RollbackPolicy);
+            WriteAtomicJson(CurrentReleasePath, newCurrentRelease, InstallJsonContext.Default.CurrentReleaseRecord);
 
-            // Post-commit cleanup ONLY: delete superseded previous version directory AFTER Committed is persisted
-            if (previousRelease is not null &&
-                !string.Equals(previousRelease.VersionDirectory, targetVersionDir, StringComparison.OrdinalIgnoreCase) &&
-                Directory.Exists(previousRelease.VersionDirectory))
+            PersistTransition(
+                ref record,
+                history,
+                InstallTransactionState.Committed,
+                $"Committed version {manifest.Version} (monotonic={manifest.MonotonicVersion}).",
+                observer: null);
+            committedPersisted = true;
+
+            if (onStatePersistedObserver is not null)
             {
-                Directory.Delete(previousRelease.VersionDirectory, recursive: true);
+                try { onStatePersistedObserver(InstallTransactionState.Committed); } catch { }
             }
+
+            // Post-commit best-effort cleanup: failures after Committed NEVER rollback or downgrade Committed state.
+            try
+            {
+                if (previousRelease is not null &&
+                    !ArePathsEqual(previousRelease.VersionDirectory, targetVersionDir) &&
+                    Directory.Exists(previousRelease.VersionDirectory))
+                {
+                    Directory.Delete(previousRelease.VersionDirectory, recursive: true);
+                }
+            }
+            catch
+            {
+            }
+
+            TryDeleteFileBestEffort(installerBackupPath);
 
             return new InstallExecutionResult(
                 Succeeded: true,
@@ -308,62 +423,163 @@ public sealed class InstallTransactionManager
         catch (SecurityRejectionException ex)
         {
             ReleaseLockedStreams(lockedFiles);
-            TryDeleteDirectory(stagingDir);
-            return new InstallExecutionResult(
-                Succeeded: false,
-                RolledBack: false,
-                ErrorCode: ex.ErrorCode,
-                ErrorDetail: ex.Message,
-                TransactionRecord: record.CurrentState == InstallTransactionState.Pending ? null : record);
+            return HandleTransactionFailure(
+                ref record,
+                history,
+                previousRelease,
+                targetVersionDir,
+                stagingDir,
+                committedPersisted,
+                failureCode: ex.ErrorCode,
+                detail: ex.Message,
+                rolledBackErrorCode: ex.ErrorCode,
+                noRollbackTargetErrorCode: ex.ErrorCode,
+                observer: onStatePersistedObserver);
         }
         catch (Exception ex)
         {
             ReleaseLockedStreams(lockedFiles);
-            if (record.CurrentState is InstallTransactionState.Installed
-                or InstallTransactionState.ServiceStopped
-                or InstallTransactionState.ServiceConfigurationSwitched
-                or InstallTransactionState.HealthChecked)
-            {
-                return PerformAutomaticRollback(
-                    record,
-                    history,
-                    previousRelease,
-                    targetVersionDir,
-                    stagingDir,
-                    ex.Message,
-                    onStatePersistedObserver,
-                    failureCode: "INSTALL_TRANSACTION_EXCEPTION",
-                    rolledBackErrorCode: "INSTALL_FAILED_ROLLED_BACK",
-                    noRollbackTargetErrorCode: "INSTALL_FAILED_NO_ROLLBACK_TARGET");
-            }
-
-            TryDeleteDirectory(stagingDir);
-            if (record.CurrentState != InstallTransactionState.Pending)
-            {
-                record = record with
-                {
-                    FailureCode = "INSTALL_TRANSACTION_EXCEPTION",
-                    FailureDetail = ex.Message
-                };
-                record = PersistTransition(
-                    record,
-                    history,
-                    InstallTransactionState.Failed,
-                    $"Transaction aborted due to unexpected error: {ex.Message}",
-                    onStatePersistedObserver);
-            }
-
-            return new InstallExecutionResult(
-                Succeeded: false,
-                RolledBack: false,
-                ErrorCode: "INSTALL_TRANSACTION_EXCEPTION",
-                ErrorDetail: ex.Message,
-                TransactionRecord: record.CurrentState == InstallTransactionState.Pending ? null : record);
+            return HandleTransactionFailure(
+                ref record,
+                history,
+                previousRelease,
+                targetVersionDir,
+                stagingDir,
+                committedPersisted,
+                failureCode: "INSTALL_UNEXPECTED_ERROR",
+                detail: ex.Message,
+                rolledBackErrorCode: "INSTALL_FAILED_ROLLED_BACK",
+                noRollbackTargetErrorCode: "INSTALL_FAILED_NO_ROLLBACK_TARGET",
+                observer: onStatePersistedObserver);
         }
         finally
         {
             ReleaseLockedStreams(lockedFiles);
         }
+    }
+
+    private InstallExecutionResult HandleTransactionFailure(
+        ref InstallTransactionRecord record,
+        List<TransactionStateTransition> history,
+        CurrentReleaseRecord? previousRelease,
+        string targetVersionDir,
+        string stagingDir,
+        bool committedPersisted,
+        string failureCode,
+        string detail,
+        string rolledBackErrorCode,
+        string noRollbackTargetErrorCode,
+        Action<InstallTransactionState>? observer)
+    {
+        if (committedPersisted || record.CurrentState == InstallTransactionState.Committed)
+        {
+            return new InstallExecutionResult(
+                Succeeded: true,
+                RolledBack: false,
+                ErrorCode: null,
+                ErrorDetail: null,
+                TransactionRecord: record);
+        }
+
+        // Reconcile latest durable journal state on disk in case an observer threw after journal persistence.
+        InstallTransactionRecord? diskRecord = null;
+        try { diskRecord = ReadTransactionJournal(); } catch { }
+        if (diskRecord is not null && string.Equals(diskRecord.TransactionId, record.TransactionId, StringComparison.Ordinal))
+        {
+            record = diskRecord;
+            history.Clear();
+            history.AddRange(diskRecord.TransitionHistory);
+            if (record.CurrentState == InstallTransactionState.Committed)
+            {
+                return new InstallExecutionResult(
+                    Succeeded: true,
+                    RolledBack: false,
+                    ErrorCode: null,
+                    ErrorDetail: null,
+                    TransactionRecord: record);
+            }
+        }
+
+        if (record.CurrentState is InstallTransactionState.Installed
+            or InstallTransactionState.ServiceStopped
+            or InstallTransactionState.ServiceConfigurationSwitched
+            or InstallTransactionState.HealthChecked)
+        {
+            return PerformAutomaticRollback(
+                ref record,
+                history,
+                previousRelease,
+                targetVersionDir,
+                stagingDir,
+                detail,
+                observer,
+                failureCode: failureCode,
+                rolledBackErrorCode: rolledBackErrorCode,
+                noRollbackTargetErrorCode: noRollbackTargetErrorCode);
+        }
+
+        TryDeleteDirectoryBestEffort(stagingDir);
+        if (record.CandidateDirectoryOwnedByTx &&
+            !string.IsNullOrWhiteSpace(targetVersionDir) &&
+            (previousRelease is null || !ArePathsEqual(targetVersionDir, previousRelease.VersionDirectory)))
+        {
+            TryDeleteDirectoryBestEffort(targetVersionDir);
+        }
+
+        if (record.CurrentState != InstallTransactionState.Pending)
+        {
+            record = record with
+            {
+                FailureCode = failureCode,
+                FailureDetail = detail
+            };
+            PersistTransition(
+                ref record,
+                history,
+                InstallTransactionState.Failed,
+                $"Transaction aborted ({failureCode}): {detail}",
+                observer,
+                swallowObserverException: true);
+        }
+
+        return new InstallExecutionResult(
+            Succeeded: false,
+            RolledBack: false,
+            ErrorCode: failureCode,
+            ErrorDetail: detail,
+            TransactionRecord: record.CurrentState == InstallTransactionState.Pending ? null : record);
+    }
+
+    public HealthCheckOutcome VerifyLiveServiceHealth(ServiceRegistrationRecord registered)
+    {
+        LiveServiceStatus live = _serviceAdapter.QueryLiveServiceStatus(registered.ServiceName);
+        if (!live.Exists || !string.Equals(live.RuntimeState, "Running", StringComparison.OrdinalIgnoreCase))
+        {
+            return new HealthCheckOutcome(false, $"Service '{registered.ServiceName}' live state is '{live.RuntimeState}'.");
+        }
+
+        if (live.ProcessId == 0)
+        {
+            return new HealthCheckOutcome(false, $"Service '{registered.ServiceName}' reported Running with PID 0.");
+        }
+
+        string? expectedExe = FileBackedServiceAdapter.ExtractQuotedExecutablePath(registered.QuotedBinaryCommandLine);
+        if (!string.IsNullOrWhiteSpace(expectedExe))
+        {
+            if (!string.IsNullOrWhiteSpace(live.BinaryCommandLine) &&
+                !live.BinaryCommandLine.Contains(expectedExe, StringComparison.OrdinalIgnoreCase))
+            {
+                return new HealthCheckOutcome(false, $"SCM binary command line '{live.BinaryCommandLine}' does not match '{expectedExe}'.");
+            }
+
+            if (!string.IsNullOrWhiteSpace(live.ProcessImagePath) &&
+                !ArePathsEqual(live.ProcessImagePath, expectedExe))
+            {
+                return new HealthCheckOutcome(false, $"Running process image '{live.ProcessImagePath}' does not match '{expectedExe}'.");
+            }
+        }
+
+        return new HealthCheckOutcome(true, $"Service running (pid={live.ProcessId}).");
     }
 
     /// <summary>
@@ -372,6 +588,14 @@ public sealed class InstallTransactionManager
     /// </summary>
     public InstallExecutionResult RecoverInterruptedTransaction()
     {
+        using IDisposable txLock = AcquireTransactionLock();
+        return RecoverInterruptedTransactionLocked();
+    }
+
+    private InstallExecutionResult RecoverInterruptedTransactionLocked()
+    {
+        EnsureWorkingDirectories();
+
         InstallTransactionRecord? journal = ReadTransactionJournal();
         if (journal is null ||
             journal.CurrentState is InstallTransactionState.Committed or InstallTransactionState.RolledBack or InstallTransactionState.Failed)
@@ -385,17 +609,89 @@ public sealed class InstallTransactionManager
         }
 
         List<TransactionStateTransition> history = journal.TransitionHistory.ToList();
-        CurrentReleaseRecord? previousRelease = ReadCurrentRelease();
-        string stagingDir = Path.Combine(StagingRoot, journal.TransactionId);
+        CurrentReleaseRecord? previousRelease;
+        if (journal.HasCapturedPreviousReleaseSnapshot)
+        {
+            previousRelease = journal.WasFirstInstall ? null : journal.PreviousReleaseSnapshot;
+        }
+        else
+        {
+            CurrentReleaseRecord? diskCurrent = ReadCurrentRelease();
+            bool diskIsCandidate = diskCurrent is not null &&
+                                   string.Equals(diskCurrent.Version, journal.TargetVersion, StringComparison.OrdinalIgnoreCase) &&
+                                   diskCurrent.MonotonicVersion == journal.TargetMonotonicVersion;
+            previousRelease = diskIsCandidate ? null : diskCurrent;
+        }
+
+        string stagingDir = !string.IsNullOrWhiteSpace(journal.StagingDirectory)
+            ? journal.StagingDirectory
+            : Path.Combine(StagingRoot, journal.TransactionId);
+        string candidateDir = journal.TargetVersionDirectory ?? string.Empty;
+
+        // Pre-SCM states never modified the live service: clean ONLY transaction-owned files idempotently.
+        if (journal.CurrentState is InstallTransactionState.Pending
+            or InstallTransactionState.Verified
+            or InstallTransactionState.Staged
+            or InstallTransactionState.Installed)
+        {
+            bool stagingRemoved = TryDeleteDirectoryChecked(stagingDir);
+            bool candidateRemoved = true;
+            if ((journal.CandidateDirectoryOwnedByTx || journal.CandidateDirectoryPromoted) &&
+                !string.IsNullOrWhiteSpace(candidateDir) &&
+                (previousRelease is null || !ArePathsEqual(candidateDir, previousRelease.VersionDirectory)))
+            {
+                candidateRemoved = TryDeleteDirectoryChecked(candidateDir);
+            }
+
+            if (!stagingRemoved || !candidateRemoved)
+            {
+                string blockedDetail = $"Interrupted {journal.CurrentState} cleanup incomplete; retry recovery.";
+                journal = journal with
+                {
+                    FailureCode = "RECOVERY_CLEANUP_INCOMPLETE",
+                    FailureDetail = blockedDetail
+                };
+                WriteAtomicJson(TransactionJournalPath, journal, InstallJsonContext.Default.InstallTransactionRecord);
+                return new InstallExecutionResult(
+                    Succeeded: false,
+                    RolledBack: false,
+                    ErrorCode: "RECOVERY_CLEANUP_INCOMPLETE",
+                    ErrorDetail: blockedDetail,
+                    TransactionRecord: journal);
+            }
+
+            journal = journal with
+            {
+                FailureCode = "INTERRUPTED_TRANSACTION_CLEANED",
+                FailureDetail = $"Cleaned interrupted {journal.CurrentState} transaction without touching active service."
+            };
+            PersistTransition(
+                ref journal,
+                history,
+                InstallTransactionState.Failed,
+                journal.FailureDetail,
+                observer: null,
+                swallowObserverException: true);
+
+            return new InstallExecutionResult(
+                Succeeded: false,
+                RolledBack: false,
+                ErrorCode: "INTERRUPTED_TRANSACTION_CLEANED",
+                ErrorDetail: journal.FailureDetail,
+                TransactionRecord: journal);
+        }
 
         return PerformAutomaticRollback(
-            journal,
+            ref journal,
             history,
             previousRelease,
-            journal.TargetVersionDirectory ?? string.Empty,
+            candidateDir,
             stagingDir,
             $"Recovered interrupted transaction from state {journal.CurrentState}.",
-            observer: null);
+            observer: null,
+            failureCode: journal.FailureCode ?? "INTERRUPTED_TRANSACTION_RECOVERY",
+            rolledBackErrorCode: "INTERRUPTED_TRANSACTION_ROLLED_BACK",
+            noRollbackTargetErrorCode: "INTERRUPTED_TRANSACTION_NO_ROLLBACK_TARGET");
     }
 
     /// <summary>
@@ -404,6 +700,7 @@ public sealed class InstallTransactionManager
     /// </summary>
     public LifecycleActionResult DisableSensorHost()
     {
+        using IDisposable txLock = AcquireTransactionLock();
         bool pawnIoPresent = _pawnIoChecker.IsPawnIoPresent();
         _serviceAdapter.DisableService(ScmServiceRegistrationHelper.DefaultServiceName);
 
@@ -422,6 +719,7 @@ public sealed class InstallTransactionManager
     /// </summary>
     public LifecycleActionResult ReenableSensorHost()
     {
+        using IDisposable txLock = AcquireTransactionLock();
         CurrentReleaseRecord? current = ReadCurrentRelease();
         if (current is null || !Directory.Exists(current.VersionDirectory))
         {
@@ -468,47 +766,89 @@ public sealed class InstallTransactionManager
     /// </summary>
     public LifecycleActionResult UninstallSensorHost()
     {
-        bool pawnIoPresent = _pawnIoChecker.IsPawnIoPresent();
-
-        _serviceAdapter.DeleteService(ScmServiceRegistrationHelper.DefaultServiceName);
-        _uninstallStore.DeleteEntry(ScmServiceRegistrationHelper.DefaultUninstallKeyName);
-
-        if (File.Exists(CurrentReleasePath))
+        bool pawnIoPresent;
+        IDisposable? txLock = AcquireTransactionLock();
+        try
         {
-            File.Delete(CurrentReleasePath);
-        }
-        if (File.Exists(TransactionJournalPath))
-        {
-            File.Delete(TransactionJournalPath);
-        }
+            pawnIoPresent = _pawnIoChecker.IsPawnIoPresent();
 
-        TryDeleteDirectory(StagingRoot);
-        TryDeleteDirectory(VersionsRoot);
-        TryDeleteDirectory(StateRoot);
+            _serviceAdapter.DeleteService(ScmServiceRegistrationHelper.DefaultServiceName);
+            _uninstallStore.DeleteEntry(ScmServiceRegistrationHelper.DefaultUninstallKeyName);
 
-        string persistedInstallerPath = Path.Combine(InstallRoot, PersistedInstallerFileName);
-        string? selfFullPath = string.IsNullOrWhiteSpace(_currentProcessPath)
-            ? null
-            : Path.GetFullPath(_currentProcessPath);
-
-        if (IsPathInsideDirectory(selfFullPath, InstallRoot))
-        {
-            if (File.Exists(persistedInstallerPath) &&
-                !string.Equals(selfFullPath, Path.GetFullPath(persistedInstallerPath), StringComparison.OrdinalIgnoreCase))
+            if (File.Exists(CurrentReleasePath))
             {
-                try { File.Delete(persistedInstallerPath); } catch { }
+                File.Delete(CurrentReleasePath);
+            }
+            if (File.Exists(TransactionJournalPath))
+            {
+                File.Delete(TransactionJournalPath);
             }
 
-            _ = _scheduleDeleteOnReboot(selfFullPath!);
-            _ = _scheduleDeleteOnReboot(InstallRoot);
-        }
-        else
-        {
-            if (File.Exists(persistedInstallerPath))
+            TryDeleteDirectory(StagingRoot);
+            TryDeleteDirectory(VersionsRoot);
+
+            if (Directory.Exists(StateRoot))
+            {
+                foreach (string stateFile in Directory.EnumerateFiles(StateRoot))
+                {
+                    if (string.Equals(Path.GetFileName(stateFile), TransactionLockFileName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+
+                    TryDeleteFileBestEffort(stateFile);
+                }
+
+                foreach (string stateSubDir in Directory.EnumerateDirectories(StateRoot))
+                {
+                    TryDeleteDirectoryBestEffort(stateSubDir);
+                }
+            }
+
+            string persistedInstallerPath = Path.Combine(InstallRoot, PersistedInstallerFileName);
+            TryDeleteFileBestEffort(persistedInstallerPath + ".rollback.bak");
+            if (Directory.Exists(InstallRoot))
+            {
+                foreach (string leftover in Directory.EnumerateFiles(InstallRoot, "*.tmp.*"))
+                {
+                    TryDeleteFileBestEffort(leftover);
+                }
+                foreach (string bak in Directory.EnumerateFiles(InstallRoot, "*.rollback.bak"))
+                {
+                    TryDeleteFileBestEffort(bak);
+                }
+            }
+
+            string? selfFullPath = string.IsNullOrWhiteSpace(_currentProcessPath)
+                ? null
+                : Path.GetFullPath(_currentProcessPath);
+
+            if (IsPathInsideDirectory(selfFullPath, InstallRoot))
+            {
+                if (File.Exists(persistedInstallerPath) &&
+                    !string.Equals(selfFullPath, Path.GetFullPath(persistedInstallerPath), StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(persistedInstallerPath); } catch { }
+                }
+
+                _ = _scheduleDeleteOnReboot(selfFullPath!);
+                _ = _scheduleDeleteOnReboot(InstallRoot);
+            }
+            else if (File.Exists(persistedInstallerPath))
             {
                 File.Delete(persistedInstallerPath);
             }
+        }
+        finally
+        {
+            txLock?.Dispose();
+            txLock = null;
+        }
 
+        // Release tx.lock first so StateRoot (and empty InstallRoot) can be cleanly deleted right now.
+        TryDeleteDirectory(StateRoot);
+        if (!IsPathInsideDirectory(string.IsNullOrWhiteSpace(_currentProcessPath) ? null : Path.GetFullPath(_currentProcessPath), InstallRoot))
+        {
             TryDeleteDirectoryIfEmpty(InstallRoot);
         }
 
@@ -524,8 +864,96 @@ public sealed class InstallTransactionManager
             Detail: detail);
     }
 
+    private HealthCheckOutcome VerifyLiveSwitchedProcess(string targetVersionDir, LiveServiceStatus preStopStatus)
+    {
+        LiveServiceStatus live = _serviceAdapter.QueryLiveServiceStatus(ScmServiceRegistrationHelper.DefaultServiceName);
+        if (!live.Exists || !string.Equals(live.RuntimeState, "Running", StringComparison.OrdinalIgnoreCase))
+        {
+            return new HealthCheckOutcome(false, $"Live service state after switch is '{live.RuntimeState}'.");
+        }
+
+        if (live.ProcessId == 0)
+        {
+            return new HealthCheckOutcome(false, "Live service reported Running with PID 0.");
+        }
+
+        if (preStopStatus.Exists &&
+            string.Equals(preStopStatus.RuntimeState, "Running", StringComparison.OrdinalIgnoreCase) &&
+            preStopStatus.ProcessId != 0 &&
+            live.ProcessId == preStopStatus.ProcessId)
+        {
+            return new HealthCheckOutcome(
+                false,
+                $"Service PID remained unchanged ({live.ProcessId}); previous process instance is still running.");
+        }
+
+        string expectedExe = Path.Combine(Path.GetFullPath(targetVersionDir), "NeonCat.SensorHost.exe");
+        if (!string.IsNullOrWhiteSpace(live.BinaryCommandLine) &&
+            !live.BinaryCommandLine.Contains(expectedExe, StringComparison.OrdinalIgnoreCase))
+        {
+            return new HealthCheckOutcome(
+                false,
+                $"SCM binary command line '{live.BinaryCommandLine}' does not point to '{expectedExe}'.");
+        }
+
+        if (!string.IsNullOrWhiteSpace(live.ProcessImagePath) &&
+            !ArePathsEqual(live.ProcessImagePath, expectedExe))
+        {
+            return new HealthCheckOutcome(
+                false,
+                $"Running service process image '{live.ProcessImagePath}' does not match '{expectedExe}'.");
+        }
+
+        return new HealthCheckOutcome(true, $"Verified live service PID {live.ProcessId}.");
+    }
+
+    private InstallExecutionResult HandlePreSwitchStopFailure(
+        ref InstallTransactionRecord record,
+        List<TransactionStateTransition> history,
+        CurrentReleaseRecord? previousRelease,
+        string candidateVersionDir,
+        string stagingDir,
+        string errorCode,
+        string failureDetail,
+        Action<InstallTransactionState>? observer)
+    {
+        record = record with
+        {
+            FailureCode = errorCode,
+            FailureDetail = failureDetail
+        };
+
+        // SCM configuration has not been altered yet; never issue a second StopService on the active service.
+        if (record.CandidateDirectoryOwnedByTx &&
+            !string.IsNullOrWhiteSpace(candidateVersionDir) &&
+            (previousRelease is null || !ArePathsEqual(candidateVersionDir, previousRelease.VersionDirectory)))
+        {
+            TryDeleteDirectoryBestEffort(candidateVersionDir);
+        }
+
+        TryDeleteDirectoryBestEffort(stagingDir);
+
+        InstallTransactionState terminalState = previousRelease is not null
+            ? InstallTransactionState.RolledBack
+            : InstallTransactionState.Failed;
+        PersistTransition(
+            ref record,
+            history,
+            terminalState,
+            $"Aborted before SCM switch because service stop failed ({failureDetail}); existing service preserved.",
+            observer,
+            swallowObserverException: true);
+
+        return new InstallExecutionResult(
+            Succeeded: false,
+            RolledBack: previousRelease is not null,
+            ErrorCode: errorCode,
+            ErrorDetail: failureDetail,
+            TransactionRecord: record);
+    }
+
     private InstallExecutionResult PerformAutomaticRollback(
-        InstallTransactionRecord record,
+        ref InstallTransactionRecord record,
         List<TransactionStateTransition> history,
         CurrentReleaseRecord? previousRelease,
         string failedVersionDir,
@@ -541,40 +969,78 @@ public sealed class InstallTransactionManager
             FailureCode = failureCode,
             FailureDetail = failureDetail
         };
-        record = PersistTransition(
-            record,
+        PersistTransition(
+            ref record,
             history,
             InstallTransactionState.RollingBack,
             $"Initiating automatic rollback ({failureDetail}).",
-            observer);
+            observer,
+            swallowObserverException: true);
 
         if (previousRelease is null || !Directory.Exists(previousRelease.VersionDirectory))
         {
-            // Clean up any newly registered service on failed first-time installation before deleting files.
-            try
+            bool genuineFirstInstall = record.HasCapturedPreviousReleaseSnapshot
+                ? record.WasFirstInstall
+                : (!record.HadPreExistingService && !record.HadPreExistingInstaller && !record.HadPreExistingArpEntry);
+
+            if (genuineFirstInstall || record.PreviousServiceRegistration is null)
             {
-                _serviceAdapter.StopService(ScmServiceRegistrationHelper.DefaultServiceName);
-            }
-            catch
-            {
+                try { _serviceAdapter.StopService(ScmServiceRegistrationHelper.DefaultServiceName); } catch { }
+                if (genuineFirstInstall)
+                {
+                    try { _serviceAdapter.DeleteService(ScmServiceRegistrationHelper.DefaultServiceName); } catch { }
+                }
             }
 
-            try
+            RestorePersistedInstallerBackupBestEffort(record.PreviousInstallerBackupPath);
+            if (genuineFirstInstall)
             {
-                _serviceAdapter.DeleteService(ScmServiceRegistrationHelper.DefaultServiceName);
-            }
-            catch
-            {
+                _uninstallStore.DeleteEntry(ScmServiceRegistrationHelper.DefaultUninstallKeyName);
+                TryDeleteFileBestEffort(CurrentReleasePath);
+                if (!record.HadPreExistingInstaller)
+                {
+                    TryDeleteFileBestEffort(Path.Combine(InstallRoot, PersistedInstallerFileName));
+                }
             }
 
-            TryDeleteDirectory(failedVersionDir);
-            TryDeleteDirectory(stagingDir);
-            record = PersistTransition(
-                record,
+            bool candidateClean = true;
+            if ((record.CandidateDirectoryOwnedByTx || !record.HasCapturedPreviousReleaseSnapshot) &&
+                !string.IsNullOrWhiteSpace(failedVersionDir))
+            {
+                candidateClean = TryDeleteDirectoryChecked(failedVersionDir);
+            }
+            bool stagingClean = TryDeleteDirectoryChecked(stagingDir);
+
+            if (!candidateClean || !stagingClean)
+            {
+                string incompleteDetail = $"{failureDetail}; cleanup incomplete on rollback failure.";
+                record = record with { FailureDetail = incompleteDetail };
+                try
+                {
+                    WriteAtomicJson(TransactionJournalPath, record, InstallJsonContext.Default.InstallTransactionRecord);
+                }
+                catch
+                {
+                }
+
+                return new InstallExecutionResult(
+                    Succeeded: false,
+                    RolledBack: false,
+                    ErrorCode: "ROLLBACK_INCOMPLETE",
+                    ErrorDetail: incompleteDetail,
+                    TransactionRecord: record);
+            }
+
+            string noTargetMsg = previousRelease is null
+                ? "No previous verified version available for rollback; cleaned up registered service and candidate files."
+                : "Previous verified version directory missing; preserved pre-existing state without destructive overwrite.";
+            PersistTransition(
+                ref record,
                 history,
                 InstallTransactionState.Failed,
-                "No previous verified version available for rollback; cleaned up registered service and candidate files.",
-                observer);
+                noTargetMsg,
+                observer,
+                swallowObserverException: true);
 
             return new InstallExecutionResult(
                 Succeeded: false,
@@ -584,39 +1050,82 @@ public sealed class InstallTransactionManager
                 TransactionRecord: record);
         }
 
-        VerifyDirectoryMatchesManifest(previousRelease.VersionDirectory, previousRelease.Files);
-
-        _serviceAdapter.StopService(ScmServiceRegistrationHelper.DefaultServiceName);
-        _serviceAdapter.RegisterOrSwitchService(
-            serviceName: ScmServiceRegistrationHelper.DefaultServiceName,
-            displayName: ScmServiceRegistrationHelper.DefaultDisplayName,
-            version: previousRelease.Version,
-            monotonicVersion: previousRelease.MonotonicVersion,
-            versionDirectory: previousRelease.VersionDirectory,
-            accountMode: previousRelease.AccountMode,
-            enableEtwFps: previousRelease.EnableEtwFps);
-
-        // Clean up failed candidate and staging ONLY AFTER previous service configuration is restored
-        if (!string.IsNullOrWhiteSpace(failedVersionDir) &&
-            !string.Equals(failedVersionDir, previousRelease.VersionDirectory, StringComparison.OrdinalIgnoreCase))
+        try
         {
-            TryDeleteDirectory(failedVersionDir);
+            VerifyDirectoryMatchesManifest(previousRelease.VersionDirectory, previousRelease.Files);
+
+            _serviceAdapter.StopService(ScmServiceRegistrationHelper.DefaultServiceName);
+            _serviceAdapter.RegisterOrSwitchService(
+                serviceName: ScmServiceRegistrationHelper.DefaultServiceName,
+                displayName: ScmServiceRegistrationHelper.DefaultDisplayName,
+                version: previousRelease.Version,
+                monotonicVersion: previousRelease.MonotonicVersion,
+                versionDirectory: previousRelease.VersionDirectory,
+                accountMode: previousRelease.AccountMode,
+                enableEtwFps: previousRelease.EnableEtwFps);
+
+            RestorePersistedInstallerBackupBestEffort(record.PreviousInstallerBackupPath);
+
+            // Restore CurrentRelease and Add/Remove Programs metadata to the verified previous release
+            WriteAtomicJson(CurrentReleasePath, previousRelease, InstallJsonContext.Default.CurrentReleaseRecord);
+            string persistedInstaller = Path.Combine(InstallRoot, PersistedInstallerFileName);
+            string restoreUninstallExe = File.Exists(persistedInstaller) ? persistedInstaller : _installerExecutablePath;
+            AddRemoveProgramsEntry restoredArp = ScmServiceRegistrationHelper.BuildAddRemoveProgramsEntry(
+                InstallRoot,
+                previousRelease.Version,
+                restoreUninstallExe);
+            _uninstallStore.WriteEntry(restoredArp);
+
+            // Clean up failed candidate and staging ONLY AFTER previous service configuration is restored
+            bool candidateClean = true;
+            if ((record.CandidateDirectoryOwnedByTx || !record.HasCapturedPreviousReleaseSnapshot) &&
+                !string.IsNullOrWhiteSpace(failedVersionDir) &&
+                !ArePathsEqual(failedVersionDir, previousRelease.VersionDirectory))
+            {
+                candidateClean = TryDeleteDirectoryChecked(failedVersionDir);
+            }
+            bool stagingClean = TryDeleteDirectoryChecked(stagingDir);
+
+            if (!candidateClean || !stagingClean)
+            {
+                throw new IOException("Failed to remove failed candidate or staging directory after restoring previous release.");
+            }
+
+            PersistTransition(
+                ref record,
+                history,
+                InstallTransactionState.RolledBack,
+                $"Restored verified version {previousRelease.Version} (monotonic={previousRelease.MonotonicVersion}) at '{previousRelease.VersionDirectory}'.",
+                observer,
+                swallowObserverException: true);
+
+            return new InstallExecutionResult(
+                Succeeded: false,
+                RolledBack: true,
+                ErrorCode: rolledBackErrorCode,
+                ErrorDetail: failureDetail,
+                TransactionRecord: record);
         }
-        TryDeleteDirectory(stagingDir);
+        catch (Exception rollbackEx)
+        {
+            // Keep journal in recoverable RollingBack state so --recover can retry without losing original failure context.
+            string combinedDetail = $"{failureDetail}; rollback error: {rollbackEx.Message}";
+            record = record with { FailureDetail = combinedDetail };
+            try
+            {
+                WriteAtomicJson(TransactionJournalPath, record, InstallJsonContext.Default.InstallTransactionRecord);
+            }
+            catch
+            {
+            }
 
-        record = PersistTransition(
-            record,
-            history,
-            InstallTransactionState.RolledBack,
-            $"Restored verified version {previousRelease.Version} (monotonic={previousRelease.MonotonicVersion}) at '{previousRelease.VersionDirectory}'.",
-            observer);
-
-        return new InstallExecutionResult(
-            Succeeded: false,
-            RolledBack: true,
-            ErrorCode: rolledBackErrorCode,
-            ErrorDetail: failureDetail,
-            TransactionRecord: record);
+            return new InstallExecutionResult(
+                Succeeded: false,
+                RolledBack: false,
+                ErrorCode: "ROLLBACK_INCOMPLETE",
+                ErrorDetail: combinedDetail,
+                TransactionRecord: record);
+        }
     }
 
     private static void VerifyDirectoryMatchesManifest(string directory, IReadOnlyList<ManifestFileEntry> files)
@@ -664,12 +1173,67 @@ public sealed class InstallTransactionManager
         }
     }
 
-    private InstallTransactionRecord PersistTransition(
-        InstallTransactionRecord record,
+    private const string TransactionLockFileName = "tx.lock";
+
+    private IDisposable AcquireTransactionLock()
+    {
+        Directory.CreateDirectory(StateRoot);
+        string lockPath = Path.Combine(StateRoot, TransactionLockFileName);
+        long deadlineMs = Environment.TickCount64 + 15_000;
+
+        while (true)
+        {
+            try
+            {
+                FileStream lockStream = new(
+                    lockPath,
+                    FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite,
+                    FileShare.None,
+                    bufferSize: 1,
+                    FileOptions.DeleteOnClose);
+                return new FileTransactionLockGuard(lockStream);
+            }
+            catch (IOException) when (Environment.TickCount64 < deadlineMs)
+            {
+                Thread.Sleep(25);
+            }
+            catch (UnauthorizedAccessException) when (Environment.TickCount64 < deadlineMs)
+            {
+                Thread.Sleep(25);
+            }
+        }
+    }
+
+    private sealed class FileTransactionLockGuard(FileStream lockStream) : IDisposable
+    {
+        private FileStream? _lockStream = lockStream;
+
+        public void Dispose()
+        {
+            FileStream? fs = Interlocked.Exchange(ref _lockStream, null);
+            if (fs is null)
+            {
+                return;
+            }
+
+            try
+            {
+                fs.Dispose();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void PersistTransition(
+        ref InstallTransactionRecord record,
         List<TransactionStateTransition> history,
         InstallTransactionState nextState,
         string detail,
-        Action<InstallTransactionState>? observer)
+        Action<InstallTransactionState>? observer,
+        bool swallowObserverException = false)
     {
         history.Add(new TransactionStateTransition(nextState, UtcNowIso(), detail));
         InstallTransactionRecord updated = record with
@@ -678,8 +1242,37 @@ public sealed class InstallTransactionManager
             TransitionHistory = history.ToArray()
         };
         WriteAtomicJson(TransactionJournalPath, updated, InstallJsonContext.Default.InstallTransactionRecord);
-        observer?.Invoke(nextState);
-        return updated;
+        record = updated;
+
+        if (observer is not null)
+        {
+            if (swallowObserverException)
+            {
+                try { observer(nextState); } catch { }
+            }
+            else
+            {
+                observer(nextState);
+            }
+        }
+    }
+
+    private static bool TryDeleteDirectoryChecked(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !Directory.Exists(path))
+        {
+            return true;
+        }
+
+        try
+        {
+            Directory.Delete(path, recursive: true);
+            return !Directory.Exists(path);
+        }
+        catch
+        {
+            return false;
+        }
     }
 
     private static void WriteAtomicJson<T>(
@@ -786,6 +1379,81 @@ public sealed class InstallTransactionManager
                 !Directory.EnumerateFileSystemEntries(path).Any())
             {
                 Directory.Delete(path, recursive: false);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static string? BackupExistingPersistedInstallerIfPresent(string persistedInstallerPath)
+    {
+        string dstFull = Path.GetFullPath(persistedInstallerPath);
+        if (!File.Exists(dstFull))
+        {
+            return null;
+        }
+
+        string backupPath = dstFull + ".rollback.bak";
+        File.Copy(dstFull, backupPath, overwrite: true);
+        return backupPath;
+    }
+
+    private void RestorePersistedInstallerBackupBestEffort(string? backupPath)
+    {
+        if (string.IsNullOrWhiteSpace(backupPath) || !File.Exists(backupPath))
+        {
+            return;
+        }
+
+        try
+        {
+            string dstFull = Path.Combine(InstallRoot, PersistedInstallerFileName);
+            File.Move(backupPath, dstFull, overwrite: true);
+        }
+        catch
+        {
+        }
+    }
+
+    private static bool ArePathsEqual(string? left, string? right)
+    {
+        if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
+        {
+            return false;
+        }
+
+        string normLeft = Path.TrimEndingDirectorySeparator(Path.GetFullPath(left));
+        string normRight = Path.TrimEndingDirectorySeparator(Path.GetFullPath(right));
+        return string.Equals(normLeft, normRight, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static void TryDeleteFileBestEffort(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return;
+        }
+
+        try
+        {
+            if (File.Exists(path))
+            {
+                File.Delete(path);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private static void TryDeleteDirectoryBestEffort(string path)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(path) && Directory.Exists(path))
+            {
+                Directory.Delete(path, recursive: true);
             }
         }
         catch

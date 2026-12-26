@@ -4,14 +4,15 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
     <AssemblyName>NeonCat.SensorHost.Installer</AssemblyName>
     <RootNamespace>NeonCat.SensorHost.Installer</RootNamespace>
     <Description>ECDSA P-256 signed, TOCTOU-hardened transactional installer and service manager for NeonCat.SensorHost.</Description>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="NeonCat.Contracts" Version="[0.4.0]" />
-    <PackageReference Include="NeonCat.Protocol" Version="[0.4.0]" />
+    <PackageReference Include="NeonCat.Contracts" Version="[0.6.1]" />
+    <PackageReference Include="NeonCat.Protocol" Version="[0.6.1]" />
   </ItemGroup>
 
   <ItemGroup>

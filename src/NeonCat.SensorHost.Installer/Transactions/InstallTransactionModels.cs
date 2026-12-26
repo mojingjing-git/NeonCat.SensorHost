@@ -59,6 +59,13 @@ public sealed record TransactionStateTransition(
     string TimestampUtc,
     string Detail);
 
+public sealed record LiveServiceStatus(
+    bool Exists,
+    string RuntimeState,
+    uint ProcessId,
+    string? BinaryCommandLine,
+    string? ProcessImagePath);
+
 public sealed record InstallTransactionRecord(
     string TransactionId,
     string PackageId,
@@ -71,7 +78,20 @@ public sealed record InstallTransactionRecord(
     InstallTransactionState CurrentState,
     string? FailureCode,
     string? FailureDetail,
-    IReadOnlyList<TransactionStateTransition> TransitionHistory);
+    IReadOnlyList<TransactionStateTransition> TransitionHistory)
+{
+    public bool HasCapturedPreviousReleaseSnapshot { get; init; }
+    public bool WasFirstInstall { get; init; }
+    public string? StagingDirectory { get; init; }
+    public bool CandidateDirectoryOwnedByTx { get; init; }
+    public bool CandidateDirectoryPromoted { get; init; }
+    public bool HadPreExistingInstaller { get; init; }
+    public bool HadPreExistingArpEntry { get; init; }
+    public bool HadPreExistingService { get; init; }
+    public CurrentReleaseRecord? PreviousReleaseSnapshot { get; init; }
+    public ServiceRegistrationRecord? PreviousServiceRegistration { get; init; }
+    public string? PreviousInstallerBackupPath { get; init; }
+}
 
 public sealed record CurrentReleaseRecord(
     string PackageId,
@@ -81,7 +101,8 @@ public sealed record CurrentReleaseRecord(
     string CommittedAtUtc,
     IReadOnlyList<ManifestFileEntry> Files,
     bool EnableEtwFps = false,
-    ServiceAccountMode AccountMode = ServiceAccountMode.RestrictedLocalService);
+    ServiceAccountMode AccountMode = ServiceAccountMode.RestrictedLocalService,
+    RollbackPolicy? RollbackPolicy = null);
 
 public sealed record ServiceRegistrationRecord(
     string ServiceName,
@@ -122,6 +143,18 @@ public sealed record LifecycleActionResult(
     bool PawnIoPreserved,
     string Detail);
 
+public sealed record InstallerSelfTestCheck(
+    string Name,
+    bool Passed,
+    string Detail);
+
+public sealed record InstallerSelfTestReport(
+    bool OverallPass,
+    int PassedCount,
+    int FailedCount,
+    int TotalCount,
+    IReadOnlyList<InstallerSelfTestCheck> Checks);
+
 [JsonSourceGenerationOptions(
     PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     WriteIndented = true,
@@ -132,6 +165,8 @@ public sealed record LifecycleActionResult(
 [JsonSerializable(typeof(CurrentReleaseRecord))]
 [JsonSerializable(typeof(ServiceRegistrationRecord))]
 [JsonSerializable(typeof(AddRemoveProgramsEntry))]
+[JsonSerializable(typeof(InstallerSelfTestCheck))]
+[JsonSerializable(typeof(InstallerSelfTestReport))]
 public sealed partial class InstallJsonContext : JsonSerializerContext
 {
 }

@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 using NeonCat.SensorHost.Installer.Transactions;
 
 namespace NeonCat.SensorHost.Installer.Security;
@@ -50,9 +51,18 @@ public static class SignedManifestCrypto
     }
 
     public static (bool Valid, DeploymentManifest? Manifest, string? ErrorCode) VerifyEnvelope(
-        SignedManifestEnvelope envelope,
+        SignedManifestEnvelope? envelope,
         ReadOnlySpan<byte> pinnedPublicKeySpki)
     {
+        if (envelope is null ||
+            string.IsNullOrWhiteSpace(envelope.Algorithm) ||
+            string.IsNullOrWhiteSpace(envelope.KeyId) ||
+            string.IsNullOrWhiteSpace(envelope.PayloadBase64) ||
+            string.IsNullOrWhiteSpace(envelope.SignatureBase64))
+        {
+            return (false, null, "INVALID_ENVELOPE_FIELDS");
+        }
+
         if (!string.Equals(envelope.Algorithm, "ECDSA-P256-SHA256", StringComparison.Ordinal))
         {
             return (false, null, "UNSUPPORTED_SIGNATURE_ALGORITHM");
@@ -104,9 +114,29 @@ public static class SignedManifestCrypto
             return (false, null, "MALFORMED_MANIFEST_JSON");
         }
 
-        if (manifest is null || manifest.SchemaVersion != 1 || manifest.Files.Count == 0)
+        if (manifest is null ||
+            manifest.SchemaVersion != 1 ||
+            string.IsNullOrWhiteSpace(manifest.PackageId) ||
+            string.IsNullOrWhiteSpace(manifest.Version) ||
+            manifest.MonotonicVersion <= 0 ||
+            manifest.RollbackPolicy is null ||
+            manifest.Files is null ||
+            manifest.Files.Count == 0 ||
+            string.IsNullOrWhiteSpace(manifest.SignedAtUtc))
         {
             return (false, null, "INVALID_MANIFEST_SCHEMA");
+        }
+
+        foreach (ManifestFileEntry f in manifest.Files)
+        {
+            if (f is null ||
+                string.IsNullOrWhiteSpace(f.RelativePath) ||
+                f.SizeBytes < 0 ||
+                string.IsNullOrWhiteSpace(f.Sha256Hex) ||
+                f.Sha256Hex.Length != 64)
+            {
+                return (false, null, "INVALID_MANIFEST_SCHEMA");
+            }
         }
 
         return (true, manifest, null);
@@ -160,7 +190,7 @@ public static class SignedManifestCrypto
 
             string relPath = Path.GetRelativePath(fullSourceDir, fullFile).Replace('/', '\\');
             string validatedPath = HandleLockedFileAccess.ValidateAndCheckAncestorDirectories(fullSourceDir, relPath);
-            using Microsoft.Win32.SafeHandles.SafeFileHandle lockedHandle = HandleLockedFileAccess.OpenLockedSourceFile(validatedPath);
+            using Microsoft.Win32.SafeHandles.SafeFileHandle lockedHandle = HandleLockedFileAccess.OpenLockedSourceFile(validatedPath, fullSourceDir);
             using FileStream stream = new(lockedHandle, FileAccess.Read, bufferSize: 64 * 1024, isAsync: false);
             (long byteCount, byte[] digest) = HandleLockedFileAccess.HashLockedStreamFromStart(stream);
 
@@ -195,10 +225,142 @@ public static class SignedManifestCrypto
         return (envelope, manifest);
     }
 
+    internal static List<(ManifestFileEntry Entry, string FullSourcePath, FileStream LockedStream)> OpenAndVerifyLockedSourceInventory(
+        string sourceDirectory,
+        DeploymentManifest manifest,
+        string? manifestFilePath = null)
+    {
+        string fullSourceDir = Path.GetFullPath(sourceDirectory);
+        if (!Directory.Exists(fullSourceDir))
+        {
+            throw new SecurityRejectionException("SOURCE_DIRECTORY_NOT_FOUND", $"Source directory not found: '{fullSourceDir}'.");
+        }
+
+        string? normalizedExclude = null;
+        if (!string.IsNullOrWhiteSpace(manifestFilePath))
+        {
+            string fullManifest = Path.GetFullPath(manifestFilePath);
+            string rootPrefix = fullSourceDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            if (fullManifest.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+            {
+                normalizedExclude = fullManifest;
+            }
+        }
+
+        // 1. Traverse directory tree checking every directory BEFORE descending to reject reparse points
+        //    and detect any extra unsigned files present alongside signed payload files.
+        HashSet<string> expectedRelPaths = new(StringComparer.OrdinalIgnoreCase);
+        foreach (ManifestFileEntry entry in manifest.Files)
+        {
+            string normalizedRel = entry.RelativePath.Replace('/', '\\');
+            if (!expectedRelPaths.Add(normalizedRel))
+            {
+                throw new SecurityRejectionException("DUPLICATE_MANIFEST_ENTRY", $"Duplicate manifest entry '{entry.RelativePath}'.");
+            }
+        }
+
+        List<string> discoveredFiles = [];
+        CollectRegularFilesSafely(fullSourceDir, fullSourceDir, normalizedExclude, discoveredFiles);
+        foreach (string discoveredFull in discoveredFiles)
+        {
+            string rel = Path.GetRelativePath(fullSourceDir, discoveredFull).Replace('/', '\\');
+            if (!expectedRelPaths.Contains(rel))
+            {
+                throw new SecurityRejectionException(
+                    "EXTRA_UNSIGNED_FILE",
+                    $"Source directory contains unsigned file not present in manifest: '{rel}'.");
+            }
+        }
+
+        // 2. Open every declared manifest entry with FILE_SHARE_READ lock and verify exact size + SHA-256.
+        List<(ManifestFileEntry Entry, string FullSourcePath, FileStream LockedStream)> lockedFiles = new(manifest.Files.Count);
+        try
+        {
+            foreach (ManifestFileEntry entry in manifest.Files)
+            {
+                string validatedPath = HandleLockedFileAccess.ValidateAndCheckAncestorDirectories(fullSourceDir, entry.RelativePath);
+                SafeFileHandle lockedHandle = HandleLockedFileAccess.OpenLockedSourceFile(validatedPath, fullSourceDir);
+                FileStream lockedStream = new(lockedHandle, FileAccess.Read, bufferSize: 64 * 1024, isAsync: false);
+                lockedFiles.Add((entry, validatedPath, lockedStream));
+
+                (long actualSize, byte[] actualHash) = HandleLockedFileAccess.HashLockedStreamFromStart(lockedStream);
+                if (actualSize != entry.SizeBytes)
+                {
+                    throw new SecurityRejectionException(
+                        "PAYLOAD_SIZE_MISMATCH",
+                        $"Payload '{entry.RelativePath}' size mismatch: expected {entry.SizeBytes}, got {actualSize}.");
+                }
+
+                byte[] expectedHash;
+                try
+                {
+                    expectedHash = Convert.FromHexString(entry.Sha256Hex);
+                }
+                catch (FormatException ex)
+                {
+                    throw new SecurityRejectionException("MALFORMED_MANIFEST_HASH", ex.Message);
+                }
+
+                if (!CryptographicOperations.FixedTimeEquals(actualHash, expectedHash))
+                {
+                    throw new SecurityRejectionException(
+                        "PAYLOAD_HASH_MISMATCH",
+                        $"Payload '{entry.RelativePath}' SHA-256 mismatch.");
+                }
+            }
+
+            return lockedFiles;
+        }
+        catch
+        {
+            foreach ((_, _, FileStream s) in lockedFiles)
+            {
+                s.Dispose();
+            }
+            throw;
+        }
+    }
+
+    private static void CollectRegularFilesSafely(
+        string rootDir,
+        string currentDir,
+        string? normalizedExcludeFile,
+        List<string> results)
+    {
+        HandleLockedFileAccess.EnsureDirectoryNotReparsePoint(currentDir);
+
+        foreach (string file in Directory.GetFiles(currentDir))
+        {
+            string fullFile = Path.GetFullPath(file);
+            if (normalizedExcludeFile is not null &&
+                string.Equals(fullFile, normalizedExcludeFile, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            FileAttributes attrs = File.GetAttributes(fullFile);
+            if ((attrs & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new SecurityRejectionException(
+                    "REPARSE_POINT_REJECTED",
+                    $"Rejected file reparse point/symlink at '{fullFile}' (Attributes=0x{(uint)attrs:X8}).");
+            }
+
+            results.Add(fullFile);
+        }
+
+        foreach (string subDir in Directory.GetDirectories(currentDir))
+        {
+            HandleLockedFileAccess.EnsureDirectoryNotReparsePoint(subDir);
+            CollectRegularFilesSafely(rootDir, subDir, normalizedExcludeFile, results);
+        }
+    }
+
     public static (bool Valid, DeploymentManifest? Manifest, string? ErrorCode, string? ErrorDetail) VerifyEnvelopeAndSource(
         SignedManifestEnvelope envelope,
         ReadOnlySpan<byte> pinnedPublicKeySpki,
-        string? sourceDirectory = null)
+        string? sourceDirectory = null,
+        string? manifestFilePath = null)
     {
         (bool sigValid, DeploymentManifest? manifest, string? sigErr) = VerifyEnvelope(envelope, pinnedPublicKeySpki);
         if (!sigValid || manifest is null)
@@ -211,33 +373,13 @@ public static class SignedManifestCrypto
             return (true, manifest, null, null);
         }
 
-        string fullSourceDir = Path.GetFullPath(sourceDirectory);
-        if (!Directory.Exists(fullSourceDir))
-        {
-            return (false, manifest, "SOURCE_DIRECTORY_NOT_FOUND", $"Source directory not found: '{fullSourceDir}'.");
-        }
-
         try
         {
-            foreach (ManifestFileEntry entry in manifest.Files)
+            List<(ManifestFileEntry Entry, string FullSourcePath, FileStream LockedStream)> lockedFiles =
+                OpenAndVerifyLockedSourceInventory(sourceDirectory, manifest, manifestFilePath);
+            foreach ((_, _, FileStream s) in lockedFiles)
             {
-                string validatedPath = HandleLockedFileAccess.ValidateAndCheckAncestorDirectories(fullSourceDir, entry.RelativePath);
-                using Microsoft.Win32.SafeHandles.SafeFileHandle lockedHandle = HandleLockedFileAccess.OpenLockedSourceFile(validatedPath);
-                using FileStream stream = new(lockedHandle, FileAccess.Read, bufferSize: 64 * 1024, isAsync: false);
-                (long actualSize, byte[] actualHash) = HandleLockedFileAccess.HashLockedStreamFromStart(stream);
-
-                if (actualSize != entry.SizeBytes)
-                {
-                    return (false, manifest, "PAYLOAD_SIZE_MISMATCH",
-                        $"Payload '{entry.RelativePath}' size mismatch: expected {entry.SizeBytes}, got {actualSize}.");
-                }
-
-                byte[] expectedHash = Convert.FromHexString(entry.Sha256Hex);
-                if (!CryptographicOperations.FixedTimeEquals(actualHash, expectedHash))
-                {
-                    return (false, manifest, "PAYLOAD_HASH_MISMATCH",
-                        $"Payload '{entry.RelativePath}' SHA-256 mismatch.");
-                }
+                s.Dispose();
             }
         }
         catch (SecurityRejectionException ex)

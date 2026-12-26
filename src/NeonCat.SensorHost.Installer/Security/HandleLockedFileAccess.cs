@@ -61,7 +61,7 @@ public static unsafe class HandleLockedFileAccess
         return fullTarget;
     }
 
-    private static void EnsureDirectoryNotReparsePoint(string directoryPath)
+    internal static void EnsureDirectoryNotReparsePoint(string directoryPath)
     {
         nint rawHandle = Win32InstallerInterop.CreateFile(
             lpFileName: directoryPath,
@@ -103,7 +103,7 @@ public static unsafe class HandleLockedFileAccess
     /// delete, and rename-swap TOCTOU attacks) and FILE_FLAG_OPEN_REPARSE_POINT, then inspects the live
     /// handle via GetFileInformationByHandle to reject any FILE_ATTRIBUTE_REPARSE_POINT or directory.
     /// </summary>
-    public static SafeFileHandle OpenLockedSourceFile(string fullFilePath)
+    public static SafeFileHandle OpenLockedSourceFile(string fullFilePath, string? expectedRootDirectory = null)
     {
         nint rawHandle = Win32InstallerInterop.CreateFile(
             lpFileName: fullFilePath,
@@ -128,6 +128,13 @@ public static unsafe class HandleLockedFileAccess
         SafeFileHandle handle = new(rawHandle, ownsHandle: true);
         try
         {
+            if (Win32InstallerInterop.GetFileType(handle) != Win32InstallerInterop.FileTypeDisk)
+            {
+                throw new SecurityRejectionException(
+                    "NON_DISK_FILE_REJECTED",
+                    $"Payload entry '{fullFilePath}' did not resolve to a disk file handle.");
+            }
+
             if (!Win32InstallerInterop.GetFileInformationByHandle(handle, out Win32InstallerInterop.ByHandleFileInformation info))
             {
                 int err = Marshal.GetLastPInvokeError();
@@ -148,6 +155,11 @@ public static unsafe class HandleLockedFileAccess
                     $"Payload entry '{fullFilePath}' is a directory, not a regular file.");
             }
 
+            if (!string.IsNullOrWhiteSpace(expectedRootDirectory))
+            {
+                VerifyFinalHandlePathInsideRoot(handle, expectedRootDirectory, fullFilePath);
+            }
+
             return handle;
         }
         catch
@@ -155,6 +167,39 @@ public static unsafe class HandleLockedFileAccess
             handle.Dispose();
             throw;
         }
+    }
+
+    private static void VerifyFinalHandlePathInsideRoot(SafeFileHandle handle, string expectedRootDirectory, string displayPath)
+    {
+        char[] buf = new char[1024];
+        uint len;
+        fixed (char* pBuf = buf)
+        {
+            len = Win32InstallerInterop.GetFinalPathNameByHandle(handle, pBuf, (uint)buf.Length, Win32InstallerInterop.VolumeNameDos);
+        }
+
+        if (len == 0 || len >= buf.Length)
+        {
+            throw new SecurityRejectionException("FINAL_PATH_RESOLUTION_FAILED", $"Unable to resolve final path for '{displayPath}'.");
+        }
+
+        string finalPath = NormalizeDosPath(new string(buf, 0, (int)len));
+        string normRoot = NormalizeDosPath(Path.GetFullPath(expectedRootDirectory));
+        string rootPrefix = normRoot.EndsWith(Path.DirectorySeparatorChar) ? normRoot : normRoot + Path.DirectorySeparatorChar;
+        if (!finalPath.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new SecurityRejectionException("PATH_ESCAPES_ROOT", $"Resolved handle path '{finalPath}' escapes source root '{normRoot}'.");
+        }
+    }
+
+    private static string NormalizeDosPath(string path)
+    {
+        if (path.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+        {
+            return @"\\" + path[8..];
+        }
+
+        return path.StartsWith(@"\\?\", StringComparison.Ordinal) ? path[4..] : path;
     }
 
     public static (long ByteCount, byte[] Sha256Digest) HashLockedStreamFromStart(FileStream lockedSourceStream)
@@ -193,7 +238,7 @@ public static unsafe class HandleLockedFileAccess
             FileAccess.Write,
             FileShare.None,
             bufferSize: 64 * 1024,
-            FileOptions.WriteThrough);
+            FileOptions.None);
 
         byte[] buffer = new byte[64 * 1024];
         long totalBytes = 0;
