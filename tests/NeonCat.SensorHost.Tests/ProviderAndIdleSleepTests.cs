@@ -1,5 +1,6 @@
 using LibreHardwareMonitor.Hardware;
 using NeonCat.Contracts;
+using NeonCat.Protocol;
 using NeonCat.SensorHost.Providers;
 using NeonCat.SensorHost.Server;
 using Xunit;
@@ -330,37 +331,38 @@ public sealed class ProviderAndIdleSleepTests
         Assert.Equal(2, gpus.Count);
         Assert.DoesNotContain(gpus, d => d.DeviceId == "gpu:0");
 
+        // Deterministic ordering places lower PCI bus (0x2D RTX 3080) at lhm-gpu:0 and 0x2E RTX 3080 Ti at lhm-gpu:1.
         DeviceDescriptor gpu0 = gpus.Single(d => d.DeviceId == "lhm-gpu:0");
         Assert.Equal("NVIDIA", gpu0.Vendor);
-        Assert.Equal("NVIDIA GeForce RTX 3080 Ti", gpu0.Name);
+        Assert.Equal("NVIDIA GeForce RTX 3080", gpu0.Name);
         Assert.Equal(0x10DEu, gpu0.VendorId);
-        Assert.Equal(0x2208u, gpu0.DeviceIdHex);
-        Assert.Equal(0x2E, gpu0.PciBus);
+        Assert.Equal(0x2206u, gpu0.DeviceIdHex);
+        Assert.Equal(0x2D, gpu0.PciBus);
         Assert.Equal(0, gpu0.PciDevice);
         Assert.Equal(0, gpu0.PciFunction);
         Assert.True(gpu0.IsDiscrete);
 
         DeviceDescriptor gpu1 = gpus.Single(d => d.DeviceId == "lhm-gpu:1");
         Assert.Equal("NVIDIA", gpu1.Vendor);
-        Assert.Equal("NVIDIA GeForce RTX 3080", gpu1.Name);
+        Assert.Equal("NVIDIA GeForce RTX 3080 Ti", gpu1.Name);
         Assert.Equal(0x10DEu, gpu1.VendorId);
-        Assert.Equal(0x2206u, gpu1.DeviceIdHex);
-        Assert.Equal(0x2D, gpu1.PciBus);
+        Assert.Equal(0x2208u, gpu1.DeviceIdHex);
+        Assert.Equal(0x2E, gpu1.PciBus);
         Assert.Equal(0, gpu1.PciDevice);
         Assert.Equal(0, gpu1.PciFunction);
         Assert.True(gpu1.IsDiscrete);
 
-        // Hotspot and core samples must be emitted per GPU tagged with that GPU's lhm-gpu:{n} DeviceId.
+        // Hotspot and core samples must be emitted per GPU tagged with that GPU's deterministic lhm-gpu:{n} DeviceId.
         List<MetricSample> hotspots = snap.Samples.Where(s => s.MetricId == SensorMetricCatalog.GpuTemperatureHotspot).ToList();
         Assert.Equal(2, hotspots.Count);
-        Assert.Equal(64.5, hotspots.Single(s => s.DeviceId == "lhm-gpu:0").Value);
-        Assert.Equal(45.25, hotspots.Single(s => s.DeviceId == "lhm-gpu:1").Value);
+        Assert.Equal(45.25, hotspots.Single(s => s.DeviceId == "lhm-gpu:0").Value);
+        Assert.Equal(64.5, hotspots.Single(s => s.DeviceId == "lhm-gpu:1").Value);
         Assert.All(hotspots, s => Assert.Equal("NeonCat.SensorHost.Lhm", s.Source));
 
         List<MetricSample> cores = snap.Samples.Where(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore).ToList();
         Assert.Equal(2, cores.Count);
-        Assert.Equal(52.0, cores.Single(s => s.DeviceId == "lhm-gpu:0").Value);
-        Assert.Equal(36.0, cores.Single(s => s.DeviceId == "lhm-gpu:1").Value);
+        Assert.Equal(36.0, cores.Single(s => s.DeviceId == "lhm-gpu:0").Value);
+        Assert.Equal(52.0, cores.Single(s => s.DeviceId == "lhm-gpu:1").Value);
 
         // Verify PnP normalization helper handles both direct PnP IDs and device interface paths.
         Assert.Equal(
@@ -440,24 +442,106 @@ public sealed class ProviderAndIdleSleepTests
             ],
             monotonicTimestampMs: 88_000);
 
-        // GPU 0 has only GPU Core + GPU Memory Junction -> hotspot must be Unavailable (never fall back to GPU Core or Memory Junction).
-        MetricSample gpu0Core = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore && s.DeviceId == "lhm-gpu:0");
-        MetricSample gpu0Hotspot = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureHotspot && s.DeviceId == "lhm-gpu:0");
-        MetricSample gpu0Mem = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureMemory && s.DeviceId == "lhm-gpu:0");
+        // Deterministic ordering places PCI bus 0x03 (AMD RX 7900 XTX) at lhm-gpu:0 and PCI bus 0x2D (RTX 3080) at lhm-gpu:1.
+        // RTX 3080 (lhm-gpu:1) has only GPU Core + GPU Memory Junction -> hotspot must be Unavailable (never fall back).
+        MetricSample nvCore = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore && s.DeviceId == "lhm-gpu:1");
+        MetricSample nvHotspot = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureHotspot && s.DeviceId == "lhm-gpu:1");
+        MetricSample nvMem = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureMemory && s.DeviceId == "lhm-gpu:1");
 
-        Assert.Equal(54.0, gpu0Core.Value);
-        Assert.Equal(MetricAvailability.Available, gpu0Core.Availability);
-        Assert.Equal(76.0, gpu0Mem.Value);
-        Assert.Null(gpu0Hotspot.Value);
-        Assert.Equal(SampleQuality.Missing, gpu0Hotspot.Quality);
-        Assert.Equal(MetricAvailability.Unavailable, gpu0Hotspot.Availability);
-        Assert.Equal("SENSOR_NOT_FOUND", gpu0Hotspot.Reason);
+        Assert.Equal(54.0, nvCore.Value);
+        Assert.Equal(MetricAvailability.Available, nvCore.Availability);
+        Assert.Equal(76.0, nvMem.Value);
+        Assert.Null(nvHotspot.Value);
+        Assert.Equal(SampleQuality.Missing, nvHotspot.Quality);
+        Assert.Equal(MetricAvailability.Unavailable, nvHotspot.Availability);
+        Assert.Equal("SENSOR_NOT_FOUND", nvHotspot.Reason);
 
-        // GPU 1 has a real GPU Junction sensor -> hotspot emits 78.5 C while core emits 60.0 C.
-        MetricSample gpu1Core = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore && s.DeviceId == "lhm-gpu:1");
-        MetricSample gpu1Hotspot = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureHotspot && s.DeviceId == "lhm-gpu:1");
-        Assert.Equal(60.0, gpu1Core.Value);
-        Assert.Equal(78.5, gpu1Hotspot.Value);
-        Assert.Equal(MetricAvailability.Available, gpu1Hotspot.Availability);
+        // AMD RX 7900 XTX (lhm-gpu:0) has a real GPU Junction sensor -> hotspot emits 78.5 C while core emits 60.0 C.
+        MetricSample amdCore = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureCore && s.DeviceId == "lhm-gpu:0");
+        MetricSample amdHotspot = snap.Samples.Single(s => s.MetricId == SensorMetricCatalog.GpuTemperatureHotspot && s.DeviceId == "lhm-gpu:0");
+        Assert.Equal(60.0, amdCore.Value);
+        Assert.Equal(78.5, amdHotspot.Value);
+        Assert.Equal(MetricAvailability.Available, amdHotspot.Availability);
+    }
+
+    [Fact]
+    public void PawnIoDetector_CachesWingetAndRespectsTenSecondTtl_AndIdleCatalogClosesReader()
+    {
+        long clockMs = 10_000;
+        var countingBackend = new CountingPawnIoBackend(installed: false);
+        var detector = new PawnIoDetector(countingBackend, () => clockMs, cacheTtlMs: 10_000);
+
+        PawnIoDetectionResult d1 = detector.Detect();
+        Assert.False(d1.DriverInstalled);
+        Assert.Equal(1, countingBackend.RegistryReads);
+        Assert.Equal(1, countingBackend.WingetChecks);
+
+        // Within 10s TTL: returns cached result without probing registry/SCM/winget again.
+        clockMs += 4_000;
+        PawnIoDetectionResult d2 = detector.Detect();
+        Assert.False(d2.DriverInstalled);
+        Assert.Equal(1, countingBackend.RegistryReads);
+        Assert.Equal(1, countingBackend.WingetChecks);
+
+        // After 10s TTL: re-probes driver state (sees newly installed driver) while winget stays process-cached.
+        countingBackend.Installed = true;
+        clockMs += 7_000;
+        PawnIoDetectionResult d3 = detector.Detect();
+        Assert.True(d3.DriverInstalled);
+        Assert.Equal(2, countingBackend.RegistryReads);
+        Assert.Equal(1, countingBackend.WingetChecks);
+
+        // Idle-sleeping LhmSensorProvider catalog read closes hardware reader in finally after cache miss,
+        // and RefreshDriverStatus invalidates/bumps catalog version when driver status transitions.
+        var reader = new FakeLhmReader(
+        [
+            new RawHardwareSensorReading(HardwareType.Cpu, "AMD Ryzen", "/amdcpu/0", SensorType.Temperature, "Core (Tctl/Tdie)", 52.0f)
+        ]);
+        var dynBackend = new CountingPawnIoBackend(installed: false);
+        long providerClock = 50_000;
+        using var provider = new LhmSensorProvider(
+            new PawnIoDetector(dynBackend, () => providerClock, cacheTtlMs: 10_000),
+            reader,
+            hasElevatedDriverPrivilege: () => true);
+
+        provider.EnterIdleSleep();
+        (long verBefore, IReadOnlyList<SensorCatalogEntry> emptyEntries) = provider.GetCatalogSnapshot(providerClock);
+        Assert.Empty(emptyEntries);
+        Assert.False(reader.IsOpen);
+
+        dynBackend.Installed = true;
+        providerClock += 12_000;
+        PawnIoDetectionResult refreshed = provider.RefreshDriverStatus();
+        Assert.True(refreshed.DriverInstalled);
+
+        (long verAfter, IReadOnlyList<SensorCatalogEntry> liveEntries) = provider.GetCatalogSnapshot(providerClock);
+        Assert.True(verAfter > verBefore);
+        Assert.NotEmpty(liveEntries);
+        Assert.False(reader.IsOpen);
+    }
+
+    private sealed class CountingPawnIoBackend(bool installed) : IPawnIoProbeBackend
+    {
+        public bool Installed { get; set; } = installed;
+        public int RegistryReads { get; private set; }
+        public int WingetChecks { get; private set; }
+
+        public PawnIoRegistrySnapshot ReadServiceRegistry()
+        {
+            RegistryReads++;
+            return Installed
+                ? new PawnIoRegistrySnapshot(true, @"System32\drivers\PawnIO.sys", 3, "PawnIO")
+                : new PawnIoRegistrySnapshot(false, null, null, null);
+        }
+
+        public PawnIoServiceStatus QueryServiceStatus() => Installed ? PawnIoServiceStatus.Running : PawnIoServiceStatus.NotInstalled;
+        public (bool IsInstalled, Version? Version) QueryLhmPawnIoStatus() => Installed ? (true, new Version(2, 2, 0, 0)) : (false, null);
+        public string? ReadDriverFileVersion(string? rawImagePath) => Installed ? "2.2.0.0" : null;
+        public bool IsHvciEnabled() => true;
+        public bool IsWingetAvailable()
+        {
+            WingetChecks++;
+            return true;
+        }
     }
 }

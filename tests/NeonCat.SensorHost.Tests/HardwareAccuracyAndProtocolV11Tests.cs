@@ -1342,6 +1342,16 @@ public sealed class HardwareAccuracyAndProtocolV11Tests
         Assert.DoesNotContain(catAfter.CatalogPage.Entries, e => e.HardwareId == "/usb/0");
     }
 
+    [Fact]
+    public void LhmSensorProvider_InferIsDiscreteGpu_HandlesIntelArcDiscreteVsIntegrated()
+    {
+        Assert.True(LhmSensorProvider.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) A770 Graphics"));
+        Assert.True(LhmSensorProvider.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) B580 Graphics"));
+        Assert.True(LhmSensorProvider.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) Pro A60"));
+        Assert.False(LhmSensorProvider.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) Graphics"));
+        Assert.False(LhmSensorProvider.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) UHD Graphics 770"));
+    }
+
     private static int MeasureMaxJsonDepth(ReadOnlySpan<byte> utf8Json)
     {
         Utf8JsonReader reader = new(utf8Json);

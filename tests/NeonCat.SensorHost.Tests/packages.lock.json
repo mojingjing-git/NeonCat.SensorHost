@@ -87,15 +87,15 @@
       },
       "NeonCat.Contracts": {
         "type": "Transitive",
-        "resolved": "0.4.0",
-        "contentHash": "zHnLSOaU08Ghm+MYXsC7tDHlH1Ej5caQ1bgc/qMZUgxdYBAa/FhgWWHOHitE7vk2/rWLiSSEIjlGk9ZWsK0uww=="
+        "resolved": "0.6.1",
+        "contentHash": "u0ln40E5zn5lmsAq9+Vznakje/85E+ENCCpkM536mIoxQSW9H48KUu3gXM8U+WJWTnbKR+AP3HwgBb+Vf7071A=="
       },
       "NeonCat.Protocol": {
         "type": "Transitive",
-        "resolved": "0.4.0",
-        "contentHash": "XthL7PlgUSXMnmtTo9tdzazeJNsrzCqjqHaqZTLhzONb+/MbSZPZCNG2YqC2x/5Gf+tIgo01zVFcgivwgQlMEg==",
+        "resolved": "0.6.1",
+        "contentHash": "qIBJK7rT3skdINMpuE7CER9ogrJtdNb4hZdF1IYiBRQROv6h9wMbP4UXUv664Qr1Ux7cQENIpfuFYWrXU+gi2Q==",
         "dependencies": {
-          "NeonCat.Contracts": "0.4.0"
+          "NeonCat.Contracts": "0.6.1"
         }
       },
       "Newtonsoft.Json": {
@@ -285,15 +285,15 @@
         "type": "Project",
         "dependencies": {
           "LibreHardwareMonitorLib": "[0.9.6, )",
-          "NeonCat.Contracts": "[0.4.0, 0.4.0]",
-          "NeonCat.Protocol": "[0.4.0, 0.4.0]"
+          "NeonCat.Contracts": "[0.6.1, 0.6.1]",
+          "NeonCat.Protocol": "[0.6.1, 0.6.1]"
         }
       },
       "neoncat.sensorhost.installer": {
         "type": "Project",
         "dependencies": {
-          "NeonCat.Contracts": "[0.4.0, 0.4.0]",
-          "NeonCat.Protocol": "[0.4.0, 0.4.0]"
+          "NeonCat.Contracts": "[0.6.1, 0.6.1]",
+          "NeonCat.Protocol": "[0.6.1, 0.6.1]"
         }
       }
     }

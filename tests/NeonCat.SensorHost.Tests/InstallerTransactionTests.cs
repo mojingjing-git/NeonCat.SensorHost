@@ -536,11 +536,168 @@ public sealed class InstallerTransactionTests
         }
     }
 
+    [Fact]
+    public void HandleLockedFileAccess_CopyWithoutWriteThrough_StillDetectsSameSizePostMoveTamper()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.SameSizeTamper.{Guid.NewGuid():N}");
+        string srcDir = Path.Combine(workspace, "src");
+        string installRoot = Path.Combine(workspace, "root");
+        Directory.CreateDirectory(srcDir);
+
+        try
+        {
+            using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            byte[] spki = trusted.ExportSubjectPublicKeyInfo();
+            SignedManifestEnvelope env = InstallerSelfTestRunner.CreateSignedReleasePayload(srcDir, "1.0.0", 200, trusted, "trusted");
+
+            InstallTransactionManager mgr = new(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")));
+
+            InstallExecutionResult res = mgr.ExecuteSignedInstall(srcDir, env, _ => new HealthCheckOutcome(true, "ok"));
+            Assert.True(res.Succeeded);
+
+            string installedDir = mgr.ReadCurrentRelease()!.VersionDirectory;
+            string manifestFile = Path.Combine(workspace, "manifest.signed.json");
+            File.WriteAllText(manifestFile, System.Text.Json.JsonSerializer.Serialize(env, InstallJsonContext.Default.SignedManifestEnvelope));
+            string targetExe = Path.Combine(installedDir, "NeonCat.SensorHost.exe");
+            Assert.True(File.Exists(targetExe));
+            Assert.True(InstallerProgram.TryParseCliArguments(
+                ["--verify-manifest", "--manifest", manifestFile, "--source", installedDir],
+                out InstallerProgram.ParsedCliOptions? verifyOpts,
+                out string? verifyErr));
+            Assert.Null(verifyErr);
+            Assert.Equal(0, InstallerProgram.ExecuteVerifyManifest(verifyOpts!, spki));
+
+            // Flip 1 byte in place keeping EXACT same file size and preserving LastWriteTimeUtc
+            DateTime mtime = File.GetLastWriteTimeUtc(targetExe);
+            byte[] bytes = File.ReadAllBytes(targetExe);
+            bytes[^1] ^= 0xFF;
+            File.WriteAllBytes(targetExe, bytes);
+            File.SetLastWriteTimeUtc(targetExe, mtime);
+
+            // Post-move SHA-256 verification MUST reject same-size tampering
+            Assert.NotEqual(0, InstallerProgram.ExecuteVerifyManifest(verifyOpts!, spki));
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void UpgradeWithoutExplicitEtwFpsOverride_PreservesEnableEtwFps_AndUninstallDeletesStateRoot()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.UpgradeEtwPreserve.{Guid.NewGuid():N}");
+        string srcV1 = Path.Combine(workspace, "src-etw-1");
+        string srcV2 = Path.Combine(workspace, "src-etw-2");
+        string upgradeRoot = Path.Combine(workspace, "root-upgrade-etw-preserve");
+        Directory.CreateDirectory(upgradeRoot);
+
+        try
+        {
+            using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            byte[] spki = trusted.ExportSubjectPublicKeyInfo();
+            SignedManifestEnvelope envV1 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV1, "0.6.1", 10, trusted, "trusted");
+            SignedManifestEnvelope envV2 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV2, "0.6.2", 20, trusted, "trusted");
+
+            string serviceStatePath = Path.Combine(upgradeRoot, "state", "service-config.json");
+            var etwEnabledMgr = new InstallTransactionManager(
+                installRoot: upgradeRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: new RecordingServiceAdapter(new FileBackedServiceAdapter(serviceStatePath)),
+                enableEtwFps: true);
+
+            Assert.True(etwEnabledMgr.ExecuteSignedInstall(srcV1, envV1, _ => new HealthCheckOutcome(true, "ok")).Succeeded);
+            Assert.True(etwEnabledMgr.ReadCurrentRelease()!.EnableEtwFps);
+
+            var upgradeMgr = new InstallTransactionManager(
+                installRoot: upgradeRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: new RecordingServiceAdapter(new FileBackedServiceAdapter(serviceStatePath)),
+                enableEtwFps: null);
+
+            Assert.True(upgradeMgr.ExecuteSignedInstall(srcV2, envV2, _ => new HealthCheckOutcome(true, "ok")).Succeeded);
+            Assert.True(upgradeMgr.ReadCurrentRelease()!.EnableEtwFps);
+
+            Assert.True(upgradeMgr.UninstallSensorHost().Succeeded);
+            Assert.False(Directory.Exists(upgradeMgr.StateRoot));
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void InstallTransactionManager_LazyDirs_And_InstallRecoversInterruptedJournalNonReentrantly()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.TxLock.{Guid.NewGuid():N}");
+        string srcV1 = Path.Combine(workspace, "src-v1");
+        string installRoot = Path.Combine(workspace, "lazy-root");
+        try
+        {
+            using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            byte[] spki = trusted.ExportSubjectPublicKeyInfo();
+            SignedManifestEnvelope envV1 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV1, "1.0.0", 10, trusted, "trusted");
+
+            // Constructor should not eagerly create directories on disk before write operations.
+            var mgr = new InstallTransactionManager(
+                installRoot: installRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")));
+            Assert.False(Directory.Exists(mgr.StateRoot));
+
+            Directory.CreateDirectory(mgr.StateRoot);
+            string orphanStage = Path.Combine(mgr.StagingRoot, "orphan-before-install");
+            Directory.CreateDirectory(orphanStage);
+            var orphanJournal = new InstallTransactionRecord(
+                TransactionId: "orphan-before-install",
+                PackageId: "NeonCat.SensorHost",
+                TargetVersion: "0.9.0",
+                TargetMonotonicVersion: 5,
+                PreviousVersion: null,
+                PreviousMonotonicVersion: null,
+                PreviousVersionDirectory: null,
+                TargetVersionDirectory: Path.Combine(mgr.VersionsRoot, "0.9.0-m5"),
+                CurrentState: InstallTransactionState.Staged,
+                FailureCode: null,
+                FailureDetail: null,
+                TransitionHistory: [new TransactionStateTransition(InstallTransactionState.Staged, DateTimeOffset.UtcNow.ToString("O"), "staged")])
+            {
+                StagingDirectory = orphanStage
+            };
+            File.WriteAllText(mgr.TransactionJournalPath, System.Text.Json.JsonSerializer.Serialize(orphanJournal, InstallJsonContext.Default.InstallTransactionRecord));
+
+            InstallExecutionResult res = mgr.ExecuteSignedInstall(srcV1, envV1, _ => new HealthCheckOutcome(true, "ok"));
+            Assert.True(res.Succeeded);
+            Assert.False(Directory.Exists(orphanStage));
+            Assert.Equal("1.0.0", mgr.ReadCurrentRelease()!.Version);
+            Assert.NotNull(mgr.ReadCurrentRelease()!.RollbackPolicy);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
     private sealed class RecordingServiceAdapter(IServiceControllerAdapter inner) : IServiceControllerAdapter
     {
         public List<string> RecordedCalls { get; } = [];
 
         public ServiceRegistrationRecord? ReadRegistration() => inner.ReadRegistration();
+
+        public LiveServiceStatus QueryLiveServiceStatus(string serviceName) => inner.QueryLiveServiceStatus(serviceName);
 
         public void StopService(string serviceName)
         {

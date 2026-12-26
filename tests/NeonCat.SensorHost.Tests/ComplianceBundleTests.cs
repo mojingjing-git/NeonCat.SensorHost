@@ -47,7 +47,7 @@ public sealed class ComplianceBundleTests
             JsonElement root = doc.RootElement;
             Assert.True(root.GetProperty("verificationPassed").GetBoolean());
             JsonElement summary = root.GetProperty("summary");
-            Assert.Equal(5, summary.GetProperty("verifiedRuntimeDllsCount").GetInt32());
+            Assert.Equal(9, summary.GetProperty("verifiedRuntimeDllsCount").GetInt32());
             Assert.Equal(12, summary.GetProperty("verifiedPawnIoModulesCount").GetInt32());
             Assert.Equal(2, summary.GetProperty("verifiedEmbeddedDatasetsCount").GetInt32());
             Assert.Equal(0, summary.GetProperty("bundledKernelDriversCount").GetInt32());
