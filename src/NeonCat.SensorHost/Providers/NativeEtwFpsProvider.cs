@@ -494,15 +494,16 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
     private readonly int _stopJoinTimeoutMs;
     private readonly long _qpcFrequency;
     private readonly object _sync = new();
+    private readonly object _aggregationSync = new();
     private readonly Dictionary<uint, CachedPidFilterEntry> _pidFilterCache = [];
 
-    private FpsTraceSessionContext? _activeSession;
+    private volatile FpsTraceSessionContext? _activeSession;
     private Thread? _drainingThread;
     private bool _starting;
-    private bool _etwFpsAuthorized;
-    private bool _instantlyDisabled;
-    private bool _systemSuspended;
-    private bool _captureActive;
+    private volatile bool _etwFpsAuthorized;
+    private volatile bool _instantlyDisabled;
+    private volatile bool _systemSuspended;
+    private volatile bool _captureActive;
     private int _activationCount;
     private string? _lastStartError;
     private int _disposed;
@@ -912,7 +913,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
             }
         }
 
-        lock (_sync)
+        lock (_aggregationSync)
         {
             if (!_etwFpsAuthorized || _instantlyDisabled)
             {
@@ -1040,16 +1041,16 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
         long nowMs = _monotonicClockMs();
 
+        if (!CanRecordPresent(sessionContext))
+        {
+            return;
+        }
+
         bool cacheHit = false;
         bool cachedAllowed = false;
-        lock (_sync)
+        lock (_aggregationSync)
         {
-            if (!_etwFpsAuthorized || _instantlyDisabled || _systemSuspended || !_captureActive)
-            {
-                return;
-            }
-
-            if (sessionContext is not null && !ReferenceEquals(_activeSession, sessionContext))
+            if (!CanRecordPresent(sessionContext))
             {
                 return;
             }
@@ -1074,8 +1075,13 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         (_, string? exeBaseName) = _processInfoResolver(pid);
         bool resolvedAllowed = _sessionFilter.IsInteractiveUserProcess(pid, exeBaseName);
 
-        lock (_sync)
+        lock (_aggregationSync)
         {
+            if (!CanRecordPresent(sessionContext))
+            {
+                return;
+            }
+
             if (_pidFilterCache.Count >= MaxFilterCacheEntries)
             {
                 _pidFilterCache.Clear();
@@ -1083,22 +1089,19 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
             _pidFilterCache[pid] = new CachedPidFilterEntry(resolvedAllowed, nowMs);
 
-            if (!_etwFpsAuthorized || _instantlyDisabled || _systemSuspended || !_captureActive)
-            {
-                return;
-            }
-
-            if (sessionContext is not null && !ReferenceEquals(_activeSession, sessionContext))
-            {
-                return;
-            }
-
             if (resolvedAllowed)
             {
                 _aggregator.RecordPresentTimestampTicks(pid, record.EventHeader.TimeStamp, _qpcFrequency, nowMs);
             }
         }
     }
+
+    private bool CanRecordPresent(FpsTraceSessionContext? sessionContext) =>
+        _etwFpsAuthorized &&
+        !_instantlyDisabled &&
+        !_systemSuspended &&
+        _captureActive &&
+        (sessionContext is null || ReferenceEquals(_activeSession, sessionContext));
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static void OnNativeEventRecord(EtwEventRecord* eventRecord)
@@ -1197,8 +1200,11 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         FpsTraceSessionContext? session = _activeSession;
         _activeSession = null;
         _captureActive = false;
-        _aggregator.Clear();
-        _pidFilterCache.Clear();
+        lock (_aggregationSync)
+        {
+            _aggregator.Clear();
+            _pidFilterCache.Clear();
+        }
 
         if (session is null)
         {

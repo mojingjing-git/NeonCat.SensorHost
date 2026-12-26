@@ -11,8 +11,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="NeonCat.Contracts" Version="[0.6.1]" />
-    <PackageReference Include="NeonCat.Protocol" Version="[0.6.1]" />
+    <PackageReference Include="NeonCat.Contracts" Version="[0.6.2]" />
+    <PackageReference Include="NeonCat.Protocol" Version="[0.6.2]" />
   </ItemGroup>
 
   <ItemGroup>

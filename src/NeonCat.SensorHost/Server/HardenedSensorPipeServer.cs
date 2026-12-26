@@ -20,7 +20,7 @@ namespace NeonCat.SensorHost.Server;
 /// - SensorProtocolValidator whitelist + Enum.IsDefined + 64 KiB frame limit + depth-8 JSON limit
 /// - Atomic Authorized Capability Gate (never activating ETW or hardware providers when unauthorized)
 /// - Flat sensor catalog pagination (&lt;= 48 KiB / &lt;= 64 entries per page) and bounded rescan rate limiting
-/// - Bounded per-connection send queue (DropOldest backpressure)
+/// - Bounded per-connection send queue with wait backpressure and outbound write-timeout disconnect
 /// - 15s idle zero-poll sleep state machine and redacted diagnostics
 /// </summary>
 public sealed class HardenedSensorPipeServer : IAsyncDisposable

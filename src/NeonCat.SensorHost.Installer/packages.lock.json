@@ -4,17 +4,17 @@
     "net10.0-windows7.0": {
       "NeonCat.Contracts": {
         "type": "Direct",
-        "requested": "[0.6.1, 0.6.1]",
-        "resolved": "0.6.1",
-        "contentHash": "u0ln40E5zn5lmsAq9+Vznakje/85E+ENCCpkM536mIoxQSW9H48KUu3gXM8U+WJWTnbKR+AP3HwgBb+Vf7071A=="
+        "requested": "[0.6.2, 0.6.2]",
+        "resolved": "0.6.2",
+        "contentHash": "vwrhP6+gq/5mc4zpFYqyqmGYwf4UFUbbxEfi+4wLHhbA7oZqvqNJQ0BcmD0GSVw0gaORU4oQpfWD/V8h9TKSqg=="
       },
       "NeonCat.Protocol": {
         "type": "Direct",
-        "requested": "[0.6.1, 0.6.1]",
-        "resolved": "0.6.1",
-        "contentHash": "qIBJK7rT3skdINMpuE7CER9ogrJtdNb4hZdF1IYiBRQROv6h9wMbP4UXUv664Qr1Ux7cQENIpfuFYWrXU+gi2Q==",
+        "requested": "[0.6.2, 0.6.2]",
+        "resolved": "0.6.2",
+        "contentHash": "a8PDFGHpp/TkRaEx1uA5RYcOXOU/q8D1LVbmNlF5/LK/r07+Y0D+0oTocbH1WFr7zmCZ/KLzpOZ/ZfVOQ8cnLg==",
         "dependencies": {
-          "NeonCat.Contracts": "0.6.1"
+          "NeonCat.Contracts": "0.6.2"
         }
       }
     },

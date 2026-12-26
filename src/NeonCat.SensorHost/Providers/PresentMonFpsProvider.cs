@@ -270,19 +270,82 @@ public sealed class WindowsInteractiveSessionFilter : IInteractiveSessionFilter
 
 public sealed unsafe partial class OfficialPresentMonProcessRunner : IPresentMonProcessRunner
 {
-    public bool IsBinaryAvailable(string executablePath) =>
-        IsTrustedOfficialPresentMonBinary(executablePath);
+    internal const long AvailabilityCacheTtlMs = 5_000;
+
+    private readonly Func<string, bool> _trustVerifier;
+    private readonly Func<long> _monotonicClockMs;
+    private readonly object _availabilitySync = new();
+    private string? _cachedAvailabilityPath;
+    private bool _cachedAvailabilityResult;
+    private long _cachedAvailabilityCheckedAtMs = long.MinValue;
+
+    public OfficialPresentMonProcessRunner()
+        : this(IsTrustedOfficialPresentMonBinary, static () => Environment.TickCount64)
+    {
+    }
+
+    internal OfficialPresentMonProcessRunner(
+        Func<string, bool> trustVerifier,
+        Func<long> monotonicClockMs)
+    {
+        _trustVerifier = trustVerifier ?? throw new ArgumentNullException(nameof(trustVerifier));
+        _monotonicClockMs = monotonicClockMs ?? throw new ArgumentNullException(nameof(monotonicClockMs));
+    }
+
+    public bool IsBinaryAvailable(string executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath))
+        {
+            return false;
+        }
+
+        string normalizedPath;
+        try
+        {
+            normalizedPath = Path.GetFullPath(executablePath);
+        }
+        catch
+        {
+            return false;
+        }
+
+        long nowMs = _monotonicClockMs();
+        lock (_availabilitySync)
+        {
+            if (_cachedAvailabilityPath is not null &&
+                string.Equals(_cachedAvailabilityPath, normalizedPath, StringComparison.OrdinalIgnoreCase) &&
+                nowMs >= _cachedAvailabilityCheckedAtMs &&
+                nowMs - _cachedAvailabilityCheckedAtMs < AvailabilityCacheTtlMs)
+            {
+                return _cachedAvailabilityResult;
+            }
+        }
+
+        // Availability is an advisory status cache only. Actual process creation always performs
+        // the complete path, reparse-point, handle, and Authenticode verification again.
+        bool verified = _trustVerifier(executablePath);
+        lock (_availabilitySync)
+        {
+            _cachedAvailabilityPath = normalizedPath;
+            _cachedAvailabilityResult = verified;
+            _cachedAvailabilityCheckedAtMs = nowMs;
+        }
+
+        return verified;
+    }
 
     public IPresentMonProcessHandle StartCapture(
         string executablePath,
         string sessionName,
         Action<string> onStdoutLine)
     {
-        if (!IsTrustedOfficialPresentMonBinary(executablePath))
+        if (!_trustVerifier(executablePath))
         {
+            UpdateAvailabilityCache(executablePath, verified: false);
             throw new UnauthorizedAccessException(
                 "PresentMon helper executable failed trust, reparse-point, or Authenticode verification.");
         }
+        UpdateAvailabilityCache(executablePath, verified: true);
 
         ProcessStartInfo psi = new()
         {
@@ -327,6 +390,30 @@ public sealed unsafe partial class OfficialPresentMonProcessRunner : IPresentMon
         proc.BeginOutputReadLine();
         proc.BeginErrorReadLine();
         return new ProcessBackedPresentMonHandle(proc, jobObject);
+    }
+
+    private void UpdateAvailabilityCache(string executablePath, bool verified)
+    {
+        string? normalizedPath = null;
+        try
+        {
+            normalizedPath = Path.GetFullPath(executablePath);
+        }
+        catch
+        {
+        }
+
+        if (normalizedPath is null)
+        {
+            return;
+        }
+
+        lock (_availabilitySync)
+        {
+            _cachedAvailabilityPath = normalizedPath;
+            _cachedAvailabilityResult = verified;
+            _cachedAvailabilityCheckedAtMs = _monotonicClockMs();
+        }
     }
 
     internal static bool IsTrustedOfficialPresentMonBinary(string executablePath)
@@ -663,6 +750,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
     private readonly INativeEtwFpsBackend _nativeFallback;
     private readonly bool _ownsNativeFallback;
     private readonly object _sync = new();
+    private readonly object _aggregationSync = new();
 
     private const long PidFilterCacheTtlMs = 1000;
     private readonly record struct PidFilterCacheKey(uint Pid, ulong AppNameHash);
@@ -670,10 +758,10 @@ public sealed class PresentMonFpsProvider : ISensorProvider
 
     private readonly ConcurrentDictionary<PidFilterCacheKey, PidFilterCacheEntry> _pidFilterCache = new();
     private IPresentMonProcessHandle? _activeProcess;
-    private bool _etwFpsAuthorized;
-    private bool _instantlyDisabled;
-    private bool _systemSuspended;
-    private bool _captureActive;
+    private volatile bool _etwFpsAuthorized;
+    private volatile bool _instantlyDisabled;
+    private volatile bool _systemSuspended;
+    private volatile bool _captureActive;
     private bool _usingNativeFallback;
     private bool _pendingCrashRestart;
     private long _lastStartAttemptMs = long.MinValue;
@@ -692,15 +780,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
     public IReadOnlyList<string> SupportedMetricIds => SupportedMetrics;
 
     public bool EtwFpsAuthorized
-    {
-        get
-        {
-            lock (_sync)
-            {
-                return _etwFpsAuthorized && !_instantlyDisabled;
-            }
-        }
-    }
+        => _etwFpsAuthorized && !_instantlyDisabled;
 
     public bool IsCaptureActive
     {
@@ -742,8 +822,14 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                 {
                     return false;
                 }
+            }
 
-                return _processRunner.IsBinaryAvailable(_presentMonExecutablePath) || _nativeFallback.IsAvailable;
+            bool binaryAvailable = _processRunner.IsBinaryAvailable(_presentMonExecutablePath);
+            lock (_sync)
+            {
+                return _etwFpsAuthorized &&
+                       !_instantlyDisabled &&
+                       (binaryAvailable || _nativeFallback.IsAvailable);
             }
         }
     }
@@ -762,7 +848,20 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                 {
                     return "CAPABILITY_NOT_AUTHORIZED";
                 }
-                if (!_processRunner.IsBinaryAvailable(_presentMonExecutablePath))
+            }
+
+            bool binaryAvailable = _processRunner.IsBinaryAvailable(_presentMonExecutablePath);
+            lock (_sync)
+            {
+                if (_instantlyDisabled)
+                {
+                    return "ETW_FPS_DISABLED_FOR_ANTICHEAT";
+                }
+                if (!_etwFpsAuthorized)
+                {
+                    return "CAPABILITY_NOT_AUTHORIZED";
+                }
+                if (!binaryAvailable)
                 {
                     return _nativeFallback.StatusCode;
                 }
@@ -825,8 +924,26 @@ public sealed class PresentMonFpsProvider : ISensorProvider
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        bool delegateToNativeFallback = false;
+        bool activePresentMon;
+        lock (_sync)
+        {
+            if (!_etwFpsAuthorized || _instantlyDisabled || _systemSuspended)
+            {
+                return false;
+            }
+
+            activePresentMon = _captureActive && _activeProcess is { IsRunning: true };
+        }
+
+        if (activePresentMon)
+        {
+            return true;
+        }
+
+        bool binaryAvailable = _processRunner.IsBinaryAvailable(_presentMonExecutablePath);
+        bool delegateToNativeFallback;
         bool stopNativeFallback = false;
+        bool stopNativeAfterPresentMonStart = false;
         bool result = false;
         lock (_sync)
         {
@@ -835,7 +952,12 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                 return false;
             }
 
-            if (!_processRunner.IsBinaryAvailable(_presentMonExecutablePath))
+            if (_captureActive && _activeProcess is { IsRunning: true })
+            {
+                return true;
+            }
+
+            if (!binaryAvailable)
             {
                 stopNativeFallback = StopCaptureLocked();
                 _usingNativeFallback = true;
@@ -843,11 +965,21 @@ public sealed class PresentMonFpsProvider : ISensorProvider
             }
             else
             {
+                bool wasUsingNativeFallback = _usingNativeFallback;
                 result = TryEnsureCaptureStartedLocked(_monotonicClockMs(), out delegateToNativeFallback);
+                stopNativeAfterPresentMonStart = wasUsingNativeFallback && result;
+                if (!result && wasUsingNativeFallback)
+                {
+                    delegateToNativeFallback = true;
+                }
             }
         }
 
         if (stopNativeFallback && !delegateToNativeFallback)
+        {
+            _nativeFallback.StopCapture();
+        }
+        if (stopNativeAfterPresentMonStart)
         {
             _nativeFallback.StopCapture();
         }
@@ -879,17 +1011,9 @@ public sealed class PresentMonFpsProvider : ISensorProvider
             return false;
         }
 
-        if (!_processRunner.IsBinaryAvailable(_presentMonExecutablePath))
-        {
-            _usingNativeFallback = true;
-            delegateToNativeFallback = true;
-            return false;
-        }
-
-        _usingNativeFallback = false;
-
         if (_captureActive && _activeProcess is { IsRunning: true })
         {
+            _usingNativeFallback = false;
             return true;
         }
 
@@ -926,6 +1050,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                 _presentMonExecutablePath,
                 EtwSessionName,
                 OnPresentMonCsvLine);
+            _usingNativeFallback = false;
             _captureActive = true;
             Interlocked.Increment(ref _activationCount);
             if (_pendingCrashRestart)
@@ -1016,8 +1141,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        bool useNativeFallback = false;
-        bool stopNative = false;
+        bool activePresentMon;
         lock (_sync)
         {
             if (!_etwFpsAuthorized || _instantlyDisabled)
@@ -1031,19 +1155,67 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                 return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.Unavailable, "SYSTEM_POWER_SUSPENDED");
             }
 
-            if (!_processRunner.IsBinaryAvailable(_presentMonExecutablePath))
+            activePresentMon = _captureActive && _activeProcess is { IsRunning: true };
+        }
+
+        bool useNativeFallback = false;
+        bool stopNative = false;
+        bool stopNativeAfterPresentMonStart = false;
+        if (!activePresentMon)
+        {
+            bool binaryAvailable = _processRunner.IsBinaryAvailable(_presentMonExecutablePath);
+            lock (_sync)
             {
-                if (!_usingNativeFallback)
+                if (!_etwFpsAuthorized || _instantlyDisabled)
                 {
-                    stopNative = StopCaptureLocked();
-                    _usingNativeFallback = true;
+                    string reason = _instantlyDisabled ? "ETW_FPS_DISABLED_FOR_ANTICHEAT" : "ETW_FPS_NOT_AUTHORIZED";
+                    return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.PermissionDenied, reason);
                 }
 
-                useNativeFallback = true;
+                if (_systemSuspended)
+                {
+                    return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.Unavailable, "SYSTEM_POWER_SUSPENDED");
+                }
+
+                if (!binaryAvailable)
+                {
+                    if (!_usingNativeFallback)
+                    {
+                        stopNative = StopCaptureLocked();
+                    }
+                    _usingNativeFallback = true;
+                    useNativeFallback = true;
+                }
+                else
+                {
+                    bool wasUsingNativeFallback = _usingNativeFallback;
+                    bool restarted = TryEnsureCaptureStartedLocked(monotonicTimestampMs, out bool delegateToNative);
+                    stopNativeAfterPresentMonStart = wasUsingNativeFallback && restarted;
+                    if (delegateToNative)
+                    {
+                        useNativeFallback = true;
+                    }
+                    else if (!restarted && wasUsingNativeFallback && _usingNativeFallback)
+                    {
+                        useNativeFallback = true;
+                    }
+                    else if (!restarted)
+                    {
+                        return BuildUnavailableSnapshot(
+                            requestedMetricIds,
+                            monotonicTimestampMs,
+                            MetricAvailability.Unavailable,
+                            "PRESENTMON_CRASH_RESTART_BACKOFF");
+                    }
+                }
             }
         }
 
         if (stopNative && !useNativeFallback)
+        {
+            _nativeFallback.StopCapture();
+        }
+        if (stopNativeAfterPresentMonStart)
         {
             _nativeFallback.StopCapture();
         }
@@ -1058,119 +1230,104 @@ public sealed class PresentMonFpsProvider : ISensorProvider
             return _nativeFallback.ReadSamples(requestedMetricIds, monotonicTimestampMs);
         }
 
-        lock (_sync)
+        AggregatedFpsMetrics? metrics = null;
+        string? unavailableReason = null;
+        MetricAvailability unavailableAvailability = MetricAvailability.Unavailable;
+        lock (_aggregationSync)
         {
             if (!_etwFpsAuthorized || _instantlyDisabled)
             {
-                string reason = _instantlyDisabled ? "ETW_FPS_DISABLED_FOR_ANTICHEAT" : "ETW_FPS_NOT_AUTHORIZED";
-                return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.PermissionDenied, reason);
+                unavailableReason = _instantlyDisabled ? "ETW_FPS_DISABLED_FOR_ANTICHEAT" : "ETW_FPS_NOT_AUTHORIZED";
+                unavailableAvailability = MetricAvailability.PermissionDenied;
             }
-
-            if (_systemSuspended)
+            else if (_systemSuspended)
             {
-                return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.Unavailable, "SYSTEM_POWER_SUSPENDED");
+                unavailableReason = "SYSTEM_POWER_SUSPENDED";
             }
-
-            // Detect helper process crash (!IsRunning) and trigger backoff-protected auto-restart.
-            if (!_captureActive || _activeProcess is null || !_activeProcess.IsRunning)
+            else
             {
-                bool restarted = TryEnsureCaptureStartedLocked(monotonicTimestampMs, out bool delegateToNative);
-                if (delegateToNative)
+                metrics = _aggregator.TryComputeMetrics(monotonicTimestampMs);
+                if (metrics is null)
                 {
-                    useNativeFallback = true;
+                    unavailableReason = "NO_ACTIVE_INTERACTIVE_GAME_PRESENT";
                 }
-                else if (!restarted)
-                {
-                    return BuildUnavailableSnapshot(
-                        requestedMetricIds,
-                        monotonicTimestampMs,
-                        MetricAvailability.Unavailable,
-                        "PRESENTMON_CRASH_RESTART_BACKOFF");
-                }
-            }
-
-            if (!useNativeFallback)
-            {
-                AggregatedFpsMetrics? metrics = _aggregator.TryComputeMetrics(monotonicTimestampMs);
-            if (metrics is null)
-            {
-                return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.Unavailable, "NO_ACTIVE_INTERACTIVE_GAME_PRESENT");
-            }
-
-            // Anonymized device descriptor: never emits executable path, command line, or window title.
-            DeviceDescriptor anonGameDevice = new(
-                DeviceId: "game:foreground",
-                Kind: "game_session",
-                Name: "Interactive Foreground Render Session",
-                Vendor: "PresentMon.ETW",
-                VendorId: 0,
-                DeviceIdHex: 0,
-                AdapterLuid: null,
-                PciBus: null,
-                PciDevice: null,
-                PciFunction: null,
-                IsDiscrete: false,
-                DedicatedVramMiB: null,
-                PowerState: "Active");
-
-            List<MetricSample> samples = new(requestedMetricIds.Count);
-            foreach (string metricId in requestedMetricIds)
-            {
-                samples.Add(metricId switch
-                {
-                    SensorMetricCatalog.GameFps => new MetricSample(
-                        MetricId: SensorMetricCatalog.GameFps,
-                        DeviceId: "game:foreground",
-                        Source: ProviderSource,
-                        Value: Math.Round(metrics.Fps, 1),
-                        Unit: "fps",
-                        Quality: SampleQuality.Good,
-                        Availability: MetricAvailability.Available,
-                        Reason: null,
-                        MonotonicTimestampMs: monotonicTimestampMs),
-                    SensorMetricCatalog.GameFrameTimeMs => new MetricSample(
-                        MetricId: SensorMetricCatalog.GameFrameTimeMs,
-                        DeviceId: "game:foreground",
-                        Source: ProviderSource,
-                        Value: Math.Round(metrics.AverageFrameTimeMs, 2),
-                        Unit: "ms",
-                        Quality: SampleQuality.Good,
-                        Availability: MetricAvailability.Available,
-                        Reason: null,
-                        MonotonicTimestampMs: monotonicTimestampMs),
-                    SensorMetricCatalog.GameFrameTimeP99Ms => new MetricSample(
-                        MetricId: SensorMetricCatalog.GameFrameTimeP99Ms,
-                        DeviceId: "game:foreground",
-                        Source: ProviderSource,
-                        Value: Math.Round(metrics.P99FrameTimeMs, 2),
-                        Unit: "ms",
-                        Quality: SampleQuality.Good,
-                        Availability: MetricAvailability.Available,
-                        Reason: null,
-                        MonotonicTimestampMs: monotonicTimestampMs),
-                    _ => new MetricSample(
-                        MetricId: metricId,
-                        DeviceId: "game:foreground",
-                        Source: ProviderSource,
-                        Value: null,
-                        Unit: null,
-                        Quality: SampleQuality.Missing,
-                        Availability: MetricAvailability.Unsupported,
-                        Reason: "UNSUPPORTED_METRIC",
-                        MonotonicTimestampMs: monotonicTimestampMs)
-                });
-            }
-
-            return new ProviderSampleSnapshot([anonGameDevice], samples);
             }
         }
 
-        if (!_nativeFallback.IsCaptureActive)
+        if (unavailableReason is not null)
         {
-            _ = TryEnsureCaptureStarted();
+            return BuildUnavailableSnapshot(
+                requestedMetricIds,
+                monotonicTimestampMs,
+                unavailableAvailability,
+                unavailableReason);
         }
 
-        return _nativeFallback.ReadSamples(requestedMetricIds, monotonicTimestampMs);
+        // Anonymized device descriptor: never emits executable path, command line, or window title.
+        DeviceDescriptor anonGameDevice = new(
+            DeviceId: "game:foreground",
+            Kind: "game_session",
+            Name: "Interactive Foreground Render Session",
+            Vendor: "PresentMon.ETW",
+            VendorId: 0,
+            DeviceIdHex: 0,
+            AdapterLuid: null,
+            PciBus: null,
+            PciDevice: null,
+            PciFunction: null,
+            IsDiscrete: false,
+            DedicatedVramMiB: null,
+            PowerState: "Active");
+
+        List<MetricSample> samples = new(requestedMetricIds.Count);
+        foreach (string metricId in requestedMetricIds)
+        {
+            samples.Add(metricId switch
+            {
+                SensorMetricCatalog.GameFps => new MetricSample(
+                    MetricId: SensorMetricCatalog.GameFps,
+                    DeviceId: "game:foreground",
+                    Source: ProviderSource,
+                    Value: Math.Round(metrics!.Fps, 1),
+                    Unit: "fps",
+                    Quality: SampleQuality.Good,
+                    Availability: MetricAvailability.Available,
+                    Reason: null,
+                    MonotonicTimestampMs: monotonicTimestampMs),
+                SensorMetricCatalog.GameFrameTimeMs => new MetricSample(
+                    MetricId: SensorMetricCatalog.GameFrameTimeMs,
+                    DeviceId: "game:foreground",
+                    Source: ProviderSource,
+                    Value: Math.Round(metrics!.AverageFrameTimeMs, 2),
+                    Unit: "ms",
+                    Quality: SampleQuality.Good,
+                    Availability: MetricAvailability.Available,
+                    Reason: null,
+                    MonotonicTimestampMs: monotonicTimestampMs),
+                SensorMetricCatalog.GameFrameTimeP99Ms => new MetricSample(
+                    MetricId: SensorMetricCatalog.GameFrameTimeP99Ms,
+                    DeviceId: "game:foreground",
+                    Source: ProviderSource,
+                    Value: Math.Round(metrics!.P99FrameTimeMs, 2),
+                    Unit: "ms",
+                    Quality: SampleQuality.Good,
+                    Availability: MetricAvailability.Available,
+                    Reason: null,
+                    MonotonicTimestampMs: monotonicTimestampMs),
+                _ => new MetricSample(
+                    MetricId: metricId,
+                    DeviceId: "game:foreground",
+                    Source: ProviderSource,
+                    Value: null,
+                    Unit: null,
+                    Quality: SampleQuality.Missing,
+                    Availability: MetricAvailability.Unsupported,
+                    Reason: "UNSUPPORTED_METRIC",
+                    MonotonicTimestampMs: monotonicTimestampMs)
+            });
+        }
+
+        return new ProviderSampleSnapshot([anonGameDevice], samples);
     }
 
     /// <summary>
@@ -1196,54 +1353,44 @@ public sealed class PresentMonFpsProvider : ISensorProvider
         // Detect header row dynamically (compatible across PresentMon 1.9.x CSV schemas)
         if (col0.Equals("Application", StringComparison.OrdinalIgnoreCase))
         {
-            lock (_sync)
+            int colIdx = 0;
+            ReadOnlySpan<char> remaining = line;
+            while (true)
             {
-                int colIdx = 0;
-                ReadOnlySpan<char> remaining = line;
-                while (true)
+                int comma = remaining.IndexOf(',');
+                ReadOnlySpan<char> token = (comma >= 0 ? remaining[..comma] : remaining).Trim();
+                if (token.Equals("Application", StringComparison.OrdinalIgnoreCase))
                 {
-                    int comma = remaining.IndexOf(',');
-                    ReadOnlySpan<char> token = (comma >= 0 ? remaining[..comma] : remaining).Trim();
-                    if (token.Equals("Application", StringComparison.OrdinalIgnoreCase))
-                    {
-                        _colApplication = colIdx;
-                    }
-                    else if (token.Equals("ProcessID", StringComparison.OrdinalIgnoreCase))
-                    {
-                        _colProcessId = colIdx;
-                    }
-                    else if (token.Equals("MsBetweenPresents", StringComparison.OrdinalIgnoreCase))
-                    {
-                        _colMsBetweenPresents = colIdx;
-                    }
-
-                    if (comma < 0)
-                    {
-                        break;
-                    }
-
-                    remaining = remaining[(comma + 1)..];
-                    colIdx++;
+                    Volatile.Write(ref _colApplication, colIdx);
                 }
+                else if (token.Equals("ProcessID", StringComparison.OrdinalIgnoreCase))
+                {
+                    Volatile.Write(ref _colProcessId, colIdx);
+                }
+                else if (token.Equals("MsBetweenPresents", StringComparison.OrdinalIgnoreCase))
+                {
+                    Volatile.Write(ref _colMsBetweenPresents, colIdx);
+                }
+
+                if (comma < 0)
+                {
+                    break;
+                }
+
+                remaining = remaining[(comma + 1)..];
+                colIdx++;
             }
             return;
         }
 
-        int colApp;
-        int colPid;
-        int colMs;
-        lock (_sync)
+        if (!_etwFpsAuthorized || _instantlyDisabled || !_captureActive)
         {
-            if (!_etwFpsAuthorized || _instantlyDisabled || !_captureActive)
-            {
-                return;
-            }
-
-            colApp = _colApplication;
-            colPid = _colProcessId;
-            colMs = _colMsBetweenPresents;
+            return;
         }
 
+        int colApp = Volatile.Read(ref _colApplication);
+        int colPid = Volatile.Read(ref _colProcessId);
+        int colMs = Volatile.Read(ref _colMsBetweenPresents);
         int maxCol = Math.Max(colApp, Math.Max(colPid, colMs));
         ReadOnlySpan<char> appSpan = default;
         ReadOnlySpan<char> pidSpan = default;
@@ -1316,7 +1463,7 @@ public sealed class PresentMonFpsProvider : ISensorProvider
             return;
         }
 
-        lock (_sync)
+        lock (_aggregationSync)
         {
             if (!_etwFpsAuthorized || _instantlyDisabled || !_captureActive)
             {
@@ -1346,8 +1493,11 @@ public sealed class PresentMonFpsProvider : ISensorProvider
         bool wasActive = _captureActive || _activeProcess is not null;
         _captureActive = false;
         _pendingCrashRestart = false;
-        _aggregator.Clear();
-        _pidFilterCache.Clear();
+        lock (_aggregationSync)
+        {
+            _aggregator.Clear();
+            _pidFilterCache.Clear();
+        }
 
         bool stopNativeFallback = _usingNativeFallback;
         if (_usingNativeFallback)
