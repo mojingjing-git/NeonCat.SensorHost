@@ -529,7 +529,8 @@ public static unsafe class SecurePipeFactory
         {
             if (!Win32PipeInterop.RevertToSelf())
             {
-                throw new Win32Exception(Marshal.GetLastPInvokeError(), "RevertToSelf failed.");
+                Environment.FailFast(
+                    $"RevertToSelf failed with Win32 error {Marshal.GetLastPInvokeError()}; terminating to prevent impersonation token leak.");
             }
         }
     }

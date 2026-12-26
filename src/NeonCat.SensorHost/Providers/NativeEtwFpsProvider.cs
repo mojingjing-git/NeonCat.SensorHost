@@ -29,7 +29,8 @@ public sealed record AggregatedFpsMetrics(
 public sealed class EtwFpsFrameAggregator
 {
     public const long DefaultWindowMs = 2000;
-    public const int DefaultPerPidCapacity = 240;
+    public const int DefaultPerPidCapacity = 2048;
+    public const int MaxPerPidCapacity = 4096;
     public const int MaxTrackedPids = 64;
     public const int TrimmedMeanThreshold = 6;
     public const long FocusStaleThresholdMs = 800;
@@ -39,6 +40,7 @@ public sealed class EtwFpsFrameAggregator
     public const double WarmupSwitchRatio = 1.2;
     public const double SteadyLockSwitchRatio = 2.0;
     private const long ProcessMetadataRevalidateIntervalMs = 1000;
+    private const long PruneThrottleIntervalMs = 250;
 
     private readonly long _windowMs;
     private readonly int _perPidCapacity;
@@ -46,6 +48,8 @@ public sealed class EtwFpsFrameAggregator
     private readonly Func<uint?>? _foregroundPidResolver;
     private readonly Dictionary<uint, PidBucket> _buckets = [];
 
+    private double[] _sortScratch = [];
+    private long _lastFullPruneMs = long.MinValue;
     private uint _focusPid;
     private long _focusLockedAtMs;
 
@@ -58,7 +62,7 @@ public sealed class EtwFpsFrameAggregator
         Func<uint?>? foregroundPidResolver = null)
     {
         _windowMs = Math.Max(250, windowMs);
-        _perPidCapacity = Math.Clamp(perPidCapacity, 16, 1024);
+        _perPidCapacity = Math.Clamp(perPidCapacity, 16, MaxPerPidCapacity);
         _processStartKeyResolver = processStartKeyResolver;
         _foregroundPidResolver = foregroundPidResolver;
     }
@@ -68,6 +72,7 @@ public sealed class EtwFpsFrameAggregator
         _buckets.Clear();
         _focusPid = 0;
         _focusLockedAtMs = 0;
+        _lastFullPruneMs = long.MinValue;
     }
 
     /// <summary>
@@ -86,7 +91,10 @@ public sealed class EtwFpsFrameAggregator
 
         PidBucket bucket = GetOrCreateBucket(processId, monotonicTimestampMs);
         EnqueueFrame(bucket, frameTimeMs, monotonicTimestampMs);
-        PruneStaleBuckets(monotonicTimestampMs);
+        if (_lastFullPruneMs == long.MinValue || monotonicTimestampMs - _lastFullPruneMs >= PruneThrottleIntervalMs)
+        {
+            PruneStaleBuckets(monotonicTimestampMs);
+        }
     }
 
     /// <summary>
@@ -120,7 +128,10 @@ public sealed class EtwFpsFrameAggregator
         bucket.LastPresentTicks = presentQpcTicks;
         bucket.HasLastPresentTicks = true;
         bucket.LastEventMonotonicMs = monotonicTimestampMs;
-        PruneStaleBuckets(monotonicTimestampMs);
+        if (_lastFullPruneMs == long.MinValue || monotonicTimestampMs - _lastFullPruneMs >= PruneThrottleIntervalMs)
+        {
+            PruneStaleBuckets(monotonicTimestampMs);
+        }
     }
 
     public AggregatedFpsMetrics? TryComputeMetrics(long monotonicTimestampMs)
@@ -140,47 +151,52 @@ public sealed class EtwFpsFrameAggregator
             return null;
         }
 
-        double[] frameTimes = new double[selected.Frames.Count];
+        int frameCount = selected.Frames.Count;
+        if (_sortScratch.Length < frameCount)
+        {
+            _sortScratch = new double[Math.Max(frameCount, Math.Max(64, _sortScratch.Length * 2))];
+        }
+
         int idx = 0;
         foreach (FrameEntry f in selected.Frames)
         {
-            frameTimes[idx++] = f.FrameTimeMs;
+            _sortScratch[idx++] = f.FrameTimeMs;
         }
 
-        Array.Sort(frameTimes);
+        Array.Sort(_sortScratch, 0, frameCount);
 
-        bool usedTrimmedMean = frameTimes.Length >= TrimmedMeanThreshold;
+        bool usedTrimmedMean = frameCount >= TrimmedMeanThreshold;
         double avgFrameTime;
         if (usedTrimmedMean)
         {
             double sum = 0.0;
-            int innerCount = frameTimes.Length - 2;
-            for (int i = 1; i < frameTimes.Length - 1; i++)
+            int innerCount = frameCount - 2;
+            for (int i = 1; i < frameCount - 1; i++)
             {
-                sum += frameTimes[i];
+                sum += _sortScratch[i];
             }
             avgFrameTime = sum / innerCount;
         }
         else
         {
             double sum = 0.0;
-            for (int i = 0; i < frameTimes.Length; i++)
+            for (int i = 0; i < frameCount; i++)
             {
-                sum += frameTimes[i];
+                sum += _sortScratch[i];
             }
-            avgFrameTime = sum / frameTimes.Length;
+            avgFrameTime = sum / frameCount;
         }
 
         double fps = avgFrameTime > 0.001 ? 1000.0 / avgFrameTime : 0.0;
-        int p99Index = Math.Clamp((int)Math.Ceiling(frameTimes.Length * 0.99) - 1, 0, frameTimes.Length - 1);
-        double p99FrameTime = frameTimes[p99Index];
+        int p99Index = Math.Clamp((int)Math.Ceiling(frameCount * 0.99) - 1, 0, frameCount - 1);
+        double p99FrameTime = _sortScratch[p99Index];
 
         return new AggregatedFpsMetrics(
             SelectedProcessId: selectedPid,
             Fps: fps,
             AverageFrameTimeMs: avgFrameTime,
             P99FrameTimeMs: p99FrameTime,
-            SampleCount: frameTimes.Length,
+            SampleCount: frameCount,
             UsedTrimmedMean: usedTrimmedMean);
     }
 
@@ -237,6 +253,7 @@ public sealed class EtwFpsFrameAggregator
 
     private void PruneStaleBuckets(long monotonicTimestampMs)
     {
+        _lastFullPruneMs = monotonicTimestampMs;
         List<uint>? toRemove = null;
         foreach (KeyValuePair<uint, PidBucket> kv in _buckets)
         {
@@ -418,6 +435,7 @@ public interface INativeEtwFpsBackend : ISensorProvider
     bool TryEnsureCaptureStarted();
     void StopCapture();
     void DisableImmediately();
+    void SetSystemSuspended(bool suspended) { }
 }
 
 internal unsafe interface INativeFpsTraceApi
@@ -472,6 +490,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
     private readonly Func<uint, (ulong CreationTime, string? ExeBaseName)> _processInfoResolver;
     private readonly EtwFpsFrameAggregator _aggregator;
     private readonly INativeFpsTraceApi _traceApi;
+    private readonly Func<ulong, string, bool>? _stopSessionByHandle;
     private readonly int _stopJoinTimeoutMs;
     private readonly long _qpcFrequency;
     private readonly object _sync = new();
@@ -482,10 +501,11 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
     private bool _starting;
     private bool _etwFpsAuthorized;
     private bool _instantlyDisabled;
+    private bool _systemSuspended;
     private bool _captureActive;
     private int _activationCount;
     private string? _lastStartError;
-    private bool _disposed;
+    private int _disposed;
 
     public string EtwSessionName { get; }
     public SensorCapabilityKind CapabilityKind => SensorCapabilityKind.GameFpsEtw;
@@ -581,7 +601,8 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         int? hostProcessId,
         long? qpcFrequencyOverride,
         INativeFpsTraceApi? traceApi,
-        int stopJoinTimeoutMs = 2000)
+        int stopJoinTimeoutMs = 2000,
+        Func<ulong, string, bool>? stopSessionByHandle = null)
     {
         int pid = hostProcessId ?? Environment.ProcessId;
         EtwSessionName = $"{SessionNamePrefix}{pid}";
@@ -592,6 +613,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         _processInfoResolver = processInfoResolver ?? ResolveProcessCreationAndName;
         _qpcFrequency = qpcFrequencyOverride ?? Stopwatch.Frequency;
         _traceApi = traceApi ?? Win32NativeFpsTraceApi.Instance;
+        _stopSessionByHandle = stopSessionByHandle;
         _stopJoinTimeoutMs = Math.Clamp(stopJoinTimeoutMs, 10, 10_000);
         _aggregator = new EtwFpsFrameAggregator(
             windowMs: EtwFpsFrameAggregator.DefaultWindowMs,
@@ -602,12 +624,12 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
     public bool TryEnsureCaptureStarted()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         Thread? threadToJoin;
         lock (_sync)
         {
-            if (!_etwFpsAuthorized || _instantlyDisabled || _disposed)
+            if (!_etwFpsAuthorized || _instantlyDisabled || _systemSuspended || Volatile.Read(ref _disposed) != 0)
             {
                 return false;
             }
@@ -629,7 +651,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
         lock (_sync)
         {
-            if (!_etwFpsAuthorized || _instantlyDisabled || _disposed)
+            if (!_etwFpsAuthorized || _instantlyDisabled || _systemSuspended || Volatile.Read(ref _disposed) != 0)
             {
                 return false;
             }
@@ -752,7 +774,6 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
                         _activeSession = sessionCtx;
                         _lastStartError = null;
                         _captureActive = true;
-                        Interlocked.Increment(ref _activationCount);
 
                         ulong localConsumer = consumerHandle;
                         nint localLoggerPtr = loggerNamePtr;
@@ -762,14 +783,24 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
                             Name = "NeonCat.NativeEtwFps"
                         };
                         sessionCtx.ProcessingThread = thread;
-                        handedToThread = true;
                         thread.Start();
+                        handedToThread = true;
+                        Interlocked.Increment(ref _activationCount);
                         return true;
                     }
                     finally
                     {
                         if (!handedToThread)
                         {
+                            if (ReferenceEquals(_activeSession, sessionCtx))
+                            {
+                                _activeSession = null;
+                                _captureActive = false;
+                            }
+                            sessionCtx.ProcessingThread = null;
+                            Volatile.Write(ref sessionCtx.StopRequested, 1);
+                            CloseConsumerOnce(sessionCtx);
+                            StopControllerSessionOnce(sessionCtx, isCurrentSession: true);
                             if (ctxHandle.IsAllocated)
                             {
                                 ctxHandle.Free();
@@ -817,6 +848,21 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         JoinThreadOutsideLock(threadToJoin);
     }
 
+    public void SetSystemSuspended(bool suspended)
+    {
+        Thread? threadToJoin = null;
+        lock (_sync)
+        {
+            _systemSuspended = suspended;
+            if (suspended)
+            {
+                threadToJoin = DetachActiveSessionLocked();
+            }
+        }
+
+        JoinThreadOutsideLock(threadToJoin);
+    }
+
     public void EnterIdleSleep()
     {
         StopCapture();
@@ -829,7 +875,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
     public ProviderSampleSnapshot ReadSamples(IReadOnlyCollection<string> requestedMetricIds, long monotonicTimestampMs)
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
         bool needStart;
         lock (_sync)
@@ -838,6 +884,11 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
             {
                 string reason = _instantlyDisabled ? "ETW_FPS_DISABLED_FOR_ANTICHEAT" : "ETW_FPS_NOT_AUTHORIZED";
                 return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.PermissionDenied, reason);
+            }
+
+            if (_systemSuspended)
+            {
+                return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.Unavailable, "SYSTEM_POWER_SUSPENDED");
             }
 
             needStart = !_captureActive || _activeSession?.ProcessingThread is not { IsAlive: true };
@@ -867,6 +918,11 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
             {
                 string reason = _instantlyDisabled ? "ETW_FPS_DISABLED_FOR_ANTICHEAT" : "ETW_FPS_NOT_AUTHORIZED";
                 return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.PermissionDenied, reason);
+            }
+
+            if (_systemSuspended)
+            {
+                return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.Unavailable, "SYSTEM_POWER_SUSPENDED");
             }
 
             AggregatedFpsMetrics? metrics = _aggregator.TryComputeMetrics(monotonicTimestampMs);
@@ -984,9 +1040,11 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
         long nowMs = _monotonicClockMs();
 
+        bool cacheHit = false;
+        bool cachedAllowed = false;
         lock (_sync)
         {
-            if (!_etwFpsAuthorized || _instantlyDisabled || !_captureActive)
+            if (!_etwFpsAuthorized || _instantlyDisabled || _systemSuspended || !_captureActive)
             {
                 return;
             }
@@ -996,32 +1054,50 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
                 return;
             }
 
-            if (!IsPidAllowedCachedLocked(pid, nowMs))
+            if (_pidFilterCache.TryGetValue(pid, out CachedPidFilterEntry cached) &&
+                nowMs - cached.CheckedAtMs < FilterCacheTtlMs)
+            {
+                cacheHit = true;
+                cachedAllowed = cached.Allowed;
+                if (cachedAllowed)
+                {
+                    _aggregator.RecordPresentTimestampTicks(pid, record.EventHeader.TimeStamp, _qpcFrequency, nowMs);
+                }
+            }
+        }
+
+        if (cacheHit)
+        {
+            return;
+        }
+
+        (_, string? exeBaseName) = _processInfoResolver(pid);
+        bool resolvedAllowed = _sessionFilter.IsInteractiveUserProcess(pid, exeBaseName);
+
+        lock (_sync)
+        {
+            if (_pidFilterCache.Count >= MaxFilterCacheEntries)
+            {
+                _pidFilterCache.Clear();
+            }
+
+            _pidFilterCache[pid] = new CachedPidFilterEntry(resolvedAllowed, nowMs);
+
+            if (!_etwFpsAuthorized || _instantlyDisabled || _systemSuspended || !_captureActive)
             {
                 return;
             }
 
-            _aggregator.RecordPresentTimestampTicks(pid, record.EventHeader.TimeStamp, _qpcFrequency, nowMs);
-        }
-    }
+            if (sessionContext is not null && !ReferenceEquals(_activeSession, sessionContext))
+            {
+                return;
+            }
 
-    private bool IsPidAllowedCachedLocked(uint pid, long nowMs)
-    {
-        if (_pidFilterCache.TryGetValue(pid, out CachedPidFilterEntry cached) &&
-            nowMs - cached.CheckedAtMs < FilterCacheTtlMs)
-        {
-            return cached.Allowed;
+            if (resolvedAllowed)
+            {
+                _aggregator.RecordPresentTimestampTicks(pid, record.EventHeader.TimeStamp, _qpcFrequency, nowMs);
+            }
         }
-
-        if (_pidFilterCache.Count >= MaxFilterCacheEntries)
-        {
-            _pidFilterCache.Clear();
-        }
-
-        (_, string? exeBaseName) = _processInfoResolver(pid);
-        bool allowed = _sessionFilter.IsInteractiveUserProcess(pid, exeBaseName);
-        _pidFilterCache[pid] = new CachedPidFilterEntry(allowed, nowMs);
-        return allowed;
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
@@ -1085,9 +1161,11 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         }
         finally
         {
+            bool wasCurrent;
             lock (_sync)
             {
-                if (ReferenceEquals(_activeSession, sessionCtx))
+                wasCurrent = ReferenceEquals(_activeSession, sessionCtx);
+                if (wasCurrent)
                 {
                     _activeSession = null;
                     _captureActive = false;
@@ -1098,6 +1176,9 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
                     _drainingThread = null;
                 }
             }
+
+            StopControllerSessionOnce(sessionCtx, isCurrentSession: wasCurrent);
+            CloseConsumerOnce(sessionCtx);
 
             if (ctxHandle.IsAllocated)
             {
@@ -1130,16 +1211,8 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         }
 
         Volatile.Write(ref session.StopRequested, 1);
-        _etwController.TryStopSession(session.SessionName);
-
-        ulong consumer = session.ConsumerHandle;
-        session.ConsumerHandle = InvalidProcessTraceHandle;
-        session.SessionHandle = 0;
-
-        if (consumer != InvalidProcessTraceHandle)
-        {
-            _ = _traceApi.CloseTrace(consumer);
-        }
+        StopControllerSessionOnce(session, isCurrentSession: true);
+        CloseConsumerOnce(session);
 
         Thread? thread = session.ProcessingThread;
         session.ProcessingThread = null;
@@ -1157,69 +1230,54 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         return null;
     }
 
-    private void JoinThreadOutsideLock(Thread? thread)
+    private void CloseConsumerOnce(FpsTraceSessionContext session)
     {
-        if (thread is null || thread == Thread.CurrentThread || !thread.IsAlive)
+        ulong consumer = Interlocked.Exchange(ref session.ConsumerHandle, InvalidProcessTraceHandle);
+        if (consumer != InvalidProcessTraceHandle)
+        {
+            _ = _traceApi.CloseTrace(consumer);
+        }
+    }
+
+    private void StopControllerSessionOnce(FpsTraceSessionContext session, bool isCurrentSession)
+    {
+        if (Interlocked.Exchange(ref session.ControllerStopped, 1) != 0)
         {
             return;
         }
 
-        if (thread.Join(_stopJoinTimeoutMs))
+        if (_stopSessionByHandle is not null)
         {
-            lock (_sync)
+            _ = _stopSessionByHandle(session.SessionHandle, session.SessionName);
+        }
+        else if (ReferenceEquals(_traceApi, Win32NativeFpsTraceApi.Instance) && session.SessionHandle != 0)
+        {
+            _ = EtwSessionHelpers.StopNativeSessionByHandle(session.SessionHandle);
+        }
+        else if (isCurrentSession)
+        {
+            _ = _etwController.TryStopSession(session.SessionName);
+        }
+    }
+
+    private void JoinThreadOutsideLock(Thread? thread) =>
+        EtwSessionHelpers.JoinThreadOutsideLock(
+            thread,
+            _stopJoinTimeoutMs,
+            _sync,
+            t =>
             {
-                if (ReferenceEquals(_drainingThread, thread))
+                if (ReferenceEquals(_drainingThread, t))
                 {
                     _drainingThread = null;
                 }
-            }
-        }
-    }
+            });
 
-    private static (ulong CreationTime, string? ExeBaseName) ResolveProcessCreationAndName(uint pid)
-    {
-        nint hProc = Win32PipeInterop.OpenProcess(
-            Win32PipeInterop.ProcessQueryLimitedInformation,
-            bInheritHandle: false,
-            dwProcessId: pid);
-        if (hProc == nint.Zero)
-        {
-            return (0UL, null);
-        }
+    private static (ulong CreationTime, string? ExeBaseName) ResolveProcessCreationAndName(uint pid) =>
+        EtwSessionHelpers.ResolveProcessCreationAndName(pid, resolveExeBaseName: true);
 
-        try
-        {
-            ulong creationTime = 0UL;
-            if (Win32PipeInterop.GetProcessTimes(hProc, out Win32PipeInterop.FileTime ct, out _, out _, out _))
-            {
-                creationTime = ct.ToUInt64();
-            }
-
-            string? baseName = null;
-            char* buf = stackalloc char[512];
-            uint len = 512;
-            if (Win32PipeInterop.QueryFullProcessImageName(hProc, 0, buf, ref len) && len > 0)
-            {
-                ReadOnlySpan<char> fullSpan = new(buf, (int)len);
-                int lastSlash = fullSpan.LastIndexOfAny('\\', '/');
-                baseName = lastSlash >= 0 ? new string(fullSpan[(lastSlash + 1)..]) : new string(fullSpan);
-            }
-
-            return (creationTime, baseName);
-        }
-        finally
-        {
-            Win32PipeInterop.CloseHandle(hProc);
-        }
-    }
-
-    private int ExtractPidFromSessionName()
-    {
-        string suffix = EtwSessionName[SessionNamePrefix.Length..];
-        return int.TryParse(suffix, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pid)
-            ? pid
-            : Environment.ProcessId;
-    }
+    private int ExtractPidFromSessionName() =>
+        EtwSessionHelpers.ExtractPidFromSessionName(EtwSessionName, SessionNamePrefix);
 
     private static ProviderSampleSnapshot BuildUnavailableSnapshot(
         IReadOnlyCollection<string> requestedMetricIds,
@@ -1247,12 +1305,11 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
     public void Dispose()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         StopCapture();
     }
 
@@ -1263,6 +1320,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         public NativeEtwFpsProvider Owner { get; } = owner;
         public string SessionName { get; } = sessionName;
         public int StopRequested;
+        public int ControllerStopped;
         public ulong SessionHandle;
         public ulong ConsumerHandle = InvalidProcessTraceHandle;
         public Thread? ProcessingThread;
@@ -1273,26 +1331,29 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         public static readonly Win32NativeFpsTraceApi Instance = new();
 
         public uint StartTrace(out ulong traceHandle, string instanceName, nint properties) =>
-            StartTraceW(out traceHandle, instanceName, properties);
+            EtwSessionHelpers.StartTraceW(out traceHandle, instanceName, properties);
 
         public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) =>
-            EnableTraceEx2(traceHandle, in providerId, controlCode, level, matchAnyKeyword, 0, 0, nint.Zero);
+            EtwSessionHelpers.EnableTraceEx2(traceHandle, in providerId, controlCode, level, matchAnyKeyword, 0, 0, nint.Zero);
 
         public ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error)
         {
-            ulong handle = OpenTraceW(ref logfile);
-            lastWin32Error = handle == InvalidProcessTraceHandle ? Marshal.GetLastPInvokeError() : 0;
-            return handle;
+            fixed (EtwEventTraceLogfileW* pLogfile = &logfile)
+            {
+                ulong handle = EtwSessionHelpers.OpenTraceRaw((nint)pLogfile);
+                lastWin32Error = handle == InvalidProcessTraceHandle ? Marshal.GetLastPInvokeError() : 0;
+                return handle;
+            }
         }
 
         public uint ProcessTrace(ulong consumerHandle)
         {
             ulong handle = consumerHandle;
-            return NativeEtwFpsProvider.ProcessTrace(&handle, 1, nint.Zero, nint.Zero);
+            return EtwSessionHelpers.ProcessTrace(&handle, 1, nint.Zero, nint.Zero);
         }
 
         public uint CloseTrace(ulong consumerHandle) =>
-            NativeEtwFpsProvider.CloseTrace(consumerHandle);
+            EtwSessionHelpers.CloseTrace(consumerHandle);
     }
 
     // Windows SDK x64 ETW structures (evntcons.h / evntrace.h / evntprov.h / timezoneapi.h)
@@ -1435,27 +1496,4 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         public uint IsKernelTrace;
         public nint Context;
     }
-
-    [LibraryImport("advapi32.dll", EntryPoint = "StartTraceW", SetLastError = false, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint StartTraceW(out ulong traceHandle, string instanceName, nint properties);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "EnableTraceEx2", SetLastError = false)]
-    private static partial uint EnableTraceEx2(
-        ulong traceHandle,
-        in Guid providerId,
-        uint controlCode,
-        byte level,
-        ulong matchAnyKeyword,
-        ulong matchAllKeyword,
-        uint timeout,
-        nint enableParameters);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "OpenTraceW", SetLastError = true)]
-    private static partial ulong OpenTraceW(ref EtwEventTraceLogfileW logfile);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "ProcessTrace", SetLastError = false)]
-    private static partial uint ProcessTrace(ulong* handleArray, uint handleCount, nint startTime, nint endTime);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "CloseTrace", SetLastError = false)]
-    private static partial uint CloseTrace(ulong traceHandle);
 }

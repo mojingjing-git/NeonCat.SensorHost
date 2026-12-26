@@ -17,22 +17,47 @@ internal sealed class ServicePowerEventCoordinator : IDisposable
     public const uint PbtApmResumeAutomatic = 0x0012;
     public const int DefaultResumeRebuildDelayMs = 3000;
 
-    private readonly Action _onSuspend;
-    private readonly Action _onResumeRebuild;
+    private readonly Action<long> _onSuspend;
+    private readonly Action<long> _onResumeRebuild;
     private readonly int _resumeDelayMs;
     private readonly object _sync = new();
 
     private CancellationTokenSource? _pendingResumeCts;
+    private readonly HashSet<Task> _inFlightTasks = [];
+    private long _powerEpoch;
+    private bool _desiredSuspended;
     private bool _disposed;
 
     public ServicePowerEventCoordinator(
         Action onSuspend,
         Action onResumeRebuild,
         int resumeDelayMs = DefaultResumeRebuildDelayMs)
+        : this(
+            _ => (onSuspend ?? throw new ArgumentNullException(nameof(onSuspend)))(),
+            _ => (onResumeRebuild ?? throw new ArgumentNullException(nameof(onResumeRebuild)))(),
+            resumeDelayMs)
+    {
+    }
+
+    public ServicePowerEventCoordinator(
+        Action<long> onSuspend,
+        Action<long> onResumeRebuild,
+        int resumeDelayMs = DefaultResumeRebuildDelayMs)
     {
         _onSuspend = onSuspend ?? throw new ArgumentNullException(nameof(onSuspend));
         _onResumeRebuild = onResumeRebuild ?? throw new ArgumentNullException(nameof(onResumeRebuild));
         _resumeDelayMs = Math.Max(0, resumeDelayMs);
+    }
+
+    public long CurrentPowerEpoch
+    {
+        get
+        {
+            lock (_sync)
+            {
+                return _powerEpoch;
+            }
+        }
     }
 
     public void HandlePowerEvent(uint eventType)
@@ -52,6 +77,7 @@ internal sealed class ServicePowerEventCoordinator : IDisposable
     private void OnSuspend()
     {
         CancellationTokenSource? toCancel;
+        long suspendEpoch;
         lock (_sync)
         {
             if (_disposed)
@@ -61,26 +87,46 @@ internal sealed class ServicePowerEventCoordinator : IDisposable
 
             toCancel = _pendingResumeCts;
             _pendingResumeCts = null;
+            suspendEpoch = ++_powerEpoch;
+            _desiredSuspended = true;
         }
 
         CancelAndDispose(toCancel);
 
-        _ = Task.Run(() =>
+        Task? suspendTask = null;
+        suspendTask = Task.Run(() =>
         {
             try
             {
-                _onSuspend();
+                lock (_sync)
+                {
+                    if (_disposed || _powerEpoch != suspendEpoch || !_desiredSuspended)
+                    {
+                        return;
+                    }
+                }
+
+                _onSuspend(suspendEpoch);
             }
             catch
             {
             }
+            finally
+            {
+                if (suspendTask is not null)
+                {
+                    UntrackInFlightTask(suspendTask);
+                }
+            }
         });
+        TrackInFlightTask(suspendTask);
     }
 
     private void ScheduleDebouncedResumeRebuild()
     {
         CancellationTokenSource? previous;
         CancellationTokenSource next;
+        long resumeEpoch;
         lock (_sync)
         {
             if (_disposed)
@@ -91,12 +137,15 @@ internal sealed class ServicePowerEventCoordinator : IDisposable
             previous = _pendingResumeCts;
             next = new CancellationTokenSource();
             _pendingResumeCts = next;
+            resumeEpoch = ++_powerEpoch;
+            _desiredSuspended = false;
         }
 
         CancelAndDispose(previous);
 
         CancellationToken token = next.Token;
-        _ = Task.Run(async () =>
+        Task? resumeTask = null;
+        resumeTask = Task.Run(async () =>
         {
             try
             {
@@ -112,14 +161,14 @@ internal sealed class ServicePowerEventCoordinator : IDisposable
 
                 lock (_sync)
                 {
-                    if (_disposed || !ReferenceEquals(_pendingResumeCts, next))
+                    if (_disposed || !ReferenceEquals(_pendingResumeCts, next) || _powerEpoch != resumeEpoch || _desiredSuspended)
                     {
                         return;
                     }
                     _pendingResumeCts = null;
                 }
 
-                _onResumeRebuild();
+                _onResumeRebuild(resumeEpoch);
             }
             catch (OperationCanceledException)
             {
@@ -130,8 +179,32 @@ internal sealed class ServicePowerEventCoordinator : IDisposable
             finally
             {
                 next.Dispose();
+                if (resumeTask is not null)
+                {
+                    UntrackInFlightTask(resumeTask);
+                }
             }
         });
+        TrackInFlightTask(resumeTask);
+    }
+
+    private void TrackInFlightTask(Task task)
+    {
+        lock (_sync)
+        {
+            if (!_disposed && !task.IsCompleted)
+            {
+                _inFlightTasks.Add(task);
+            }
+        }
+    }
+
+    private void UntrackInFlightTask(Task task)
+    {
+        lock (_sync)
+        {
+            _inFlightTasks.Remove(task);
+        }
     }
 
     private static void CancelAndDispose(CancellationTokenSource? cts)
@@ -153,6 +226,7 @@ internal sealed class ServicePowerEventCoordinator : IDisposable
     public void Dispose()
     {
         CancellationTokenSource? toCancel;
+        Task[] inFlightSnapshot;
         lock (_sync)
         {
             if (_disposed)
@@ -163,9 +237,20 @@ internal sealed class ServicePowerEventCoordinator : IDisposable
             _disposed = true;
             toCancel = _pendingResumeCts;
             _pendingResumeCts = null;
+            inFlightSnapshot = _inFlightTasks.ToArray();
         }
 
         CancelAndDispose(toCancel);
+        if (inFlightSnapshot.Length > 0)
+        {
+            try
+            {
+                _ = Task.WhenAll(inFlightSnapshot).Wait(TimeSpan.FromSeconds(3));
+            }
+            catch
+            {
+            }
+        }
     }
 }
 
@@ -224,7 +309,8 @@ public static unsafe class WindowsServiceRunner
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static void ServiceMainCallback(uint argc, nint argv)
     {
-        s_stopSignal = new ManualResetEventSlim(false);
+        var stopSignal = new ManualResetEventSlim(false);
+        Volatile.Write(ref s_stopSignal, stopSignal);
         s_statusHandle = Win32PipeInterop.RegisterServiceCtrlHandlerEx(
             s_serviceName,
             &ServiceControlHandler,
@@ -232,31 +318,31 @@ public static unsafe class WindowsServiceRunner
 
         if (s_statusHandle == nint.Zero)
         {
-            s_stopSignal.Dispose();
+            Interlocked.Exchange(ref s_stopSignal, null)?.Dispose();
             return;
         }
 
         ReportStatus(Win32PipeInterop.ServiceStartPending, win32ExitCode: 0, waitHintMs: 5000);
 
         HardenedSensorPipeServer? server = null;
+        bool runFailed = false;
         try
         {
             server = new HardenedSensorPipeServer(s_config!);
             s_powerCoordinator = new ServicePowerEventCoordinator(
-                onSuspend: server.OnSystemPowerSuspend,
-                onResumeRebuild: server.OnSystemPowerResumeRebuild,
+                onSuspend: epoch => server.OnSystemPowerSuspend(epoch),
+                onResumeRebuild: epoch => server.OnSystemPowerResumeRebuild(epoch),
                 resumeDelayMs: ServicePowerEventCoordinator.DefaultResumeRebuildDelayMs);
 
             server.Start();
             ReportStatus(Win32PipeInterop.ServiceRunning, win32ExitCode: 0, waitHintMs: 0);
 
-            s_stopSignal.Wait();
+            stopSignal.Wait();
             ReportStatus(Win32PipeInterop.ServiceStopPending, win32ExitCode: 0, waitHintMs: 5000);
         }
         catch
         {
-            ReportStatus(Win32PipeInterop.ServiceStopped, win32ExitCode: 1, waitHintMs: 0);
-            return;
+            runFailed = true;
         }
         finally
         {
@@ -267,33 +353,40 @@ public static unsafe class WindowsServiceRunner
             {
                 server.DisposeAsync().AsTask().GetAwaiter().GetResult();
             }
-            s_stopSignal.Dispose();
-            s_stopSignal = null;
+
+            Interlocked.Exchange(ref s_stopSignal, null)?.Dispose();
         }
 
-        ReportStatus(Win32PipeInterop.ServiceStopped, win32ExitCode: 0, waitHintMs: 0);
+        ReportStatus(Win32PipeInterop.ServiceStopped, runFailed ? 1u : 0u, waitHintMs: 0);
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
     private static uint ServiceControlHandler(uint control, uint eventType, nint eventData, nint context)
     {
-        switch (control)
+        try
         {
-            case Win32PipeInterop.ServiceControlStop:
-            case Win32PipeInterop.ServiceControlShutdown:
-                ReportStatus(Win32PipeInterop.ServiceStopPending, win32ExitCode: 0, waitHintMs: 5000);
-                s_stopSignal?.Set();
-                return Win32PipeInterop.ErrorSuccess;
+            switch (control)
+            {
+                case Win32PipeInterop.ServiceControlStop:
+                case Win32PipeInterop.ServiceControlShutdown:
+                    ReportStatus(Win32PipeInterop.ServiceStopPending, win32ExitCode: 0, waitHintMs: 5000);
+                    Volatile.Read(ref s_stopSignal)?.Set();
+                    return Win32PipeInterop.ErrorSuccess;
 
-            case ServicePowerEventCoordinator.ServiceControlPowerEvent:
-                Volatile.Read(ref s_powerCoordinator)?.HandlePowerEvent(eventType);
-                return Win32PipeInterop.ErrorSuccess;
+                case ServicePowerEventCoordinator.ServiceControlPowerEvent:
+                    Volatile.Read(ref s_powerCoordinator)?.HandlePowerEvent(eventType);
+                    return Win32PipeInterop.ErrorSuccess;
 
-            case Win32PipeInterop.ServiceControlInterrogate:
-                return Win32PipeInterop.ErrorSuccess;
+                case Win32PipeInterop.ServiceControlInterrogate:
+                    return Win32PipeInterop.ErrorSuccess;
 
-            default:
-                return Win32PipeInterop.ErrorSuccess;
+                default:
+                    return Win32PipeInterop.ErrorCallNotImplemented;
+            }
+        }
+        catch
+        {
+            return Win32PipeInterop.ErrorSuccess;
         }
     }
 

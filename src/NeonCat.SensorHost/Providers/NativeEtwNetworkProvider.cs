@@ -268,6 +268,11 @@ public sealed class HostIpExclusionRuleSet
             }
         }
 
+        if (_exactV6.Count > 0 || _cidrV6.Length > 0 || _rangeV6.Length > 0)
+        {
+            return IsMatchIpv6(new UInt128(0UL, 0x0000FFFF_00000000UL | ipv4BigEndian));
+        }
+
         return false;
     }
 
@@ -406,11 +411,26 @@ public sealed class HostIpExclusionRuleSet
             return false;
         }
 
-        // Preserve IPv6 CIDR semantics if an IPv4-mapped IPv6 CIDR like ::ffff:10.0.0.0/104 was supplied.
+        // Normalize IPv4-mapped IPv6 CIDR (::ffff:a.b.c.d/p) uniformly:
+        // p >= 96 collapses to IPv4 /(p - 96); broader p < 96 stays IPv6 CIDR.
         if (ipPart.Contains(':') && !addrV6)
         {
-            addrV6 = true;
-            v6Val = new UInt128(0UL, 0x0000FFFF_00000000UL | v4Val);
+            if (prefix is < 0 or > 128)
+            {
+                error = "INVALID_IPV6_PREFIX_LENGTH";
+                return false;
+            }
+
+            if (prefix >= 96)
+            {
+                prefix -= 96;
+                addrV6 = false;
+            }
+            else
+            {
+                addrV6 = true;
+                v6Val = new UInt128(0UL, 0x0000FFFF_00000000UL | v4Val);
+            }
         }
 
         if (!addrV6)
@@ -802,19 +822,27 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
     private readonly IHostLocalAddressResolver _addressResolver;
     private readonly INativeNetEtwSessionRunner? _customRunner;
     private readonly INativeNetTraceApi _traceApi;
+    private readonly Func<ulong, string, (bool Ok, uint EventsLost)>? _queryEventsLost;
+    private readonly Func<ulong, string, bool>? _stopSessionByHandle;
     private readonly int _stopJoinTimeoutMs;
     private readonly object _sync = new();
-    private readonly ConcurrentDictionary<int, InterfaceDeltaBucket> _perInterfaceBuckets = new();
+
+    private sealed record ActiveSessionSnapshot(
+        bool Enabled,
+        bool CaptureActive,
+        NetTraceSessionContext? Session,
+        NetworkExclusionGenerationState? Generation);
 
     private readonly bool _authorized;
     private NetTraceSessionContext? _activeSession;
     private Thread? _drainingThread;
-    private HostIpExclusionRuleSet _rules = HostIpExclusionRuleSet.Empty;
+    private NetworkExclusionGenerationState? _activeGeneration;
+    private ActiveSessionSnapshot? _activeSnapshot;
+    private long _nextGenerationId;
     private bool _enabled;
-    private int? _targetInterfaceIndex;
-    private string _activeConfigSignature = string.Empty;
     private bool _captureActive;
     private bool _idleSuspended;
+    private bool _systemSuspended;
     private int _activationCount;
     private string _state = "Disabled";
     private string? _detail;
@@ -832,6 +860,13 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
     public long EventsLost => Interlocked.Read(ref _eventsLost);
     public long UnattributedEvents => Interlocked.Read(ref _unattributedEvents);
     public long CopyOrRetransmitSkipped => Interlocked.Read(ref _copyOrRetransmitSkipped);
+
+    private void PublishActiveSnapshotLocked() =>
+        Volatile.Write(
+            ref _activeSnapshot,
+            (_enabled && _captureActive && _activeGeneration is not null)
+                ? new ActiveSessionSnapshot(_enabled, _captureActive, _activeSession, _activeGeneration)
+                : null);
 
     public bool IsCaptureActive
     {
@@ -893,7 +928,9 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         Func<long>? monotonicClockMs,
         int? hostProcessId,
         INativeNetTraceApi? traceApi,
-        int stopJoinTimeoutMs = 2000)
+        int stopJoinTimeoutMs = 2000,
+        Func<ulong, string, (bool Ok, uint EventsLost)>? queryEventsLost = null,
+        Func<ulong, string, bool>? stopSessionByHandle = null)
     {
         _authorized = authorized;
         int pid = hostProcessId ?? Environment.ProcessId;
@@ -903,117 +940,316 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         _addressResolver = addressResolver ?? new WindowsHostLocalAddressResolver(clock);
         _customRunner = customRunner;
         _traceApi = traceApi ?? Win32NativeNetTraceApi.Instance;
+        _queryEventsLost = queryEventsLost;
+        _stopSessionByHandle = stopSessionByHandle;
         _stopJoinTimeoutMs = Math.Clamp(stopJoinTimeoutMs, 10, 10_000);
     }
 
     /// <summary>
-    /// Applies network exclusion configuration and returns the aggregated status DTO with drained Rx/Tx byte deltas.
+    /// Applies network exclusion configuration for session 0 (single-caller direct API).
+    /// </summary>
+    public NetworkExclusionStatusDto Configure(NetworkExclusionConfigDto config) =>
+        ConfigureForSession(sessionId: 0, config).Status;
+
+    /// <summary>
+    /// Applies network exclusion configuration with strict per-session ownership and per-generation counter isolation.
     /// Zero overhead when disabled or rule list is empty: never starts ETW.
     /// </summary>
-    public NetworkExclusionStatusDto Configure(NetworkExclusionConfigDto config)
+    public (NetworkExclusionStatusDto Status, string? ErrorCode) ConfigureForSession(
+        long sessionId,
+        NetworkExclusionConfigDto config)
     {
         ArgumentNullException.ThrowIfNull(config);
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        if (config.TargetInterfaceIndex is < 0)
+        {
+            lock (_sync)
+            {
+                return (BuildStatusSnapshotLocked(generation: null, drainDeltas: false), "INVALID_TARGET_INTERFACE_INDEX");
+            }
+        }
+
         Thread? threadToJoin = null;
         bool needStartCapture = false;
+        bool shouldRefreshResolver = false;
         NetworkExclusionStatusDto? earlyResult = null;
+        string? earlyError = null;
+        NetworkExclusionGenerationState? targetGen = null;
 
         lock (_sync)
         {
             if (!_authorized)
             {
                 threadToJoin = DetachCaptureLocked();
+                _activeGeneration = null;
+                _enabled = false;
+                PublishActiveSnapshotLocked();
                 _state = "PermissionRequired";
                 _detail = "CAPABILITY_NOT_AUTHORIZED";
-                earlyResult = BuildStatusSnapshotLocked(drainDeltas: true);
+                earlyResult = BuildStatusSnapshotLocked(generation: null, drainDeltas: false);
             }
-            else if (!config.Enabled || config.Rules is null || config.Rules.Count == 0)
+            else if (!config.Enabled)
             {
-                _enabled = false;
-                _rules = HostIpExclusionRuleSet.Empty;
-                _targetInterfaceIndex = null;
-                _activeConfigSignature = string.Empty;
-                _idleSuspended = false;
-                threadToJoin = DetachCaptureLocked();
-                ResetAllCountersLocked();
-                _state = "Disabled";
-                _detail = null;
-                earlyResult = BuildStatusSnapshotLocked(drainDeltas: true);
+                if (_activeGeneration is not null && _activeGeneration.OwnerSessionId != sessionId)
+                {
+                    earlyError = "RULES_NOT_ACTIVE";
+                    earlyResult = BuildRejectedStatusLocked();
+                }
+                else
+                {
+                    AccumulateNativeEventsLostLocked(_activeSession, _activeGeneration);
+                    _enabled = false;
+                    _activeGeneration = null;
+                    _idleSuspended = false;
+                    threadToJoin = DetachCaptureLocked();
+                    ResetAllCountersLocked();
+                    _state = _systemSuspended ? "Suspended" : "Disabled";
+                    _detail = _systemSuspended ? "SYSTEM_POWER_SUSPENDED" : null;
+                    earlyResult = BuildStatusSnapshotLocked(generation: null, drainDeltas: false);
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(config.ReuseRuleToken))
+            {
+                string requestedToken = config.ReuseRuleToken.Trim();
+                int? requestedIfIndex = config.TargetInterfaceIndex;
+                NetworkExclusionGenerationState? active = _activeGeneration;
+                bool sessionHealthy = _captureActive &&
+                    (_customRunner is not null
+                        ? _customRunner.IsRunning
+                        : _activeSession?.ProcessingThread is { IsAlive: true });
+
+                if (active is null ||
+                    !_enabled ||
+                    !sessionHealthy ||
+                    active.OwnerSessionId != sessionId ||
+                    active.TargetInterfaceIndex != requestedIfIndex ||
+                    !string.Equals(active.RuleToken, requestedToken, StringComparison.Ordinal))
+                {
+                    // Reject token mismatch/non-owner without stopping or disturbing active ETW capture.
+                    earlyError = "RULES_NOT_ACTIVE";
+                    earlyResult = BuildRejectedStatusLocked();
+                }
+                else
+                {
+                    earlyResult = BuildStatusSnapshotLocked(active, drainDeltas: true);
+                }
+            }
+            else if (config.Rules is null || config.Rules.Count == 0)
+            {
+                if (_activeGeneration is not null && _activeGeneration.OwnerSessionId != sessionId)
+                {
+                    earlyError = "RULES_NOT_ACTIVE";
+                    earlyResult = BuildRejectedStatusLocked();
+                }
+                else
+                {
+                    AccumulateNativeEventsLostLocked(_activeSession, _activeGeneration);
+                    _enabled = false;
+                    _activeGeneration = null;
+                    PublishActiveSnapshotLocked();
+                    _idleSuspended = false;
+                    threadToJoin = DetachCaptureLocked();
+                    ResetAllCountersLocked();
+                    _state = _systemSuspended ? "Suspended" : "Disabled";
+                    _detail = _systemSuspended ? "SYSTEM_POWER_SUSPENDED" : null;
+                    earlyResult = BuildStatusSnapshotLocked(generation: null, drainDeltas: false);
+                }
             }
             else
             {
                 string newSignature = BuildConfigSignature(config);
-                bool configChanged = !string.Equals(newSignature, _activeConfigSignature, StringComparison.Ordinal);
+                NetworkExclusionGenerationState? current = _activeGeneration;
+                bool canReuseGeneration = current is not null &&
+                    current.OwnerSessionId == sessionId &&
+                    string.Equals(current.ConfigSignature, newSignature, StringComparison.Ordinal);
 
-                if (configChanged)
+                if (!canReuseGeneration)
                 {
-                    HostIpExclusionRuleSet compiled = HostIpExclusionRuleSet.Compile(config.Rules);
-                    _rules = compiled;
-                    _targetInterfaceIndex = config.TargetInterfaceIndex is >= 0 ? config.TargetInterfaceIndex : null;
-                    _activeConfigSignature = newSignature;
-                    _enabled = !compiled.IsEmpty;
-
-                    // Discard pre-change byte deltas on rule/interface switch to prevent cross-window distortion.
-                    DrainBucketsLocked();
-
-                    if (compiled.IsEmpty)
+                    if (_activeGeneration is not null && _activeGeneration.OwnerSessionId != sessionId)
                     {
-                        threadToJoin = DetachCaptureLocked();
-                        _state = "Disabled";
-                        _detail = compiled.Diagnostics.Count > 0 ? "NO_VALID_RULES" : null;
-                        earlyResult = BuildStatusSnapshotLocked(drainDeltas: true);
+                        earlyError = "RULES_NOT_ACTIVE";
+                        earlyResult = BuildRejectedStatusLocked();
                     }
                     else
                     {
-                        _addressResolver.Refresh();
+                        HostIpExclusionRuleSet compiled = HostIpExclusionRuleSet.Compile(config.Rules);
+                        if (compiled.IsEmpty)
+                        {
+                            AccumulateNativeEventsLostLocked(_activeSession, _activeGeneration);
+                            _enabled = false;
+                            _activeGeneration = null;
+                            PublishActiveSnapshotLocked();
+                            _idleSuspended = false;
+                            threadToJoin = DetachCaptureLocked();
+                            _state = _systemSuspended ? "Suspended" : "Disabled";
+                            _detail = compiled.Diagnostics.Count > 0 ? "NO_VALID_RULES" : null;
+                            earlyResult = BuildStatusSnapshotLocked(generation: null, drainDeltas: false);
+                        }
+                        else
+                        {
+                            AccumulateNativeEventsLostLocked(_activeSession, _activeGeneration);
+                            long genId = Interlocked.Increment(ref _nextGenerationId);
+                            string token = $"netexcl-{genId}-{Guid.NewGuid():N}";
+                            _activeGeneration = new NetworkExclusionGenerationState(
+                                generationId: genId,
+                                ownerSessionId: sessionId,
+                                ruleToken: token,
+                                configSignature: newSignature,
+                                compiledRules: compiled,
+                                targetInterfaceIndex: config.TargetInterfaceIndex);
+                            if (_activeSession is not null)
+                            {
+                                EstablishEventsLostBaselineLocked(_activeSession, _activeGeneration);
+                            }
+                            _enabled = true;
+                            PublishActiveSnapshotLocked();
+                            shouldRefreshResolver = true;
+                        }
                     }
                 }
 
                 if (earlyResult is null)
                 {
+                    targetGen = _activeGeneration;
                     _idleSuspended = false;
-                    bool sessionHealthy = _captureActive &&
-                        (_customRunner is not null
-                            ? _customRunner.IsRunning
-                            : _activeSession?.ProcessingThread is { IsAlive: true });
-
-                    if (!sessionHealthy)
+                    if (_systemSuspended)
                     {
-                        threadToJoin = DetachCaptureLocked() ?? _drainingThread;
-                        needStartCapture = true;
+                        _state = "Suspended";
+                        _detail = "SYSTEM_POWER_SUSPENDED";
+                        earlyResult = BuildStatusSnapshotLocked(targetGen, drainDeltas: false);
                     }
                     else
                     {
-                        earlyResult = BuildStatusSnapshotLocked(drainDeltas: true);
+                        bool sessionHealthy = _captureActive &&
+                            (_customRunner is not null
+                                ? _customRunner.IsRunning
+                                : _activeSession?.ProcessingThread is { IsAlive: true });
+
+                        if (!sessionHealthy)
+                        {
+                            threadToJoin = DetachCaptureLocked() ?? _drainingThread;
+                            needStartCapture = true;
+                        }
+                        else
+                        {
+                            earlyResult = BuildStatusSnapshotLocked(targetGen, drainDeltas: true);
+                        }
                     }
                 }
             }
+        }
+
+        if (shouldRefreshResolver)
+        {
+            _addressResolver.Refresh();
         }
 
         JoinThreadOutsideLock(threadToJoin);
 
         if (earlyResult is not null)
         {
-            return earlyResult;
+            return (earlyResult, earlyError);
         }
 
         lock (_sync)
         {
-            if (needStartCapture && !_disposed && _authorized && _enabled && !_rules.IsEmpty && !_idleSuspended && !_captureActive)
+            // Re-verify generation identity and owner after cross-lock thread join to prevent cross-session preemption races.
+            if (!ReferenceEquals(_activeGeneration, targetGen) ||
+                _activeGeneration is null ||
+                _activeGeneration.OwnerSessionId != sessionId)
+            {
+                return (BuildRejectedStatusLocked(), "RULES_NOT_ACTIVE");
+            }
+
+            if (needStartCapture && !_disposed && _authorized && _enabled && !_activeGeneration.CompiledRules.IsEmpty && !_idleSuspended && !_systemSuspended && !_captureActive)
             {
                 TryStartCaptureLocked();
             }
 
-            return BuildStatusSnapshotLocked(drainDeltas: true);
+            return (BuildStatusSnapshotLocked(_activeGeneration, drainDeltas: true), null);
         }
     }
 
-    public NetworkExclusionStatusDto DrainStatusSnapshot()
+    public void OnSessionDisconnected(long sessionId)
+    {
+        Thread? threadToJoin = null;
+        lock (_sync)
+        {
+            if (_activeGeneration is not null && _activeGeneration.OwnerSessionId == sessionId)
+            {
+                AccumulateNativeEventsLostLocked(_activeSession, _activeGeneration);
+                _enabled = false;
+                _activeGeneration = null;
+                PublishActiveSnapshotLocked();
+                _idleSuspended = false;
+                threadToJoin = DetachCaptureLocked();
+                _state = _systemSuspended ? "Suspended" : "Disabled";
+                _detail = _systemSuspended ? "SYSTEM_POWER_SUSPENDED" : null;
+            }
+        }
+
+        JoinThreadOutsideLock(threadToJoin);
+    }
+
+    public NetworkExclusionStatusDto DrainStatusSnapshot(long sessionId = 0)
     {
         lock (_sync)
         {
-            return BuildStatusSnapshotLocked(drainDeltas: true);
+            NetworkExclusionGenerationState? active = _activeGeneration;
+            if (active is not null && sessionId != 0 && active.OwnerSessionId != sessionId)
+            {
+                return BuildRejectedStatusLocked();
+            }
+
+            return BuildStatusSnapshotLocked(active, drainDeltas: true);
+        }
+    }
+
+    public void SetSystemSuspended(bool suspended)
+    {
+        Thread? threadToJoin = null;
+        bool shouldStart = false;
+        lock (_sync)
+        {
+            if (suspended)
+            {
+                _systemSuspended = true;
+                if (_captureActive)
+                {
+                    AccumulateNativeEventsLostLocked(_activeSession, _activeGeneration);
+                    threadToJoin = DetachCaptureLocked();
+                }
+                _state = "Suspended";
+                _detail = "SYSTEM_POWER_SUSPENDED";
+            }
+            else
+            {
+                _systemSuspended = false;
+                if (_authorized && _enabled && _activeGeneration is { CompiledRules.IsEmpty: false } && !_idleSuspended && !_disposed && !_captureActive)
+                {
+                    threadToJoin = DetachCaptureLocked() ?? _drainingThread;
+                    shouldStart = true;
+                }
+                else if (!_captureActive && _state == "Suspended")
+                {
+                    _state = "Disabled";
+                    _detail = null;
+                }
+            }
+        }
+
+        JoinThreadOutsideLock(threadToJoin);
+
+        if (shouldStart)
+        {
+            lock (_sync)
+            {
+                if (!_systemSuspended && !_idleSuspended && _authorized && _enabled && _activeGeneration is { CompiledRules.IsEmpty: false } && !_disposed && !_captureActive)
+                {
+                    TryStartCaptureLocked();
+                }
+            }
         }
     }
 
@@ -1024,10 +1260,11 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         {
             if (_captureActive)
             {
+                AccumulateNativeEventsLostLocked(_activeSession, _activeGeneration);
                 _idleSuspended = true;
                 threadToJoin = DetachCaptureLocked();
-                _state = "Disabled";
-                _detail = "IDLE_SLEEP_PAUSED";
+                _state = _systemSuspended ? "Suspended" : "Disabled";
+                _detail = _systemSuspended ? "SYSTEM_POWER_SUSPENDED" : "IDLE_SLEEP_PAUSED";
             }
         }
 
@@ -1040,7 +1277,7 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         bool shouldStart = false;
         lock (_sync)
         {
-            if (_idleSuspended && _authorized && _enabled && !_rules.IsEmpty && !_disposed)
+            if (_idleSuspended && !_systemSuspended && _authorized && _enabled && _activeGeneration is { CompiledRules.IsEmpty: false } && !_disposed)
             {
                 _idleSuspended = false;
                 if (!_captureActive)
@@ -1057,7 +1294,7 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         {
             lock (_sync)
             {
-                if (!_idleSuspended && _authorized && _enabled && !_rules.IsEmpty && !_disposed && !_captureActive)
+                if (!_idleSuspended && !_systemSuspended && _authorized && _enabled && _activeGeneration is { CompiledRules.IsEmpty: false } && !_disposed && !_captureActive)
                 {
                     TryStartCaptureLocked();
                 }
@@ -1279,31 +1516,33 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
             return;
         }
 
-        HostIpExclusionRuleSet rules;
-        int? targetIfIndex;
-        lock (_sync)
+        ActiveSessionSnapshot? snap = Volatile.Read(ref _activeSnapshot);
+        if (snap is null || !snap.Enabled || !snap.CaptureActive)
         {
-            if (!_enabled || !_captureActive)
-            {
-                return;
-            }
-
-            if (sessionContext is not null && !ReferenceEquals(_activeSession, sessionContext))
-            {
-                return;
-            }
-
-            rules = _rules;
-            targetIfIndex = _targetInterfaceIndex;
+            return;
         }
 
-        if (rules.IsEmpty || !rules.IsMatch(remoteAddressNetworkOrder))
+        if (sessionContext is not null && !ReferenceEquals(snap.Session, sessionContext))
+        {
+            return;
+        }
+
+        NetworkExclusionGenerationState? generation = snap.Generation;
+
+        if (generation is null)
+        {
+            return;
+        }
+
+        Interlocked.Increment(ref generation.EventsProcessed);
+
+        if (generation.CompiledRules.IsEmpty || !generation.CompiledRules.IsMatch(remoteAddressNetworkOrder))
         {
             return;
         }
 
         int bucketKey;
-        if (targetIfIndex.HasValue)
+        if (generation.TargetInterfaceIndex.HasValue)
         {
             if (!_addressResolver.TryResolveInterfaceIndex(localAddressNetworkOrder, out int resolvedIf, out _))
             {
@@ -1311,7 +1550,7 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
                 return;
             }
 
-            if (resolvedIf != targetIfIndex.Value)
+            if (resolvedIf != generation.TargetInterfaceIndex.Value)
             {
                 return;
             }
@@ -1325,7 +1564,8 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
                 : AggregateInterfaceKey;
         }
 
-        InterfaceDeltaBucket bucket = _perInterfaceBuckets.GetOrAdd(bucketKey, static _ => new InterfaceDeltaBucket());
+        // Write strictly into the captured generation's own buckets so late ETW events never pollute a newer generation.
+        InterfaceDeltaBucket bucket = generation.Buckets.GetOrAdd(bucketKey, static _ => new InterfaceDeltaBucket());
         if (isSend)
         {
             Interlocked.Add(ref bucket.ExcludedTxBytes, sizeBytes);
@@ -1352,6 +1592,16 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         if (lostCount > 0)
         {
             Interlocked.Add(ref _eventsLost, lostCount);
+            NetworkExclusionGenerationState? active;
+            lock (_sync)
+            {
+                active = _activeGeneration;
+            }
+
+            if (active is not null)
+            {
+                Interlocked.Add(ref active.EventsLost, lostCount);
+            }
         }
     }
 
@@ -1362,6 +1612,7 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
             if (_customRunner.TryStart(EtwSessionName, OnCustomRunnerEvent, OnCustomRunnerEventsLost, out string stateCode, out string? errorDetail))
             {
                 _captureActive = true;
+                PublishActiveSnapshotLocked();
                 _state = string.IsNullOrWhiteSpace(stateCode) ? "Running" : stateCode;
                 _detail = errorDetail;
                 Interlocked.Increment(ref _activationCount);
@@ -1369,6 +1620,7 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
             }
 
             _captureActive = false;
+            PublishActiveSnapshotLocked();
             _state = string.IsNullOrWhiteSpace(stateCode) ? "Faulted" : stateCode;
             _detail = errorDetail;
             return false;
@@ -1379,6 +1631,7 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
             if (_drainingThread.IsAlive)
             {
                 _captureActive = false;
+                PublishActiveSnapshotLocked();
                 _state = "Faulted";
                 _detail = "NATIVE_NET_ETW_SESSION_DRAINING";
                 return false;
@@ -1476,10 +1729,11 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
 
                 sessionCtx.ConsumerHandle = consumerHandle;
                 _activeSession = sessionCtx;
+                EstablishEventsLostBaselineLocked(sessionCtx, _activeGeneration);
                 _captureActive = true;
+                PublishActiveSnapshotLocked();
                 _state = "Running";
                 _detail = null;
-                Interlocked.Increment(ref _activationCount);
 
                 ulong localConsumer = consumerHandle;
                 nint localLoggerPtr = loggerNamePtr;
@@ -1489,14 +1743,25 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
                     Name = "NeonCat.NativeEtwNetwork"
                 };
                 sessionCtx.ProcessingThread = thread;
-                handedToThread = true;
                 thread.Start();
+                handedToThread = true;
+                Interlocked.Increment(ref _activationCount);
                 return true;
             }
             finally
             {
                 if (!handedToThread)
                 {
+                    if (ReferenceEquals(_activeSession, sessionCtx))
+                    {
+                        _activeSession = null;
+                        _captureActive = false;
+                        PublishActiveSnapshotLocked();
+                    }
+                    sessionCtx.ProcessingThread = null;
+                    Volatile.Write(ref sessionCtx.StopRequested, 1);
+                    CloseConsumerOnce(sessionCtx);
+                    StopControllerSessionOnce(sessionCtx, isCurrentSession: true);
                     if (ctxHandle.IsAllocated)
                     {
                         ctxHandle.Free();
@@ -1524,12 +1789,14 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
             }
 
             _captureActive = false;
+            PublishActiveSnapshotLocked();
             return null;
         }
 
         NetTraceSessionContext? session = _activeSession;
         _activeSession = null;
         _captureActive = false;
+        PublishActiveSnapshotLocked();
 
         if (session is null)
         {
@@ -1542,16 +1809,8 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         }
 
         Volatile.Write(ref session.StopRequested, 1);
-        _etwController.TryStopSession(session.SessionName);
-
-        ulong consumer = session.ConsumerHandle;
-        session.ConsumerHandle = InvalidProcessTraceHandle;
-        session.SessionHandle = 0;
-
-        if (consumer != InvalidProcessTraceHandle)
-        {
-            _ = _traceApi.CloseTrace(consumer);
-        }
+        StopControllerSessionOnce(session, isCurrentSession: true);
+        CloseConsumerOnce(session);
 
         Thread? thread = session.ProcessingThread;
         session.ProcessingThread = null;
@@ -1569,24 +1828,18 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         return null;
     }
 
-    private void JoinThreadOutsideLock(Thread? thread)
-    {
-        if (thread is null || thread == Thread.CurrentThread || !thread.IsAlive)
-        {
-            return;
-        }
-
-        if (thread.Join(_stopJoinTimeoutMs))
-        {
-            lock (_sync)
+    private void JoinThreadOutsideLock(Thread? thread) =>
+        EtwSessionHelpers.JoinThreadOutsideLock(
+            thread,
+            _stopJoinTimeoutMs,
+            _sync,
+            t =>
             {
-                if (ReferenceEquals(_drainingThread, thread))
+                if (ReferenceEquals(_drainingThread, t))
                 {
                     _drainingThread = null;
                 }
-            }
-        }
-    }
+            });
 
     private void RunProcessTraceLoop(
         NetTraceSessionContext sessionCtx,
@@ -1603,12 +1856,16 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         }
         finally
         {
+            bool wasCurrent;
             lock (_sync)
             {
-                if (ReferenceEquals(_activeSession, sessionCtx))
+                wasCurrent = ReferenceEquals(_activeSession, sessionCtx);
+                if (wasCurrent)
                 {
+                    AccumulateNativeEventsLostLocked(sessionCtx, _activeGeneration);
                     _activeSession = null;
                     _captureActive = false;
+                    PublishActiveSnapshotLocked();
                 }
 
                 if (ReferenceEquals(_drainingThread, Thread.CurrentThread))
@@ -1616,6 +1873,9 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
                     _drainingThread = null;
                 }
             }
+
+            StopControllerSessionOnce(sessionCtx, isCurrentSession: wasCurrent);
+            CloseConsumerOnce(sessionCtx);
 
             if (ctxHandle.IsAllocated)
             {
@@ -1625,6 +1885,147 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
             if (loggerNamePtr != nint.Zero)
             {
                 Marshal.FreeHGlobal(loggerNamePtr);
+            }
+        }
+    }
+
+    private void CloseConsumerOnce(NetTraceSessionContext session)
+    {
+        ulong consumer = Interlocked.Exchange(ref session.ConsumerHandle, InvalidProcessTraceHandle);
+        if (consumer != InvalidProcessTraceHandle)
+        {
+            _ = _traceApi.CloseTrace(consumer);
+        }
+    }
+
+    private void StopControllerSessionOnce(NetTraceSessionContext session, bool isCurrentSession)
+    {
+        if (Interlocked.Exchange(ref session.ControllerStopped, 1) != 0)
+        {
+            return;
+        }
+
+        if (_stopSessionByHandle is not null)
+        {
+            _ = _stopSessionByHandle(session.SessionHandle, session.SessionName);
+        }
+        else if (ReferenceEquals(_traceApi, Win32NativeNetTraceApi.Instance) && session.SessionHandle != 0)
+        {
+            _ = EtwSessionHelpers.StopNativeSessionByHandle(session.SessionHandle);
+        }
+        else if (isCurrentSession)
+        {
+            _ = _etwController.TryStopSession(session.SessionName);
+        }
+    }
+
+    private (bool Ok, uint EventsLost) QuerySessionEventsLost(NetTraceSessionContext session)
+    {
+        if (Volatile.Read(ref session.StopRequested) != 0 ||
+            Volatile.Read(ref session.ControllerStopped) != 0 ||
+            !ReferenceEquals(_activeSession, session))
+        {
+            return (false, 0u);
+        }
+
+        if (_queryEventsLost is not null)
+        {
+            return _queryEventsLost(session.SessionHandle, session.SessionName);
+        }
+
+        if (!ReferenceEquals(_traceApi, Win32NativeNetTraceApi.Instance) || session.SessionHandle == 0)
+        {
+            return (false, 0u);
+        }
+
+        int propsSize = sizeof(Win32PipeInterop.EventTraceProperties);
+        int nameBytes = (session.SessionName.Length + 2) * 2;
+        int totalSize = propsSize + nameBytes;
+        nint buf = Marshal.AllocHGlobal(totalSize);
+        try
+        {
+            new Span<byte>((void*)buf, totalSize).Clear();
+            Win32PipeInterop.EventTraceProperties props = new()
+            {
+                Wnode = new Win32PipeInterop.WnodeHeader
+                {
+                    BufferSize = (uint)totalSize,
+                    Flags = Win32PipeInterop.WnodeFlagTracedGuid
+                },
+                LoggerNameOffset = (uint)propsSize
+            };
+            Marshal.StructureToPtr(props, buf, fDeleteOld: false);
+            uint err = Win32PipeInterop.ControlTrace(session.SessionHandle, null, buf, Win32PipeInterop.EventTraceControlQuery);
+            if (err != Win32PipeInterop.ErrorSuccess)
+            {
+                return (false, 0u);
+            }
+
+            Win32PipeInterop.EventTraceProperties resultProps = Marshal.PtrToStructure<Win32PipeInterop.EventTraceProperties>(buf);
+            return (true, resultProps.EventsLost);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
+
+    private void EstablishEventsLostBaselineLocked(NetTraceSessionContext session, NetworkExclusionGenerationState? generation)
+    {
+        if (generation is null || !ReferenceEquals(_activeSession, session) || !ReferenceEquals(_activeGeneration, generation))
+        {
+            return;
+        }
+
+        (bool ok, uint currentLost) = QuerySessionEventsLost(session);
+        session.HasQueriedEventsLostBaseline = ok;
+        session.LastQueriedEventsLost = ok ? currentLost : 0u;
+    }
+
+    private void AccumulateNativeEventsLostLocked(NetTraceSessionContext? session, NetworkExclusionGenerationState? generation)
+    {
+        if (session is null || !ReferenceEquals(_activeSession, session))
+        {
+            return;
+        }
+
+        if (generation is not null && !ReferenceEquals(_activeGeneration, generation))
+        {
+            return;
+        }
+
+        (bool ok, uint currentLost) = QuerySessionEventsLost(session);
+        if (!ok || !ReferenceEquals(_activeSession, session) || (generation is not null && !ReferenceEquals(_activeGeneration, generation)))
+        {
+            return;
+        }
+
+        if (!session.HasQueriedEventsLostBaseline)
+        {
+            session.HasQueriedEventsLostBaseline = true;
+            session.LastQueriedEventsLost = currentLost;
+            if (currentLost > 0)
+            {
+                Interlocked.Add(ref _eventsLost, currentLost);
+                if (generation is not null)
+                {
+                    Interlocked.Add(ref generation.EventsLost, currentLost);
+                }
+            }
+            return;
+        }
+
+        long delta = currentLost >= session.LastQueriedEventsLost
+            ? currentLost - session.LastQueriedEventsLost
+            : 0L;
+        session.LastQueriedEventsLost = currentLost;
+
+        if (delta > 0)
+        {
+            Interlocked.Add(ref _eventsLost, delta);
+            if (generation is not null)
+            {
+                Interlocked.Add(ref generation.EventsLost, delta);
             }
         }
     }
@@ -1665,11 +2066,6 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
             GCHandle handle = GCHandle.FromIntPtr(logfile->Context);
             if (handle.IsAllocated && handle.Target is NetTraceSessionContext ctx)
             {
-                if (logfile->EventsLost > 0 && Volatile.Read(ref ctx.StopRequested) == 0)
-                {
-                    Interlocked.Exchange(ref ctx.Owner._eventsLost, logfile->EventsLost);
-                }
-
                 return Volatile.Read(ref ctx.StopRequested) != 0 ? 0u : 1u;
             }
         }
@@ -1680,17 +2076,22 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         return 0u;
     }
 
-    private (long RxDelta, long TxDelta) DrainBucketsLocked()
+    private static (long RxDelta, long TxDelta) DrainBuckets(NetworkExclusionGenerationState? generation)
     {
+        if (generation is null)
+        {
+            return (0L, 0L);
+        }
+
         long totalRx = 0;
         long totalTx = 0;
 
-        foreach (KeyValuePair<int, InterfaceDeltaBucket> kv in _perInterfaceBuckets)
+        foreach (KeyValuePair<int, InterfaceDeltaBucket> kv in generation.Buckets)
         {
             long rx = Interlocked.Exchange(ref kv.Value.ExcludedRxBytes, 0);
             long tx = Interlocked.Exchange(ref kv.Value.ExcludedTxBytes, 0);
 
-            if (!_targetInterfaceIndex.HasValue || kv.Key == _targetInterfaceIndex.Value)
+            if (!generation.TargetInterfaceIndex.HasValue || kv.Key == generation.TargetInterfaceIndex.Value)
             {
                 if (rx > 0) totalRx += rx;
                 if (tx > 0) totalTx += tx;
@@ -1702,25 +2103,41 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
 
     private void ResetAllCountersLocked()
     {
-        _perInterfaceBuckets.Clear();
         Interlocked.Exchange(ref _eventsProcessed, 0);
         Interlocked.Exchange(ref _eventsLost, 0);
         Interlocked.Exchange(ref _unattributedEvents, 0);
         Interlocked.Exchange(ref _copyOrRetransmitSkipped, 0);
     }
 
-    private NetworkExclusionStatusDto BuildStatusSnapshotLocked(bool drainDeltas)
+    private NetworkExclusionStatusDto BuildStatusSnapshotLocked(NetworkExclusionGenerationState? generation, bool drainDeltas)
     {
-        (long rxDelta, long txDelta) = drainDeltas ? DrainBucketsLocked() : (0L, 0L);
+        if (generation is not null)
+        {
+            AccumulateNativeEventsLostLocked(_activeSession, generation);
+        }
+
+        (long rxDelta, long txDelta) = drainDeltas ? DrainBuckets(generation) : (0L, 0L);
         return new NetworkExclusionStatusDto(
             State: _state,
             Detail: _detail is null ? null : DiagnosticRedactor.Redact(_detail),
             ExcludedRxBytesDelta: rxDelta,
             ExcludedTxBytesDelta: txDelta,
-            EventsProcessed: Interlocked.Read(ref _eventsProcessed),
-            EventsLost: Interlocked.Read(ref _eventsLost),
-            ActiveRuleCount: _rules.ActiveRuleCount);
+            EventsProcessed: generation is not null ? Interlocked.Read(ref generation.EventsProcessed) : 0L,
+            EventsLost: generation is not null ? Interlocked.Read(ref generation.EventsLost) : 0L,
+            ActiveRuleCount: generation?.CompiledRules.ActiveRuleCount ?? 0,
+            ActiveRuleToken: generation is not null && _enabled ? generation.RuleToken : null);
     }
+
+    private NetworkExclusionStatusDto BuildRejectedStatusLocked() =>
+        new(
+            State: _state,
+            Detail: "RULES_NOT_ACTIVE",
+            ExcludedRxBytesDelta: 0,
+            ExcludedTxBytesDelta: 0,
+            EventsProcessed: 0,
+            EventsLost: 0,
+            ActiveRuleCount: 0,
+            ActiveRuleToken: null);
 
     private static string BuildConfigSignature(NetworkExclusionConfigDto config)
     {
@@ -1729,13 +2146,8 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         return $"{(config.Enabled ? '1' : '0')}|{target}|{rulesJoined}";
     }
 
-    private int ExtractPidFromSessionName()
-    {
-        string suffix = EtwSessionName[SessionNamePrefix.Length..];
-        return int.TryParse(suffix, NumberStyles.Integer, CultureInfo.InvariantCulture, out int pid)
-            ? pid
-            : Environment.ProcessId;
-    }
+    private int ExtractPidFromSessionName() =>
+        EtwSessionHelpers.ExtractPidFromSessionName(EtwSessionName, SessionNamePrefix);
 
     public readonly record struct DecodedNetTrafficEvent(
         bool IsSend,
@@ -1750,14 +2162,36 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         public long ExcludedTxBytes;
     }
 
+    private sealed class NetworkExclusionGenerationState(
+        long generationId,
+        long ownerSessionId,
+        string ruleToken,
+        string configSignature,
+        HostIpExclusionRuleSet compiledRules,
+        int? targetInterfaceIndex)
+    {
+        public long GenerationId { get; } = generationId;
+        public long OwnerSessionId { get; } = ownerSessionId;
+        public string RuleToken { get; } = ruleToken;
+        public string ConfigSignature { get; } = configSignature;
+        public HostIpExclusionRuleSet CompiledRules { get; } = compiledRules;
+        public int? TargetInterfaceIndex { get; } = targetInterfaceIndex;
+        public ConcurrentDictionary<int, InterfaceDeltaBucket> Buckets { get; } = new();
+        public long EventsProcessed;
+        public long EventsLost;
+    }
+
     private sealed class NetTraceSessionContext(NativeEtwNetworkProvider owner, string sessionName)
     {
         public NativeEtwNetworkProvider Owner { get; } = owner;
         public string SessionName { get; } = sessionName;
         public int StopRequested;
+        public int ControllerStopped;
         public ulong SessionHandle;
         public ulong ConsumerHandle = InvalidProcessTraceHandle;
         public Thread? ProcessingThread;
+        public bool HasQueriedEventsLostBaseline;
+        public uint LastQueriedEventsLost;
     }
 
     private sealed unsafe class Win32NativeNetTraceApi : INativeNetTraceApi
@@ -1765,26 +2199,29 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         public static readonly Win32NativeNetTraceApi Instance = new();
 
         public uint StartTrace(out ulong traceHandle, string instanceName, nint properties) =>
-            StartTraceW(out traceHandle, instanceName, properties);
+            EtwSessionHelpers.StartTraceW(out traceHandle, instanceName, properties);
 
         public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) =>
-            EnableTraceEx2(traceHandle, in providerId, controlCode, level, matchAnyKeyword, 0, 0, nint.Zero);
+            EtwSessionHelpers.EnableTraceEx2(traceHandle, in providerId, controlCode, level, matchAnyKeyword, 0, 0, nint.Zero);
 
         public ulong OpenTrace(ref NetEtwEventTraceLogfileW logfile, out int lastWin32Error)
         {
-            ulong handle = OpenTraceW(ref logfile);
-            lastWin32Error = handle == InvalidProcessTraceHandle ? Marshal.GetLastPInvokeError() : 0;
-            return handle;
+            fixed (NetEtwEventTraceLogfileW* pLogfile = &logfile)
+            {
+                ulong handle = EtwSessionHelpers.OpenTraceRaw((nint)pLogfile);
+                lastWin32Error = handle == InvalidProcessTraceHandle ? Marshal.GetLastPInvokeError() : 0;
+                return handle;
+            }
         }
 
         public uint ProcessTrace(ulong consumerHandle)
         {
             ulong handle = consumerHandle;
-            return NativeEtwNetworkProvider.ProcessTrace(&handle, 1, nint.Zero, nint.Zero);
+            return EtwSessionHelpers.ProcessTrace(&handle, 1, nint.Zero, nint.Zero);
         }
 
         public uint CloseTrace(ulong consumerHandle) =>
-            NativeEtwNetworkProvider.CloseTrace(consumerHandle);
+            EtwSessionHelpers.CloseTrace(consumerHandle);
     }
 
     // Windows SDK x64 ETW structures (evntcons.h / evntrace.h / evntprov.h / timezoneapi.h)
@@ -1927,27 +2364,4 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         public uint IsKernelTrace;
         public nint Context;
     }
-
-    [LibraryImport("advapi32.dll", EntryPoint = "StartTraceW", SetLastError = false, StringMarshalling = StringMarshalling.Utf16)]
-    private static partial uint StartTraceW(out ulong traceHandle, string instanceName, nint properties);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "EnableTraceEx2", SetLastError = false)]
-    private static partial uint EnableTraceEx2(
-        ulong traceHandle,
-        in Guid providerId,
-        uint controlCode,
-        byte level,
-        ulong matchAnyKeyword,
-        ulong matchAllKeyword,
-        uint timeout,
-        nint enableParameters);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "OpenTraceW", SetLastError = true)]
-    private static partial ulong OpenTraceW(ref NetEtwEventTraceLogfileW logfile);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "ProcessTrace", SetLastError = false)]
-    private static partial uint ProcessTrace(ulong* handleArray, uint handleCount, nint startTime, nint endTime);
-
-    [LibraryImport("advapi32.dll", EntryPoint = "CloseTrace", SetLastError = false)]
-    private static partial uint CloseTrace(ulong traceHandle);
 }

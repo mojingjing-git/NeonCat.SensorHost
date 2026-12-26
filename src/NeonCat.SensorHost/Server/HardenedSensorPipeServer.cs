@@ -26,6 +26,7 @@ namespace NeonCat.SensorHost.Server;
 public sealed class HardenedSensorPipeServer : IAsyncDisposable
 {
     public const int MaxObservedClients = 64;
+    public const int MaxConcurrentSessionsPerClientPid = 4;
     public const long DefaultRescanCooldownMs = 5_000;
 
     private readonly SensorHostConfiguration _config;
@@ -45,15 +46,28 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     private readonly long _startedTickMs;
     private readonly object _auditLock = new();
     private readonly object _rescanLock = new();
+    private readonly object _policyLock = new();
+    private readonly object _sampleCacheLock = new();
+    private readonly object _idleTransitionLock = new();
+    private const int MaxIdleSampleCacheEntries = 64;
     private readonly Queue<ClientPipeIdentity> _observedClients = new(MaxObservedClients);
+    private readonly Dictionary<uint, int> _activePidSessionCounts = new();
+    private readonly Dictionary<long, string> _activeSessionSids = new();
+    private string? _activePolicyOwnerSid;
+    private readonly Dictionary<SampleCacheKey, SampleCacheSlot> _sampleCache = new();
     private readonly long _rescanCooldownMs;
 
     private Task? _idleLoopTask;
+    private long _nextSessionId;
+    private long _policyGeneration;
+    private long _providerGeneration;
     private long _sequenceId;
     private long _progressSeq;
     private long _lastSamplingDurationMs;
     private long _lastBatchTimestampMs = long.MinValue;
     private long _lastRescanAcceptedMs = long.MinValue;
+    private long _latestPowerEpoch;
+    private volatile bool _systemSuspended;
     private int _oversizedFrameRejections;
     private int _deepJsonRejections;
     private int _invalidOperationRejections;
@@ -62,7 +76,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     private int _sqosRejections;
     private int _droppedOutboundFrames;
     private int _unhandledSessionErrors;
-    private bool _disposed;
+    private int _disposed;
 
     public string PipeName => _config.PipeName;
     public SafePipeHandle PrimaryPipeHandle => _primaryPipeHandle;
@@ -152,7 +166,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
 
     public void Start()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         if (_acceptLoopTasks.Count > 0)
         {
             throw new InvalidOperationException("HardenedSensorPipeServer is already running.");
@@ -193,15 +207,23 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     /// </summary>
     public bool EvaluateIdleSleepNow()
     {
-        if (_idleController.EvaluateIdleTransition())
+        lock (_idleTransitionLock)
         {
-            _lhmProvider.EnterIdleSleep();
-            _fpsProvider.EnterIdleSleep();
-            _networkExclusionProvider.EnterIdleSleep();
-            return true;
-        }
+            if (Volatile.Read(ref _disposed) != 0 || _systemSuspended)
+            {
+                return false;
+            }
 
-        return false;
+            if (_idleController.EvaluateIdleTransition())
+            {
+                _lhmProvider.EnterIdleSleep();
+                _fpsProvider.EnterIdleSleep();
+                _networkExclusionProvider.EnterIdleSleep();
+                return true;
+            }
+
+            return false;
+        }
     }
 
     /// <summary>
@@ -215,31 +237,74 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
     /// <summary>
     /// Pauses hardware handles before Windows system sleep (PBT_APMSUSPEND).
     /// </summary>
-    public void OnSystemPowerSuspend()
-    {
-        if (_disposed)
-        {
-            return;
-        }
+    public void OnSystemPowerSuspend() => OnSystemPowerSuspend(powerEpoch: null);
 
-        _lhmProvider.OnSystemPowerSuspend();
-        _fpsProvider.EnterIdleSleep();
-        _networkExclusionProvider.EnterIdleSleep();
+    public void OnSystemPowerSuspend(long? powerEpoch)
+    {
+        lock (_idleTransitionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (powerEpoch.HasValue)
+            {
+                if (powerEpoch.Value < _latestPowerEpoch)
+                {
+                    return;
+                }
+
+                _latestPowerEpoch = powerEpoch.Value;
+            }
+
+            _systemSuspended = true;
+            _lhmProvider.OnSystemPowerSuspend();
+            _fpsProvider.SetSystemSuspended(true);
+            _networkExclusionProvider.SetSystemSuspended(true);
+            BumpProviderGeneration();
+        }
     }
 
     /// <summary>
-    /// Safely rebuilds LHM hardware handles after Windows power resume delay (PBT_APMRESUMEAUTOMATIC).
+    /// Reconciles system-power suspension state across all providers after Windows resume,
+    /// gating expensive hardware reopening on active subscriber demand.
     /// </summary>
-    public void OnSystemPowerResumeRebuild()
-    {
-        if (_disposed)
-        {
-            return;
-        }
+    public void OnSystemPowerResumeRebuild() => OnSystemPowerResumeRebuild(powerEpoch: null);
 
-        _lhmProvider.OnSystemPowerResumeRebuild(_monotonicClockMs());
-        _fpsProvider.WakeFromIdle();
-        _networkExclusionProvider.WakeFromIdle();
+    public void OnSystemPowerResumeRebuild(long? powerEpoch)
+    {
+        lock (_idleTransitionLock)
+        {
+            if (Volatile.Read(ref _disposed) != 0)
+            {
+                return;
+            }
+
+            if (powerEpoch.HasValue)
+            {
+                if (powerEpoch.Value < _latestPowerEpoch)
+                {
+                    return;
+                }
+
+                _latestPowerEpoch = powerEpoch.Value;
+            }
+
+            _systemSuspended = false;
+            bool hasSubscribers = _idleController.ActiveSubscribers > 0;
+            _lhmProvider.ClearSystemPowerSuspend(reopenHardwareNow: hasSubscribers, _monotonicClockMs());
+            _fpsProvider.SetSystemSuspended(false);
+            _networkExclusionProvider.SetSystemSuspended(false);
+            if (hasSubscribers && !_idleController.IsIdleSleeping)
+            {
+                _lhmProvider.WakeFromIdle();
+                _fpsProvider.WakeFromIdle();
+                _networkExclusionProvider.WakeFromIdle();
+            }
+
+            BumpProviderGeneration();
+        }
     }
 
     private async Task IdleMonitorLoopAsync(CancellationToken ct)
@@ -285,6 +350,24 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                 {
                     break;
                 }
+
+                try
+                {
+                    _ = Win32PipeInterop.DisconnectNamedPipe(serverPipeHandle);
+                }
+                catch
+                {
+                }
+
+                try
+                {
+                    await Task.Delay(50, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                {
+                    break;
+                }
+
                 continue;
             }
 
@@ -296,7 +379,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             {
                 break;
             }
-            catch (ObjectDisposedException) when (ct.IsCancellationRequested || _disposed)
+            catch (ObjectDisposedException) when (ct.IsCancellationRequested || Volatile.Read(ref _disposed) != 0)
             {
                 break;
             }
@@ -328,37 +411,53 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         NamedPipeServerStream pipeStream,
         CancellationToken ct)
     {
+        long sessionId = Interlocked.Increment(ref _nextSessionId);
         bool identityChecked = false;
-        bool hasSubscribedInSession = false;
+        ClientPipeIdentity? trackedIdentity = null;
+        bool waitForClientDrainOnClose = false;
+        int subscribedFlag = 0;
 
         int queueCapacity = Math.Clamp(_config.OutboundSendQueueCapacity, 1, 256);
         Channel<SensorPipeResponse> outboundQueue = Channel.CreateBounded<SensorPipeResponse>(
             new BoundedChannelOptions(queueCapacity)
             {
-                FullMode = BoundedChannelFullMode.DropOldest,
+                FullMode = BoundedChannelFullMode.Wait,
                 SingleReader = true,
                 SingleWriter = false
             });
 
         using CancellationTokenSource sessionCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        Task writerTask = RunBoundedWriterAsync(pipeStream, outboundQueue.Reader, sessionCts.Token);
+        int writeTimeoutMs = Math.Clamp(_config.OutboundWriteTimeoutMs, 250, 30_000);
+        int firstFrameTimeoutMs = Math.Clamp(_config.FirstFrameTimeoutMs, 250, 60_000);
+        int idleTimeoutMs = Math.Clamp(_config.SessionIdleTimeoutMs, 500, 300_000);
+
+        Task writerTask = RunBoundedWriterAsync(pipeStream, outboundQueue.Reader, writeTimeoutMs, sessionCts);
 
         try
         {
             while (!sessionCts.IsCancellationRequested && pipeStream.IsConnected)
             {
                 SensorPipeRequest? request;
+                using CancellationTokenSource frameDeadlineCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
+                frameDeadlineCts.CancelAfter(identityChecked ? idleTimeoutMs : firstFrameTimeoutMs);
                 try
                 {
                     request = await LengthPrefixedFrameCodec.ReadFrameAsync(
                         pipeStream,
                         SensorProtocolJsonContext.Default.SensorPipeRequest,
-                        sessionCts.Token).ConfigureAwait(false);
+                        frameDeadlineCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!sessionCts.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    // Per-frame read deadline expired: terminate only this session without cancelling server _cts.
+                    sessionCts.Cancel();
+                    return;
                 }
                 catch (InvalidDataException)
                 {
                     // Oversized (> 64 KiB) or non-positive frame header: terminate immediately.
                     Interlocked.Increment(ref _oversizedFrameRejections);
+                    TryCancelSessionCts(sessionCts);
                     return;
                 }
                 catch (JsonException ex)
@@ -374,18 +473,21 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                     }
 
                     string errorCode = isDepth ? "JSON_DEPTH_EXCEEDED" : "INVALID_JSON_OR_OPERATION";
-                    await EnqueueResponseAsync(
+                    waitForClientDrainOnClose = await TryEnqueueResponseAsync(
                         outboundQueue,
                         BuildErrorResponse(string.Empty, errorCode),
-                        sessionCts.Token).ConfigureAwait(false);
+                        writeTimeoutMs,
+                        sessionCts).ConfigureAwait(false);
                     break;
                 }
                 catch (EndOfStreamException)
                 {
+                    TryCancelSessionCts(sessionCts);
                     return;
                 }
                 catch (IOException)
                 {
+                    TryCancelSessionCts(sessionCts);
                     return;
                 }
 
@@ -394,25 +496,33 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                     return;
                 }
 
-                // First-frame security inspection: SQOS + client SID + client session isolation
+                // First-frame security inspection: SQOS + client SID + client session isolation + per-PID limit
                 if (!identityChecked)
                 {
                     identityChecked = true;
-                    (bool allowed, string? rejectCode) = VerifyClientIdentityAndIsolation(serverPipeHandle);
+                    (bool allowed, string? rejectCode, ClientPipeIdentity? verifiedIdentity) = VerifyClientIdentityAndIsolation(serverPipeHandle, sessionId);
                     if (!allowed)
                     {
-                        await EnqueueResponseAsync(
+                        waitForClientDrainOnClose = await TryEnqueueResponseAsync(
                             outboundQueue,
                             BuildErrorResponse(request.RequestId ?? string.Empty, rejectCode ?? "CLIENT_ISOLATION_DENIED"),
-                            sessionCts.Token).ConfigureAwait(false);
+                            writeTimeoutMs,
+                            sessionCts).ConfigureAwait(false);
                         break;
                     }
+
+                    trackedIdentity = verifiedIdentity;
                 }
 
                 SensorPipeResponse response;
                 try
                 {
-                    response = ProcessRequest(request, ref hasSubscribedInSession);
+                    response = await ProcessRequestAsync(request, sessionId, trackedIdentity?.ClientUserSid, () => Interlocked.Exchange(ref subscribedFlag, 1) == 0, () => Interlocked.Exchange(ref subscribedFlag, 0) == 1, sessionCts.Token)
+                        .ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (sessionCts.IsCancellationRequested)
+                {
+                    return;
                 }
                 catch (Exception)
                 {
@@ -420,20 +530,47 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                     response = BuildErrorResponse(request.RequestId ?? string.Empty, "INTERNAL_SERVER_ERROR");
                 }
 
-                await EnqueueResponseAsync(outboundQueue, response, sessionCts.Token).ConfigureAwait(false);
+                if (!await TryEnqueueResponseAsync(outboundQueue, response, writeTimeoutMs, sessionCts).ConfigureAwait(false))
+                {
+                    return;
+                }
             }
         }
         finally
         {
-            if (hasSubscribedInSession)
+            if (Interlocked.Exchange(ref subscribedFlag, 0) == 1)
             {
                 _idleController.OnSubscriberRemoved();
             }
 
+            if (trackedIdentity is not null)
+            {
+                ReleaseTrackedClientSession(sessionId, trackedIdentity);
+            }
+
+            _networkExclusionProvider.OnSessionDisconnected(sessionId);
+
             outboundQueue.Writer.TryComplete();
+            if (sessionCts.IsCancellationRequested && pipeStream.IsConnected)
+            {
+                // Interrupt any blocked outbound pipe write BEFORE awaiting writerTask teardown.
+                try { pipeStream.Disconnect(); } catch { }
+            }
+
+            bool writerCompletedCleanly = false;
             try
             {
-                await writerTask.ConfigureAwait(false);
+                await writerTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false);
+                writerCompletedCleanly = true;
+            }
+            catch (TimeoutException)
+            {
+                TryCancelSessionCts(sessionCts);
+                if (pipeStream.IsConnected)
+                {
+                    try { pipeStream.Disconnect(); } catch { }
+                }
+                try { await writerTask.ConfigureAwait(false); } catch { }
             }
             catch (OperationCanceledException)
             {
@@ -447,7 +584,27 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             catch (Exception)
             {
                 Interlocked.Increment(ref _unhandledSessionErrors);
-                sessionCts.Cancel();
+                TryCancelSessionCts(sessionCts);
+            }
+
+            if (writerCompletedCleanly && waitForClientDrainOnClose && !sessionCts.IsCancellationRequested && pipeStream.IsConnected)
+            {
+                using CancellationTokenSource drainCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                drainCts.CancelAfter(250);
+                try
+                {
+                    byte[] eofProbe = new byte[1];
+                    _ = await pipeStream.ReadAsync(eofProbe, drainCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                }
+                catch (IOException)
+                {
+                }
+                catch (ObjectDisposedException)
+                {
+                }
             }
         }
     }
@@ -466,41 +623,97 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         return channel.Writer.TryWrite(response);
     }
 
-    private ValueTask EnqueueResponseAsync(
+    private async ValueTask<bool> TryEnqueueResponseAsync(
         Channel<SensorPipeResponse> outboundQueue,
         SensorPipeResponse response,
-        CancellationToken ct)
+        int writeTimeoutMs,
+        CancellationTokenSource sessionCts)
     {
-        int capacity = Math.Clamp(_config.OutboundSendQueueCapacity, 1, 256);
-        if (outboundQueue.Reader.Count >= capacity)
+        using CancellationTokenSource writeCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
+        writeCts.CancelAfter(writeTimeoutMs);
+        try
+        {
+            await outboundQueue.Writer.WriteAsync(response, writeCts.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch (OperationCanceledException)
         {
             Interlocked.Increment(ref _droppedOutboundFrames);
+            TryCancelSessionCts(sessionCts);
+            return false;
         }
-
-        return outboundQueue.Writer.WriteAsync(response, ct);
+        catch (ChannelClosedException)
+        {
+            return false;
+        }
     }
 
-    private static async Task RunBoundedWriterAsync(
+    private static void TryCancelSessionCts(CancellationTokenSource sessionCts)
+    {
+        try
+        {
+            sessionCts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task RunBoundedWriterAsync(
         NamedPipeServerStream pipeStream,
         ChannelReader<SensorPipeResponse> reader,
-        CancellationToken ct)
+        int writeTimeoutMs,
+        CancellationTokenSource sessionCts)
     {
-        await foreach (SensorPipeResponse response in reader.ReadAllAsync(ct).ConfigureAwait(false))
+        try
         {
-            if (!pipeStream.IsConnected)
+            await foreach (SensorPipeResponse response in reader.ReadAllAsync(sessionCts.Token).ConfigureAwait(false))
             {
-                break;
-            }
+                if (!pipeStream.IsConnected)
+                {
+                    break;
+                }
 
-            await LengthPrefixedFrameCodec.WriteFrameAsync(
-                pipeStream,
-                response,
-                SensorProtocolJsonContext.Default.SensorPipeResponse,
-                ct).ConfigureAwait(false);
+                using CancellationTokenSource writeCts = CancellationTokenSource.CreateLinkedTokenSource(sessionCts.Token);
+                writeCts.CancelAfter(writeTimeoutMs);
+                try
+                {
+                    await LengthPrefixedFrameCodec.WriteFrameAsync(
+                        pipeStream,
+                        response,
+                        SensorProtocolJsonContext.Default.SensorPipeResponse,
+                        writeCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!sessionCts.IsCancellationRequested)
+                {
+                    Interlocked.Increment(ref _droppedOutboundFrames);
+                    TryCancelSessionCts(sessionCts);
+                    if (pipeStream.IsConnected)
+                    {
+                        try { pipeStream.Disconnect(); } catch { }
+                    }
+                    break;
+                }
+                catch (IOException)
+                {
+                    TryCancelSessionCts(sessionCts);
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    TryCancelSessionCts(sessionCts);
+                    break;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
     }
 
-    private (bool Allowed, string? RejectErrorCode) VerifyClientIdentityAndIsolation(SafePipeHandle serverPipeHandle)
+    private (bool Allowed, string? RejectErrorCode, ClientPipeIdentity? Identity) VerifyClientIdentityAndIsolation(
+        SafePipeHandle serverPipeHandle,
+        long sessionId)
     {
         ClientPipeIdentity identity;
         try
@@ -510,16 +723,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         catch
         {
             Interlocked.Increment(ref _clientIsolationRejections);
-            return (false, "CLIENT_IDENTITY_INSPECTION_FAILED");
-        }
-
-        lock (_auditLock)
-        {
-            while (_observedClients.Count >= MaxObservedClients)
-            {
-                _observedClients.Dequeue();
-            }
-            _observedClients.Enqueue(identity);
+            return (false, "CLIENT_IDENTITY_INSPECTION_FAILED", null);
         }
 
         // Enforce SQOS anti-impersonation (SecurityAnonymous=0 or SecurityIdentification=1)
@@ -527,7 +731,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             identity.TokenImpersonationLevel > Win32PipeInterop.SecurityImpersonationLevelIdentification)
         {
             Interlocked.Increment(ref _sqosRejections);
-            return (false, "CLIENT_SQOS_IMPERSONATION_REJECTED");
+            return (false, "CLIENT_SQOS_IMPERSONATION_REJECTED", null);
         }
 
         // Enforce Client SID isolation if configured
@@ -535,7 +739,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             !_allowedClientSidStrings.Contains(identity.ClientUserSid))
         {
             Interlocked.Increment(ref _clientIsolationRejections);
-            return (false, "CLIENT_SID_NOT_AUTHORIZED");
+            return (false, "CLIENT_SID_NOT_AUTHORIZED", null);
         }
 
         // Enforce Client Session isolation if configured
@@ -543,21 +747,149 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             identity.ClientSessionId != _config.AllowedClientSessionId.Value)
         {
             Interlocked.Increment(ref _clientIsolationRejections);
-            return (false, "CLIENT_SESSION_NOT_AUTHORIZED");
+            return (false, "CLIENT_SESSION_NOT_AUTHORIZED", null);
         }
 
         if (_config.EnforceInteractiveClientSession && identity.ClientSessionId == 0)
         {
             Interlocked.Increment(ref _clientIsolationRejections);
-            return (false, "CLIENT_NON_INTERACTIVE_SESSION_REJECTED");
+            return (false, "CLIENT_NON_INTERACTIVE_SESSION_REJECTED", null);
         }
 
-        return (true, null);
+        lock (_auditLock)
+        {
+            int activeForPid = _activePidSessionCounts.TryGetValue(identity.ClientProcessId, out int curCount) ? curCount : 0;
+            if (activeForPid >= MaxConcurrentSessionsPerClientPid)
+            {
+                Interlocked.Increment(ref _clientIsolationRejections);
+                return (false, "CLIENT_PID_SESSION_LIMIT_EXCEEDED", null);
+            }
+
+            _activePidSessionCounts[identity.ClientProcessId] = activeForPid + 1;
+            while (_observedClients.Count >= MaxObservedClients)
+            {
+                _observedClients.Dequeue();
+            }
+            _observedClients.Enqueue(identity);
+        }
+
+        lock (_policyLock)
+        {
+            _activeSessionSids[sessionId] = identity.ClientUserSid;
+            _activePolicyOwnerSid ??= identity.ClientUserSid;
+        }
+
+        return (true, null, identity);
     }
 
-    private SensorPipeResponse ProcessRequest(SensorPipeRequest request, ref bool hasSubscribedInSession)
+    private void ReleaseTrackedClientSession(long sessionId, ClientPipeIdentity identity)
     {
-        // Authoritative NeonCat.Protocol validator (protocol major, requestId, Enum.IsDefined, metric quota)
+        lock (_auditLock)
+        {
+            if (_activePidSessionCounts.TryGetValue(identity.ClientProcessId, out int cur))
+            {
+                if (cur <= 1)
+                {
+                    _activePidSessionCounts.Remove(identity.ClientProcessId);
+                }
+                else
+                {
+                    _activePidSessionCounts[identity.ClientProcessId] = cur - 1;
+                }
+            }
+        }
+
+        lock (_policyLock)
+        {
+            _activeSessionSids.Remove(sessionId);
+            if (_activeSessionSids.Count == 0)
+            {
+                _activePolicyOwnerSid = null;
+            }
+            else if (string.Equals(_activePolicyOwnerSid, identity.ClientUserSid, StringComparison.Ordinal))
+            {
+                bool ownerStillPresent = false;
+                foreach (string remainingSid in _activeSessionSids.Values)
+                {
+                    if (string.Equals(remainingSid, identity.ClientUserSid, StringComparison.Ordinal))
+                    {
+                        ownerStillPresent = true;
+                        break;
+                    }
+                }
+
+                if (!ownerStillPresent)
+                {
+                    _activePolicyOwnerSid = null;
+                }
+            }
+        }
+    }
+
+    private void ApplyProbePolicyUnified(SensorProbePolicyDto? policy, string? clientSid = null)
+    {
+        if (policy is null || !IsCapabilityAuthorized(SensorCapabilityKind.AdvancedHardwareSensors))
+        {
+            return;
+        }
+
+        lock (_policyLock)
+        {
+            if (!string.IsNullOrEmpty(clientSid))
+            {
+                if (!string.IsNullOrEmpty(_activePolicyOwnerSid) &&
+                    !string.Equals(_activePolicyOwnerSid, clientSid, StringComparison.Ordinal))
+                {
+                    return;
+                }
+
+                _activePolicyOwnerSid ??= clientSid;
+            }
+
+            if (_lhmProvider.ApplyProbePolicy(policy))
+            {
+                Interlocked.Increment(ref _policyGeneration);
+            }
+        }
+    }
+
+    private void BumpProviderGeneration()
+    {
+        Interlocked.Increment(ref _providerGeneration);
+        lock (_sampleCacheLock)
+        {
+            List<SampleCacheKey>? idleKeys = null;
+            foreach (KeyValuePair<SampleCacheKey, SampleCacheSlot> kv in _sampleCache)
+            {
+                if (kv.Value.InFlight is null)
+                {
+                    idleKeys ??= [];
+                    idleKeys.Add(kv.Key);
+                }
+            }
+
+            if (idleKeys is not null)
+            {
+                foreach (SampleCacheKey k in idleKeys)
+                {
+                    _sampleCache.Remove(k);
+                }
+            }
+        }
+    }
+
+    private long ReadCurrentProviderGeneration() =>
+        Volatile.Read(ref _providerGeneration) + _lhmProvider.CatalogVersion;
+
+    private async ValueTask<SensorPipeResponse> ProcessRequestAsync(
+        SensorPipeRequest request,
+        long sessionId,
+        string? clientSid,
+        Func<bool> tryMarkSubscribed,
+        Func<bool> tryMarkUnsubscribed,
+        CancellationToken sessionCt)
+    {
+        // Authoritative NeonCat.Protocol validator (protocol major, requestId, Enum.IsDefined, metric quota, interval, network exclusion)
         if (!SensorProtocolValidator.TryValidateRequest(request, out string? validationError))
         {
             if (string.Equals(validationError, "OPERATION_NOT_ALLOWED", StringComparison.Ordinal))
@@ -577,14 +909,14 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
 
         return request.Operation switch
         {
-            SensorPipeOperation.Hello => HandleHello(request),
+            SensorPipeOperation.Hello => HandleHello(request, clientSid),
             SensorPipeOperation.GetCapabilities => HandleGetCapabilities(request),
-            SensorPipeOperation.Subscribe => HandleSubscribe(request, ref hasSubscribedInSession),
+            SensorPipeOperation.Subscribe => await HandleSubscribeAsync(request, clientSid, tryMarkSubscribed, sessionCt).ConfigureAwait(false),
             SensorPipeOperation.GetDiagnostics => HandleGetDiagnostics(request),
-            SensorPipeOperation.Unsubscribe => HandleUnsubscribe(request, ref hasSubscribedInSession),
-            SensorPipeOperation.GetCatalogPage => HandleGetCatalogPage(request),
-            SensorPipeOperation.RequestRescan => HandleRequestRescan(request),
-            SensorPipeOperation.ConfigureNetworkExclusion => HandleConfigureNetworkExclusion(request),
+            SensorPipeOperation.Unsubscribe => HandleUnsubscribe(request, tryMarkUnsubscribed),
+            SensorPipeOperation.GetCatalogPage => HandleGetCatalogPage(request, clientSid),
+            SensorPipeOperation.RequestRescan => HandleRequestRescan(request, clientSid),
+            SensorPipeOperation.ConfigureNetworkExclusion => HandleConfigureNetworkExclusion(request, sessionId),
             _ => RejectUnknownOperation(request)
         };
     }
@@ -595,12 +927,9 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         return BuildErrorResponse(request.RequestId, "OPERATION_NOT_ALLOWED");
     }
 
-    private SensorPipeResponse HandleHello(SensorPipeRequest request)
+    private SensorPipeResponse HandleHello(SensorPipeRequest request, string? clientSid)
     {
-        if (request.ProbePolicy is not null)
-        {
-            _lhmProvider.ApplyProbePolicy(request.ProbePolicy);
-        }
+        ApplyProbePolicyUnified(request.ProbePolicy, clientSid);
 
         return new SensorPipeResponse(
             ProtocolMajor: SensorProtocolConstants.ProtocolMajor,
@@ -613,6 +942,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
 
     private SensorPipeResponse HandleGetCapabilities(SensorPipeRequest request)
     {
+        _ = _lhmProvider.RefreshDriverStatus();
         List<SensorCapabilityDescriptor> descriptors = [];
 
         foreach (SensorCapabilityKind kind in Enum.GetValues<SensorCapabilityKind>())
@@ -620,28 +950,35 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             bool authorized = IsCapabilityAuthorized(kind);
             bool available;
             string statusCode;
+            IReadOnlyList<string> providedMetrics;
 
             switch (kind)
             {
                 case SensorCapabilityKind.BaselineUserMode:
-                    available = authorized;
-                    statusCode = authorized ? "OK" : "CAPABILITY_NOT_AUTHORIZED";
+                    // Baseline user-mode metrics are collected directly by NeonCat.Desktop.
+                    available = false;
+                    statusCode = authorized ? "BASELINE_COLLECTED_IN_DESKTOP" : "CAPABILITY_NOT_AUTHORIZED";
+                    providedMetrics = Array.Empty<string>();
                     break;
                 case SensorCapabilityKind.AdvancedHardwareSensors:
                     available = authorized && _lhmProvider.IsAvailable;
                     statusCode = !authorized ? "CAPABILITY_NOT_AUTHORIZED" : _lhmProvider.StatusCode;
+                    providedMetrics = SensorMetricCatalog.GetMetricsForCapability(kind);
                     break;
                 case SensorCapabilityKind.GameFpsEtw:
                     available = authorized && _fpsProvider.IsAvailable;
                     statusCode = !authorized ? "CAPABILITY_NOT_AUTHORIZED" : _fpsProvider.StatusCode;
+                    providedMetrics = SensorMetricCatalog.GetMetricsForCapability(kind);
                     break;
                 case SensorCapabilityKind.NetworkTrafficEtw:
                     available = authorized && _networkExclusionProvider.IsAvailable;
                     statusCode = !authorized ? "CAPABILITY_NOT_AUTHORIZED" : _networkExclusionProvider.StatusCode;
+                    providedMetrics = SensorMetricCatalog.GetMetricsForCapability(kind);
                     break;
                 default:
                     available = false;
                     statusCode = "UNSUPPORTED";
+                    providedMetrics = Array.Empty<string>();
                     break;
             }
 
@@ -650,7 +987,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                 AuthorizedByHost: authorized,
                 Available: available,
                 StatusCode: DiagnosticRedactor.Redact(statusCode),
-                ProvidedMetricIds: SensorMetricCatalog.GetMetricsForCapability(kind)));
+                ProvidedMetricIds: providedMetrics));
         }
 
         return new SensorPipeResponse(
@@ -659,10 +996,15 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             RequestId: request.RequestId,
             Ok: true,
             ErrorCode: null,
-            Capabilities: descriptors);
+            Capabilities: descriptors,
+            SupportsNetworkExclusionToken: true);
     }
 
-    private SensorPipeResponse HandleSubscribe(SensorPipeRequest request, ref bool hasSubscribedInSession)
+    private async ValueTask<SensorPipeResponse> HandleSubscribeAsync(
+        SensorPipeRequest request,
+        string? clientSid,
+        Func<bool> tryMarkSubscribed,
+        CancellationToken sessionCt)
     {
         IReadOnlyList<string>? metricIds = request.MetricIds;
         if (metricIds is null || metricIds.Count == 0)
@@ -707,25 +1049,31 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             }
         }
 
-        if (request.ProbePolicy is not null)
-        {
-            _lhmProvider.ApplyProbePolicy(request.ProbePolicy);
-        }
+        ApplyProbePolicyUnified(request.ProbePolicy, clientSid);
 
-        // Wake from idle sleep if needed and register active subscriber
-        if (!hasSubscribedInSession)
+        // Wake from idle sleep if needed and register active subscriber (never reactivating hardware during system suspension)
+        if (tryMarkSubscribed())
         {
-            hasSubscribedInSession = true;
-            if (_idleController.OnSubscriberAdded())
+            lock (_idleTransitionLock)
             {
-                _lhmProvider.WakeFromIdle();
-                _fpsProvider.WakeFromIdle();
-                _networkExclusionProvider.WakeFromIdle();
+                bool woke = _idleController.OnSubscriberAdded();
+                if (woke && !_systemSuspended)
+                {
+                    _lhmProvider.WakeFromIdle();
+                    _fpsProvider.WakeFromIdle();
+                    _networkExclusionProvider.WakeFromIdle();
+                    BumpProviderGeneration();
+                }
             }
         }
 
+        int clampedIntervalMs = Math.Clamp(
+            request.RequestedIntervalMs ?? 1000,
+            SensorProtocolConstants.MinSubscribeIntervalMs,
+            SensorProtocolConstants.MaxSubscribeIntervalMs);
+        long cacheTtlMs = Math.Min(Math.Max(0, _config.MinSampleCacheMs), clampedIntervalMs / 2);
+
         long nowMs = _monotonicClockMs();
-        long sampleStartTimestamp = Stopwatch.GetTimestamp();
         long seq = Interlocked.Increment(ref _sequenceId);
 
         List<DeviceDescriptor> devices = [];
@@ -763,28 +1111,20 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             }
         }
 
-        if (lhmMetrics.Count > 0)
+        if (lhmMetrics.Count > 0 || fpsMetrics.Count > 0)
         {
-            ProviderSampleSnapshot lhmSnap = _lhmProvider.ReadSamples(lhmMetrics, nowMs);
-            MergeUniqueDevices(devices, lhmSnap.Devices);
-            samples.AddRange(lhmSnap.Samples);
+            CachedProviderSample sampled = await SampleProvidersSingleFlightAsync(
+                lhmMetrics,
+                fpsMetrics,
+                cacheTtlMs,
+                sessionCt).ConfigureAwait(false);
+            MergeUniqueDevices(devices, sampled.Snapshot.Devices);
+            samples.AddRange(sampled.Snapshot.Samples);
+            nowMs = sampled.TimestampMs;
         }
-
-        if (fpsMetrics.Count > 0)
+        else if (samples.Count > 0)
         {
-            // Safe: GameFpsEtw authorization already passed atomically above.
-            _fpsProvider.TryEnsureCaptureStarted();
-            ProviderSampleSnapshot fpsSnap = _fpsProvider.ReadSamples(fpsMetrics, nowMs);
-            MergeUniqueDevices(devices, fpsSnap.Devices);
-            samples.AddRange(fpsSnap.Samples);
-        }
-
-        long elapsedMs = Math.Max(0, (long)Stopwatch.GetElapsedTime(sampleStartTimestamp).TotalMilliseconds);
-        Interlocked.Exchange(ref _lastSamplingDurationMs, elapsedMs);
-        Interlocked.Exchange(ref _lastBatchTimestampMs, nowMs);
-
-        if (samples.Count > 0)
-        {
+            Interlocked.Exchange(ref _lastBatchTimestampMs, nowMs);
             Interlocked.Increment(ref _progressSeq);
         }
 
@@ -803,6 +1143,295 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             Batch: batch);
     }
 
+    private async ValueTask<CachedProviderSample> SampleProvidersSingleFlightAsync(
+        List<string> lhmMetrics,
+        List<string> fpsMetrics,
+        long cacheTtlMs,
+        CancellationToken sessionCt)
+    {
+        int authScopeMask = (IsCapabilityAuthorized(SensorCapabilityKind.AdvancedHardwareSensors) ? 1 : 0) |
+                            (IsCapabilityAuthorized(SensorCapabilityKind.GameFpsEtw) ? 2 : 0);
+
+        string[] normalizedLhm = NormalizeMetricIds(lhmMetrics);
+        string[] normalizedFps = NormalizeMetricIds(fpsMetrics);
+        string canonicalKey = BuildCanonicalMetricsKey(normalizedLhm, normalizedFps);
+
+        for (int attempt = 0; attempt < 3; attempt++)
+        {
+            if (_systemSuspended)
+            {
+                return BuildUnavailableCachedSample(normalizedLhm, normalizedFps, _monotonicClockMs(), "SYSTEM_POWER_SUSPENDED");
+            }
+
+            long policyGen = Volatile.Read(ref _policyGeneration);
+            long providerGen = ReadCurrentProviderGeneration();
+            long nowMs = _monotonicClockMs();
+            var key = new SampleCacheKey(policyGen, providerGen, authScopeMask, canonicalKey);
+
+            Task<CachedProviderSample>? inFlightTask = null;
+            TaskCompletionSource<CachedProviderSample>? ownedTcs = null;
+
+            lock (_sampleCacheLock)
+            {
+                if (_sampleCache.TryGetValue(key, out SampleCacheSlot? slot))
+                {
+                    if (slot.Completed is not null &&
+                        cacheTtlMs > 0 &&
+                        (nowMs - slot.Completed.TimestampMs) < cacheTtlMs &&
+                        nowMs >= slot.Completed.TimestampMs)
+                    {
+                        return slot.Completed;
+                    }
+
+                    if (slot.InFlight is not null)
+                    {
+                        inFlightTask = slot.InFlight.Task;
+                    }
+                    else
+                    {
+                        ownedTcs = new TaskCompletionSource<CachedProviderSample>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        slot.InFlight = ownedTcs;
+                    }
+                }
+                else
+                {
+                    PruneIdleSampleCacheLocked();
+                    ownedTcs = new TaskCompletionSource<CachedProviderSample>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _sampleCache[key] = new SampleCacheSlot { InFlight = ownedTcs };
+                }
+            }
+
+            if (inFlightTask is not null)
+            {
+                CachedProviderSample shared = await inFlightTask.WaitAsync(sessionCt).ConfigureAwait(false);
+                if (!_systemSuspended &&
+                    Volatile.Read(ref _policyGeneration) == policyGen &&
+                    ReadCurrentProviderGeneration() == providerGen)
+                {
+                    return shared;
+                }
+
+                // Generations changed or system suspended while awaiting shared sample; retry or fail consistently.
+                continue;
+            }
+
+            try
+            {
+                long sampleStartTimestamp = Stopwatch.GetTimestamp();
+                long sampleNowMs = _monotonicClockMs();
+                List<DeviceDescriptor> devs = [];
+                List<MetricSample> samps = [];
+
+                if (!_systemSuspended)
+                {
+                    if (normalizedLhm.Length > 0)
+                    {
+                        ProviderSampleSnapshot lhmSnap = _lhmProvider.ReadSamples(normalizedLhm, sampleNowMs);
+                        MergeUniqueDevices(devs, lhmSnap.Devices);
+                        samps.AddRange(lhmSnap.Samples);
+                    }
+
+                    if (normalizedFps.Length > 0)
+                    {
+                        _fpsProvider.TryEnsureCaptureStarted();
+                        ProviderSampleSnapshot fpsSnap = _fpsProvider.ReadSamples(normalizedFps, sampleNowMs);
+                        MergeUniqueDevices(devs, fpsSnap.Devices);
+                        samps.AddRange(fpsSnap.Samples);
+                    }
+                }
+
+                long elapsedMs = Math.Max(0, (long)Stopwatch.GetElapsedTime(sampleStartTimestamp).TotalMilliseconds);
+                Interlocked.Exchange(ref _lastSamplingDurationMs, elapsedMs);
+                Interlocked.Exchange(ref _lastBatchTimestampMs, sampleNowMs);
+                if (samps.Count > 0)
+                {
+                    Interlocked.Increment(ref _progressSeq);
+                }
+
+                var result = new CachedProviderSample(
+                    new ProviderSampleSnapshot(devs, samps),
+                    sampleNowMs);
+
+                bool stillValid = !_systemSuspended &&
+                                  Volatile.Read(ref _policyGeneration) == policyGen &&
+                                  ReadCurrentProviderGeneration() == providerGen;
+
+                lock (_sampleCacheLock)
+                {
+                    if (_sampleCache.TryGetValue(key, out SampleCacheSlot? slot))
+                    {
+                        bool ownsSlot = ReferenceEquals(slot.InFlight, ownedTcs);
+                        if (ownsSlot)
+                        {
+                            slot.InFlight = null;
+                            if (stillValid && cacheTtlMs > 0)
+                            {
+                                slot.Completed = result;
+                            }
+                            else if (!stillValid)
+                            {
+                                _sampleCache.Remove(key);
+                            }
+                        }
+                    }
+                }
+
+                ownedTcs!.TrySetResult(result);
+
+                if (stillValid)
+                {
+                    return result;
+                }
+            }
+            catch (Exception ex)
+            {
+                lock (_sampleCacheLock)
+                {
+                    if (_sampleCache.TryGetValue(key, out SampleCacheSlot? slot) && ReferenceEquals(slot.InFlight, ownedTcs))
+                    {
+                        slot.InFlight = null;
+                        _sampleCache.Remove(key);
+                    }
+                }
+
+                ownedTcs!.TrySetException(ex);
+                throw;
+            }
+        }
+
+        string exhaustedReason = _systemSuspended ? "SYSTEM_POWER_SUSPENDED" : "SAMPLE_GENERATION_CONFLICT";
+        return BuildUnavailableCachedSample(normalizedLhm, normalizedFps, _monotonicClockMs(), exhaustedReason);
+    }
+
+    private void PruneIdleSampleCacheLocked()
+    {
+        if (_sampleCache.Count < MaxIdleSampleCacheEntries)
+        {
+            return;
+        }
+
+        SampleCacheKey? oldestIdleKey = null;
+        long oldestTimestamp = long.MaxValue;
+        List<SampleCacheKey> idleWithoutSample = [];
+
+        foreach (KeyValuePair<SampleCacheKey, SampleCacheSlot> kv in _sampleCache)
+        {
+            if (kv.Value.InFlight is not null)
+            {
+                continue;
+            }
+
+            if (kv.Value.Completed is null)
+            {
+                idleWithoutSample.Add(kv.Key);
+            }
+            else if (kv.Value.Completed.TimestampMs < oldestTimestamp)
+            {
+                oldestTimestamp = kv.Value.Completed.TimestampMs;
+                oldestIdleKey = kv.Key;
+            }
+        }
+
+        if (idleWithoutSample.Count > 0)
+        {
+            foreach (SampleCacheKey k in idleWithoutSample)
+            {
+                _sampleCache.Remove(k);
+            }
+            return;
+        }
+
+        if (oldestIdleKey.HasValue)
+        {
+            _sampleCache.Remove(oldestIdleKey.Value);
+        }
+    }
+
+    private static CachedProviderSample BuildUnavailableCachedSample(
+        string[] lhmMetrics,
+        string[] fpsMetrics,
+        long timestampMs,
+        string reason)
+    {
+        int total = lhmMetrics.Length + fpsMetrics.Length;
+        if (total == 0)
+        {
+            return new CachedProviderSample(new ProviderSampleSnapshot([], []), timestampMs);
+        }
+
+        var samples = new List<MetricSample>(total);
+        foreach (string metricId in lhmMetrics)
+        {
+            samples.Add(new MetricSample(
+                MetricId: metricId,
+                DeviceId: "host:sensor",
+                Source: "NeonCat.SensorHost",
+                Value: null,
+                Unit: null,
+                Quality: SampleQuality.Missing,
+                Availability: MetricAvailability.Unavailable,
+                Reason: reason,
+                MonotonicTimestampMs: timestampMs));
+        }
+
+        foreach (string metricId in fpsMetrics)
+        {
+            samples.Add(new MetricSample(
+                MetricId: metricId,
+                DeviceId: "game:foreground",
+                Source: "NeonCat.SensorHost",
+                Value: null,
+                Unit: metricId == SensorMetricCatalog.GameFps ? "fps" : "ms",
+                Quality: SampleQuality.Missing,
+                Availability: MetricAvailability.Unavailable,
+                Reason: reason,
+                MonotonicTimestampMs: timestampMs));
+        }
+
+        return new CachedProviderSample(new ProviderSampleSnapshot([], samples), timestampMs);
+    }
+
+    private static string[] NormalizeMetricIds(IReadOnlyList<string> metricIds)
+    {
+        if (metricIds.Count == 0)
+        {
+            return [];
+        }
+
+        if (metricIds.Count == 1)
+        {
+            return [metricIds[0]];
+        }
+
+        return metricIds.Distinct(StringComparer.Ordinal).OrderBy(static m => m, StringComparer.Ordinal).ToArray();
+    }
+
+    private static string BuildCanonicalMetricsKey(string[] lhmMetrics, string[] fpsMetrics)
+    {
+        if (lhmMetrics.Length + fpsMetrics.Length == 1)
+        {
+            return lhmMetrics.Length == 1 ? lhmMetrics[0] : fpsMetrics[0];
+        }
+
+        string lhmPart = lhmMetrics.Length > 0 ? string.Join(',', lhmMetrics) : string.Empty;
+        string fpsPart = fpsMetrics.Length > 0 ? string.Join(',', fpsMetrics) : string.Empty;
+        return $"{lhmPart}|{fpsPart}";
+    }
+
+    private readonly record struct SampleCacheKey(
+        long PolicyGeneration,
+        long ProviderGeneration,
+        int AuthorizedScopeMask,
+        string CanonicalMetricsKey);
+
+    private sealed record CachedProviderSample(ProviderSampleSnapshot Snapshot, long TimestampMs);
+
+    private sealed class SampleCacheSlot
+    {
+        public CachedProviderSample? Completed;
+        public TaskCompletionSource<CachedProviderSample>? InFlight;
+    }
+
     private SensorPipeResponse HandleGetDiagnostics(SensorPipeRequest request) =>
         new(
             ProtocolMajor: SensorProtocolConstants.ProtocolMajor,
@@ -812,11 +1441,10 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             ErrorCode: null,
             Diagnostics: BuildRedactedDiagnostics());
 
-    private SensorPipeResponse HandleUnsubscribe(SensorPipeRequest request, ref bool hasSubscribedInSession)
+    private SensorPipeResponse HandleUnsubscribe(SensorPipeRequest request, Func<bool> tryMarkUnsubscribed)
     {
-        if (hasSubscribedInSession)
+        if (tryMarkUnsubscribed())
         {
-            hasSubscribedInSession = false;
             _idleController.OnSubscriberRemoved();
         }
 
@@ -828,7 +1456,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             ErrorCode: null);
     }
 
-    private SensorPipeResponse HandleGetCatalogPage(SensorPipeRequest request)
+    private SensorPipeResponse HandleGetCatalogPage(SensorPipeRequest request, string? clientSid)
     {
         if (!IsCapabilityAuthorized(SensorCapabilityKind.AdvancedHardwareSensors))
         {
@@ -836,10 +1464,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             return BuildErrorResponse(request.RequestId, "CAPABILITY_NOT_AUTHORIZED");
         }
 
-        if (request.ProbePolicy is not null)
-        {
-            _lhmProvider.ApplyProbePolicy(request.ProbePolicy);
-        }
+        ApplyProbePolicyUnified(request.ProbePolicy, clientSid);
 
         int offset = Math.Max(0, request.CatalogPageOffset ?? 0);
         int limit = Math.Clamp(
@@ -880,18 +1505,22 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                     Entries: Array.Empty<SensorCatalogEntry>()));
         }
 
-        // Reserve envelope budget so the full serialized SensorPipeResponse stays strictly <= MaxCatalogPageBytes (48 KiB).
+        // Measure each entry once using a reusable buffer writer instead of O(k^2) repeated envelope serialization.
         const int envelopeReserveBytes = 512;
         int entryByteBudget = Math.Max(1024, SensorProtocolConstants.MaxCatalogPageBytes - envelopeReserveBytes);
         int accumulatedBytes = 0;
 
+        var measureBuf = new System.Buffers.ArrayBufferWriter<byte>(512);
         List<SensorCatalogEntry> pageEntries = new(Math.Min(safeLimit, totalEntries - safeOffset));
         for (int i = safeOffset; i < totalEntries && pageEntries.Count < safeLimit; i++)
         {
             SensorCatalogEntry redacted = RedactCatalogEntry(allEntries[i]);
-            int entrySize = JsonSerializer.SerializeToUtf8Bytes(
-                redacted,
-                SensorProtocolJsonContext.Default.SensorCatalogEntry).Length + 1;
+            measureBuf.Clear();
+            using (var writer = new Utf8JsonWriter(measureBuf))
+            {
+                JsonSerializer.Serialize(writer, redacted, SensorProtocolJsonContext.Default.SensorCatalogEntry);
+            }
+            int entrySize = measureBuf.WrittenCount + 1;
 
             if (pageEntries.Count > 0 && accumulatedBytes + entrySize > entryByteBudget)
             {
@@ -905,10 +1534,19 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         SensorPipeResponse response = CreateCatalogPageResponse(requestId, catalogVersion, safeOffset, totalEntries, pageEntries);
 
         // Final exact UTF-8 payload verification against MaxCatalogPageBytes (48 KiB).
-        while (pageEntries.Count > 1 &&
-               JsonSerializer.SerializeToUtf8Bytes(response, SensorProtocolJsonContext.Default.SensorPipeResponse).Length >
-               SensorProtocolConstants.MaxCatalogPageBytes)
+        while (pageEntries.Count > 1)
         {
+            measureBuf.Clear();
+            using (var writer = new Utf8JsonWriter(measureBuf))
+            {
+                JsonSerializer.Serialize(writer, response, SensorProtocolJsonContext.Default.SensorPipeResponse);
+            }
+
+            if (measureBuf.WrittenCount <= SensorProtocolConstants.MaxCatalogPageBytes)
+            {
+                break;
+            }
+
             pageEntries.RemoveAt(pageEntries.Count - 1);
             response = CreateCatalogPageResponse(requestId, catalogVersion, safeOffset, totalEntries, pageEntries);
         }
@@ -951,7 +1589,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             Unit = DiagnosticRedactor.Redact(entry.Unit)
         };
 
-    private SensorPipeResponse HandleRequestRescan(SensorPipeRequest request)
+    private SensorPipeResponse HandleRequestRescan(SensorPipeRequest request, string? clientSid)
     {
         if (!IsCapabilityAuthorized(SensorCapabilityKind.AdvancedHardwareSensors))
         {
@@ -959,10 +1597,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             return BuildErrorResponse(request.RequestId, "CAPABILITY_NOT_AUTHORIZED");
         }
 
-        if (request.ProbePolicy is not null)
-        {
-            _lhmProvider.ApplyProbePolicy(request.ProbePolicy);
-        }
+        ApplyProbePolicyUnified(request.ProbePolicy, clientSid);
 
         bool accepted;
         long nowMs = _monotonicClockMs();
@@ -982,6 +1617,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         if (accepted)
         {
             _lhmProvider.RequestRescan(nowMs);
+            BumpProviderGeneration();
         }
 
         return new SensorPipeResponse(
@@ -994,7 +1630,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             RescanAccepted: accepted);
     }
 
-    private SensorPipeResponse HandleConfigureNetworkExclusion(SensorPipeRequest request)
+    private SensorPipeResponse HandleConfigureNetworkExclusion(SensorPipeRequest request, long sessionId)
     {
         if (!IsCapabilityAuthorized(SensorCapabilityKind.NetworkTrafficEtw))
         {
@@ -1002,17 +1638,24 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             return BuildErrorResponse(request.RequestId, "CAPABILITY_NOT_AUTHORIZED");
         }
 
-        if (request.NetworkExclusionConfig is null)
+        if (!SensorProtocolValidator.TryValidateNetworkExclusionConfig(request.NetworkExclusionConfig, out string? configErr))
         {
-            return BuildErrorResponse(request.RequestId, "MISSING_NETWORK_EXCLUSION_CONFIG");
+            return BuildErrorResponse(request.RequestId, configErr ?? "INVALID_NETWORK_EXCLUSION_CONFIG");
         }
 
-        if (request.NetworkExclusionConfig.Rules is { Count: > 512 })
+        (NetworkExclusionStatusDto status, string? errorCode) =
+            _networkExclusionProvider.ConfigureForSession(sessionId, request.NetworkExclusionConfig!);
+        if (!string.IsNullOrEmpty(errorCode))
         {
-            return BuildErrorResponse(request.RequestId, "NETWORK_EXCLUSION_RULE_QUOTA_EXCEEDED");
+            return new SensorPipeResponse(
+                ProtocolMajor: SensorProtocolConstants.ProtocolMajor,
+                ProtocolMinor: SensorProtocolConstants.ProtocolMinor,
+                RequestId: request.RequestId,
+                Ok: false,
+                ErrorCode: errorCode,
+                NetworkExclusionStatus: status);
         }
 
-        NetworkExclusionStatusDto status = _networkExclusionProvider.Configure(request.NetworkExclusionConfig);
         return new SensorPipeResponse(
             ProtocolMajor: SensorProtocolConstants.ProtocolMajor,
             ProtocolMinor: SensorProtocolConstants.ProtocolMinor,
@@ -1114,12 +1757,11 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
-        if (_disposed)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
             return;
         }
 
-        _disposed = true;
         await _cts.CancelAsync().ConfigureAwait(false);
         await _primaryPipeStream.DisposeAsync().ConfigureAwait(false);
         foreach ((_, NamedPipeServerStream extraStream) in _extraPipeInstances)

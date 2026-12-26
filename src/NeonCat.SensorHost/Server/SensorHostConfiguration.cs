@@ -18,8 +18,12 @@ public sealed class SensorHostConfiguration
     public bool RequireIdentificationSqos { get; init; } = true;
     public IReadOnlyCollection<SensorCapabilityKind> AuthorizedCapabilities { get; init; } =
         [SensorCapabilityKind.BaselineUserMode, SensorCapabilityKind.AdvancedHardwareSensors];
-    public uint MaxPipeInstances { get; init; } = 4;
+    public uint MaxPipeInstances { get; init; } = 8;
     public int OutboundSendQueueCapacity { get; init; } = 16;
+    public int FirstFrameTimeoutMs { get; init; } = 5_000;
+    public int SessionIdleTimeoutMs { get; init; } = 30_000;
+    public int OutboundWriteTimeoutMs { get; init; } = 5_000;
+    public int MinSampleCacheMs { get; init; } = 200;
     public long IdleSleepThresholdMs { get; init; } = IdleSleepController.DefaultIdleThresholdMs;
     public int IdleMonitorTickMs { get; init; } = 500;
 }

@@ -10,9 +10,11 @@ public static unsafe partial class Win32PipeInterop
     // Win32 error codes
     public const int ErrorSuccess = 0;
     public const int ErrorAccessDenied = 5;
+    public const int ErrorCallNotImplemented = 120;
     public const int ErrorInsufficientBuffer = 122;
     public const int ErrorPipeBusy = 231;
     public const int ErrorNoData = 232;
+    public const int ErrorMoreData = 234;
     public const int ErrorServiceDoesNotExist = 1060;
     public const int ErrorWmiInstanceNotFound = 4201;
 
@@ -264,6 +266,10 @@ public static unsafe partial class Win32PipeInterop
 
     [LibraryImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool DisconnectNamedPipe(SafeHandle hNamedPipe);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool ProcessIdToSessionId(uint dwProcessId, out uint pSessionId);
 
     [LibraryImport("kernel32.dll")]
@@ -450,7 +456,7 @@ public static unsafe partial class Win32PipeInterop
     [LibraryImport("advapi32.dll", EntryPoint = "ControlTraceW", SetLastError = false, StringMarshalling = StringMarshalling.Utf16)]
     public static partial uint ControlTrace(
         ulong traceHandle,
-        string instanceName,
+        string? instanceName,
         nint properties,
         uint controlCode);
 
