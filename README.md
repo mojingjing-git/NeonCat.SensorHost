@@ -9,15 +9,15 @@
     - Enforces `FILE_FLAG_FIRST_PIPE_INSTANCE` and `PIPE_REJECT_REMOTE_CLIENTS`.
     - Applies an explicit `SE_DACL_PROTECTED` security descriptor separating the Owner/Service SID (`0x001F01FF`) from the Authorized Client SID (`0x00100083`: `FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE`, excluding `FILE_CREATE_PIPE_INSTANCE`, `WRITE_DAC`, `WRITE_OWNER`, and `GENERIC_WRITE`).
     - Verifies client `SECURITY_IDENTIFICATION` SQOS level, client SID, and client session isolation on connection.
-    - Enforces `SensorProtocolValidator` (`NeonCat.Protocol`), `Enum.IsDefined` 5-operation read-only whitelist (`Hello`, `GetCapabilities`, `Subscribe`, `GetDiagnostics`, `Unsubscribe`), 64 KiB frame limit, JSON depth-8 limit, bounded per-connection send queues, redacted diagnostics, and a 15-second idle zero-poll sleep state machine.
-    - Enforces an atomic **Authorized Capability Gate** before activating any hardware or ETW provider.
-  - **PawnIO Detector** (`Providers/PawnIoDetector.cs`): Read-only inspection of `HKLM\SYSTEM\CurrentControlSet\Services\PawnIO`, driver version/status, HVCI (Memory Integrity) posture, and official installation guidance (`winget install --id namazso.PawnIO -e` or `https://pawnio.eu/`). Never bundles `PawnIO_setup.exe` or `.sys` drivers and never modifies OS security settings.
-  - **LibreHardwareMonitor Provider** (`Providers/LhmSensorProvider.cs`): Wraps `LibreHardwareMonitorLib 0.9.6` to expose CPU package temperature, CPU package power, motherboard temperatures, case/AIO fans, liquid cooling sensors, and GPU hotspot temperature as `NeonCat.Contracts.MetricSample` values with monotonic timestamps. Reports explicit `Unavailable` when PawnIO or a sensor is absent instead of fabricating `0`.
-  - **Independent PresentMon ETW FPS Provider** (`Providers/PresentMonFpsProvider.cs`): Completely decoupled from PawnIO and gated independently by `EtwFpsAuthorized`. Uses a unique per-host ETW session name (`NeonCatFps_<pid>`), cleans up orphan sessions on start and stop, filters to interactive user processes only, performs zero game injection, leaks zero process paths or command lines, and supports instant one-click disable for anti-cheat compatibility.
+    - Enforces `SensorProtocolValidator` (`NeonCat.Protocol`), `Enum.IsDefined` 8-operation whitelist (`Hello`, `GetCapabilities`, `Subscribe`, `GetDiagnostics`, `Unsubscribe`, `GetCatalogPage`, `RequestRescan`, `ConfigureNetworkExclusion`), 64 KiB frame limit, JSON depth-8 limit, bounded per-connection send queues with outbound write timeouts for stalled clients, session-isolated per-generation network exclusion state, redacted diagnostics, and a 15-second idle zero-poll sleep state machine.
+    - Enforces an atomic unified **Authorized Capability Gate** before activating any hardware or ETW provider, invalidates in-flight samples on policy downgrade, and refreshes cached driver posture on `GetCapabilities` so newly installed drivers become available without restarting the host.
+  - **PawnIO Detector** (`Providers/PawnIoDetector.cs`): Read-only inspection of `HKLM\SYSTEM\CurrentControlSet\Services\PawnIO`, driver version/status, HVCI (Memory Integrity) posture, and official installation guidance (`winget install --id namazso.PawnIO -e` or `https://pawnio.eu/`), backed by a 10-second monotonic TTL cache and process-lifetime `winget` availability caching. Never bundles `PawnIO_setup.exe` or `.sys` drivers and never modifies OS security settings.
+  - **LibreHardwareMonitor Provider** (`Providers/LhmSensorProvider*.cs` & `Providers/LhmHardwareReader.cs`): Separates metric resolution/classification from hardware polling over `LibreHardwareMonitorLib 0.9.6` to expose CPU package temperature, CPU package power, motherboard temperatures, case/AIO fans, liquid cooling sensors, and GPU hotspot temperature as `NeonCat.Contracts.MetricSample` values with monotonic timestamps and per-poll `(HardwareType, SensorType)` bucketed lookup. Invalidates and bumps catalog version on driver state transitions, closes hardware handles cleanly after idle-sleep catalog lookups, and reports explicit `Unavailable` when PawnIO or a sensor is absent instead of fabricating `0`.
+  - **Shared ETW Telemetry & FPS Providers** (`Providers/EtwSessionHelpers.cs`, `Providers/NativeEtwNetworkProvider.cs`, `Providers/NativeEtwFpsProvider.cs`, `Providers/PresentMonFpsProvider.cs`): Completely decoupled from PawnIO and gated independently by `EtwFpsAuthorized` / network authorization. Shares unified session lifecycle, orphan cleanup, and `EventsLost` accounting helpers (`EtwSessionHelpers`), uses unique per-host ETW session names, filters to interactive user processes only, performs zero game injection, leaks zero process paths or command lines, and supports instant one-click disable for anti-cheat compatibility.
 - **`src/NeonCat.SensorHost.Installer`**: ECDSA P-256 signed transactional installer and SCM service manager (`net10.0-windows`, `x64`):
   - Verifies ECDSA P-256 signatures against the pinned public key and enforces monotonic anti-downgrade policy.
   - Stages and SHA-256 verifies all payload files using handle-locked `CreateFileW(FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT)` to prevent TOCTOU swaps and reparse-point redirection.
-  - Persists a 7-state recoverable transaction (`Verified -> Staged -> Installed -> ServiceStopped -> ServiceConfigurationSwitched -> HealthChecked -> Committed`) with automatic rollback on health check failure and crash recovery.
+  - Persists a 7-state recoverable transaction (`Verified -> Staged -> Installed -> ServiceStopped -> ServiceConfigurationSwitched -> HealthChecked -> Committed`) guarded by a cross-process `InstallRoot` named mutex, with pre-created `pending-upgrade` staging recovery, verified SCM binary-path/account identity checks before upgrades, bounded service stop/start polling, automatic rollback on health check failure or crash recovery, and preservation of user `EnableEtwFps` posture across upgrades.
   - Registers a strictly quoted service path (`"%ProgramFiles%\NeonCat.SensorHost\<version>\NeonCat.SensorHost.exe" --service`) with restricted service account options, explicit `SE_DACL_PROTECTED` SCM DACL hardening, Windows Add/Remove Programs registration, and clean 3-state `Active / Disabled / Uninstalled` lifecycle management that never removes a shared system `PawnIO` driver.
 
 ## Building & Testing Independently
@@ -49,12 +49,15 @@ pwsh -NoProfile -File .\compliance\verify-compliance-bundle.ps1
 
 Any client speaking `NeonCat.OpenSensors.v1` (via the MIT `NeonCat.Contracts` and `NeonCat.Protocol` packages) can connect to `\\.\pipe\NeonCat.OpenSensors.v1` (service mode) or a custom pipe in console mode using least-privilege access (`FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES`, `0x00000083`) and anti-impersonation SQOS (`SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION`).
 
-Supported read-only operations:
+Supported operations:
 1. `Hello`
 2. `GetCapabilities`
 3. `Subscribe`
 4. `GetDiagnostics`
 5. `Unsubscribe`
+6. `GetCatalogPage`
+7. `RequestRescan`
+8. `ConfigureNetworkExclusion`
 
 ## Custom Host Replacement (LGPL-2.1 / MPL-2.0 Compliance)
 

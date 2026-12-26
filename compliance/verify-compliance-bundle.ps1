@@ -3,7 +3,9 @@
 param(
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$BuildOutputDir = '',
-    [string]$OutputSbomPath = ''
+    [string]$OutputSbomPath = '',
+    [string]$StagedPackageRoot = '',
+    [string]$ComponentVersion = '0.6.0'
 )
 
 Set-StrictMode -Version Latest
@@ -75,9 +77,10 @@ function Resolve-RuntimeDllPath {
         [Parameter(Mandatory)][string]$FileName
     )
     $candidates = @(
-        (Join-Path $OutputDir $FileName),
         (Join-Path $OutputDir "runtimes\win-x64\lib\net10.0\$FileName"),
-        (Join-Path $OutputDir "runtimes\win\lib\net10.0\$FileName")
+        (Join-Path $OutputDir "runtimes\win-x64\lib\netstandard2.0\$FileName"),
+        (Join-Path $OutputDir "runtimes\win\lib\net10.0\$FileName"),
+        (Join-Path $OutputDir $FileName)
     )
     foreach ($candidate in $candidates) {
         if (Test-Path -LiteralPath $candidate) {
@@ -123,12 +126,19 @@ $requiredFiles = @(
     'licenses\LGPL-2.1.txt',
     'licenses\Apache-2.0.txt',
     'licenses\BSD-3-Clause.txt',
+    'licenses\MIT.txt',
     'licenses\MIT-PresentMon.txt'
 )
 foreach ($rel in $requiredFiles) {
     $full = Join-Path $RepoRoot $rel
     if (-not (Test-Path -LiteralPath $full)) {
-        $failures.Add("Missing required compliance file: $rel")
+        $failures.Add("Missing required compliance file in repo: $rel")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($StagedPackageRoot)) {
+        $stagedFull = Join-Path $StagedPackageRoot $rel
+        if (-not (Test-Path -LiteralPath $stagedFull)) {
+            $failures.Add("Missing required compliance file in staged package: $rel")
+        }
     }
 }
 
@@ -139,15 +149,28 @@ $noticesContent = if (Test-Path -LiteralPath (Join-Path $RepoRoot 'THIRD-PARTY-N
 }
 
 # 2. Verify zero forbidden binaries (PawnIO_setup.exe, *.sys, steam_api*.dll, System.Windows.Forms)
-$forbiddenBinaries = Get-ChildItem -Path $RepoRoot -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
-    $_.Name -ieq 'PawnIO_setup.exe' -or
-    $_.Extension -ieq '.sys' -or
-    $_.Name -like 'steam_api*' -or
-    $_.Name -like 'Steamworks*' -or
-    $_.Name -ieq 'System.Windows.Forms.dll'
+$scanRoots = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$null = $scanRoots.Add($RepoRoot)
+$null = $scanRoots.Add($BuildOutputDir)
+if (-not [string]::IsNullOrWhiteSpace($StagedPackageRoot)) {
+    $resolvedStaged = (Resolve-Path $StagedPackageRoot).Path
+    $null = $scanRoots.Add($resolvedStaged)
 }
-foreach ($fb in $forbiddenBinaries) {
-    $failures.Add("Forbidden binary detected inside repository/build output: $($fb.FullName)")
+
+$seenForbidden = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+foreach ($scanRoot in $scanRoots) {
+    $forbiddenBinaries = Get-ChildItem -Path $scanRoot -Recurse -File -ErrorAction SilentlyContinue | Where-Object {
+        $_.Name -ieq 'PawnIO_setup.exe' -or
+        $_.Extension -ieq '.sys' -or
+        $_.Name -like 'steam_api*' -or
+        $_.Name -like 'Steamworks*' -or
+        $_.Name -ieq 'System.Windows.Forms.dll'
+    }
+    foreach ($fb in $forbiddenBinaries) {
+        if ($seenForbidden.Add($fb.FullName)) {
+            $failures.Add("Forbidden binary detected inside repository/build output: $($fb.FullName)")
+        }
+    }
 }
 
 # Verify zero WinForms or Steamworks package/assembly references in production csproj files
@@ -166,7 +189,11 @@ $dllChecks = @(
     @{ Id = 'DiskInfoToolkit'; FileName = 'DiskInfoToolkit.dll' },
     @{ Id = 'RAMSPDToolkit-NDD'; FileName = 'RAMSPDToolkit-NDD.dll' },
     @{ Id = 'BlackSharp.Core'; FileName = 'BlackSharp.Core.dll' },
-    @{ Id = 'HidSharp'; FileName = 'HidSharp.dll' }
+    @{ Id = 'HidSharp'; FileName = 'HidSharp.dll' },
+    @{ Id = 'Mono.Posix.NETStandard'; FileName = 'Mono.Posix.NETStandard.dll' },
+    @{ Id = 'System.IO.Ports'; FileName = 'System.IO.Ports.dll' },
+    @{ Id = 'System.Management'; FileName = 'System.Management.dll' },
+    @{ Id = 'System.CodeDom'; FileName = 'System.CodeDom.dll' }
 )
 
 foreach ($check in $dllChecks) {
@@ -305,7 +332,7 @@ $sbom = [ordered]@{
     generatedAtUtc       = [DateTimeOffset]::UtcNow.ToString('O')
     component            = [ordered]@{
         name       = 'NeonCat.SensorHost'
-        version    = '0.1.0'
+        version    = $ComponentVersion
         license    = 'MIT'
         repository = 'NeonCat.SensorHost'
     }

@@ -183,9 +183,9 @@
       "nupkgSizeBytes": 2841603,
       "nupkgSha256": "fc5eb593b318fdfbb615c7d6ec29328ee52ba0ac256005cf40555e0ecd509276",
       "primaryRuntimeDll": {
-        "relativePath": "runtimes/linux-arm/lib/netstandard2.0/Mono.Posix.NETStandard.dll",
+        "relativePath": "runtimes/win-x64/lib/netstandard2.0/Mono.Posix.NETStandard.dll",
         "sizeBytes": 189504,
-        "sha256": "12f262fdc0bca01596b5fb65a02c780bf9570dc3e3c65e1a626e2c9fa8e864a6"
+        "sha256": "be0215d90462adbae5f03d6e5c3a969c9842a866b013df7a395769c5c352fa7e"
       },
       "embeddedResourcesCount": 0,
       "nativeRuntimeAssets": [

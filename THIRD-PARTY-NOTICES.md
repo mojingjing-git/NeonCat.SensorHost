@@ -14,7 +14,7 @@ The following third-party libraries, embedded resources, optional helpers, and e
 | `RAMSPDToolkit-NDD` | `1.4.2` | `MPL-2.0` | https://github.com/Blacktempel/RAMSPDToolkit | `3b47b960e0830fef344624ad5e389675d5f0a1ce` | `42c1ccaf90592542ec64e801ae599ed803bb98f4039b2abb7119cb8ea2087cba` |
 | `BlackSharp.Core` | `1.0.7` | `MPL-2.0` | https://github.com/Blacktempel/BlackSharp | `c70b735c6cec123ee8a046ac4a0bc6c606f52cf0` | `fbacd3ae711be82f35edbf0dd1da00d01cc2629e19d3cbf24a1b5eadcd9d4872` |
 | `HidSharp` | `2.6.4` | `Apache-2.0` | https://software.seekye.com/hidsharp | N/A | `79f2bc8ddff102e6dbede84b2c211a3aea2ed675bf762fa0f02ecb65f61ee812` |
-| `Mono.Posix.NETStandard` | `1.0.0` | `MIT` | https://github.com/mono/mono.posix | N/A | Cross-platform dependency declared by `LibreHardwareMonitorLib` |
+| `Mono.Posix.NETStandard` | `1.0.0` | `MIT` | https://github.com/mono/mono.posix | N/A | `be0215d90462adbae5f03d6e5c3a969c9842a866b013df7a395769c5c352fa7e` |
 | `System.IO.FileSystem.AccessControl` | `5.0.0` | `MIT` | https://github.com/dotnet/runtime | N/A | Inbox in `.NET 10` shared framework |
 | `System.IO.Ports` | `10.0.3` | `MIT` | https://github.com/dotnet/dotnet | `c2435c3e0f46de784341ac3ed62863ce77e117b4` | `331ff3528809bf54382461fdf0fbdfdcb6c221d770da7c755ef531801a80554a` |
 | `runtime.native.System.IO.Ports` | `10.0.3` | `MIT` | https://github.com/dotnet/dotnet | `c2435c3e0f46de784341ac3ed62863ce77e117b4` | Meta-package (non-Windows RIDs excluded) |
@@ -23,6 +23,7 @@ The following third-party libraries, embedded resources, optional helpers, and e
 
 - **MPL-2.0 License Text**: [licenses/MPL-2.0.txt](licenses/MPL-2.0.txt). `LibreHardwareMonitorLib`, `DiskInfoToolkit`, `RAMSPDToolkit-NDD`, and `BlackSharp.Core` are consumed as unmodified dynamically linked NuGet assemblies; complete upstream source code is available at the repositories listed above.
 - **Apache-2.0 License Text**: [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt). `HidSharp` Copyright 2010-2025 James F. Bellinger.
+- **MIT License Text**: [licenses/MIT.txt](licenses/MIT.txt). Covers `NeonCat.SensorHost`, `Mono.Posix.NETStandard`, `System.IO.FileSystem.AccessControl`, `System.IO.Ports`, `runtime.native.System.IO.Ports`, `System.Management`, and `System.CodeDom`.
 
 ---
 
