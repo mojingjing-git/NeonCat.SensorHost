@@ -10,3 +10,10 @@ TestResults/
 *.log
 probe-report*.json
 spikes/
+*.pem
+*.key
+*.pfx
+*.p12
+*.snk
+.env
+.env.*

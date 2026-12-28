@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Reflection;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
@@ -31,10 +32,24 @@ internal sealed partial class SensorHostCliJsonContext : JsonSerializerContext
 
 public static class Program
 {
-    private const string HostVersion = "0.1.0";
+    private static readonly string HostVersion = ResolveHostVersion();
     private const long MaxCrashLogBytes = 512 * 1024;
     private static readonly Lock CrashLogLock = new();
     private static int _crashHandlersInstalled;
+
+    private static string ResolveHostVersion()
+    {
+        string? infoVersion = typeof(Program).Assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+            .InformationalVersion;
+        if (!string.IsNullOrWhiteSpace(infoVersion))
+        {
+            int plusIndex = infoVersion.IndexOf('+');
+            return plusIndex > 0 ? infoVersion[..plusIndex] : infoVersion;
+        }
+
+        return typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "0.6.0";
+    }
 
     public static async Task<int> Main(string[] args)
     {

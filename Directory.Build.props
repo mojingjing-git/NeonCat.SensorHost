@@ -8,7 +8,11 @@
     <RestorePackagesWithLockFile>true</RestorePackagesWithLockFile>
     <PlatformTarget>x64</PlatformTarget>
     <Company>NeonCat Project</Company>
+    <Product>NeonCat SensorHost</Product>
     <Authors>NeonCat Contributors</Authors>
-    <Version>0.1.0-alpha.1</Version>
+    <Copyright>Copyright (c) 2026 NeonCat Project</Copyright>
+    <Version>0.6.0</Version>
+    <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
+    <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
   </PropertyGroup>
 </Project>
