@@ -1,17 +1,18 @@
 {
   "bomFormat": "NeonCat-Compliance-SBOM",
   "specVersion": "1.0.0",
-  "generatedAtUtc": "2026-12-19T01:34:23.5710355+00:00",
+  "generatedAtUtc": "2026-12-27T23:43:25.2522992+00:00",
   "component": {
     "name": "NeonCat.SensorHost",
-    "version": "0.1.0",
+    "version": "0.6.0",
     "license": "MIT",
     "repository": "NeonCat.SensorHost"
   },
   "buildOutputDirectory": "src\\NeonCat.SensorHost\\bin\\Release\\net10.0-windows",
   "verificationPassed": true,
   "summary": {
-    "verifiedRuntimeDllsCount": 5,
+    "verifiedRuntimeDllsCount": 9,
+    "verifiedNativeHelpersCount": 2,
     "verifiedPawnIoModulesCount": 12,
     "verifiedEmbeddedDatasetsCount": 2,
     "bundledKernelDriversCount": 0,
@@ -71,6 +72,66 @@
       "sha256": "79f2bc8ddff102e6dbede84b2c211a3aea2ed675bf762fa0f02ecb65f61ee812",
       "upstreamRepository": "https://software.seekye.com/hidsharp",
       "upstreamCommit": null,
+      "matchedLedger": true
+    },
+    {
+      "id": "Mono.Posix.NETStandard",
+      "version": "1.0.0",
+      "licenseSpdx": "MIT",
+      "fileName": "Mono.Posix.NETStandard.dll",
+      "sizeBytes": 189504,
+      "sha256": "be0215d90462adbae5f03d6e5c3a969c9842a866b013df7a395769c5c352fa7e",
+      "upstreamRepository": "https://github.com/mono/mono.posix",
+      "upstreamCommit": null,
+      "matchedLedger": true
+    },
+    {
+      "id": "System.IO.Ports",
+      "version": "10.0.3",
+      "licenseSpdx": "MIT",
+      "fileName": "System.IO.Ports.dll",
+      "sizeBytes": 89400,
+      "sha256": "331ff3528809bf54382461fdf0fbdfdcb6c221d770da7c755ef531801a80554a",
+      "upstreamRepository": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "c2435c3e0f46de784341ac3ed62863ce77e117b4",
+      "matchedLedger": true
+    },
+    {
+      "id": "System.Management",
+      "version": "10.0.2",
+      "licenseSpdx": "MIT",
+      "fileName": "System.Management.dll",
+      "sizeBytes": 314680,
+      "sha256": "7e84191a217de1647d75e3f7bf52d09b85bf14a303c30a3974cc47266819f468",
+      "upstreamRepository": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "44525024595742ebe09023abe709df51de65009b",
+      "matchedLedger": true
+    },
+    {
+      "id": "System.CodeDom",
+      "version": "10.0.2",
+      "licenseSpdx": "MIT",
+      "fileName": "System.CodeDom.dll",
+      "sizeBytes": 185096,
+      "sha256": "4601240981dae4637ad8bd2e731dd18aa69298e83d61e9b1b67bd679e401eeeb",
+      "upstreamRepository": "https://github.com/dotnet/dotnet",
+      "upstreamCommit": "44525024595742ebe09023abe709df51de65009b",
+      "matchedLedger": true
+    }
+  ],
+  "nativeRuntimeHelpers": [
+    {
+      "id": "Mono.Posix.NETStandard",
+      "fileName": "libMonoPosixHelper.dll",
+      "sizeBytes": 1495800,
+      "sha256": "b16f77c155a36559a44da32e17e0bf63d899db0bb48c6590bc8eba7bb0ff87a8",
+      "matchedLedger": true
+    },
+    {
+      "id": "Mono.Posix.NETStandard",
+      "fileName": "MonoPosixHelper.dll",
+      "sizeBytes": 87600,
+      "sha256": "a57141b26d6ea3326b165bdcb15ca2bcd34737370f52358e12ffc8df41b92c62",
       "matchedLedger": true
     }
   ],

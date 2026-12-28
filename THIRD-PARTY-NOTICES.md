@@ -1,38 +1,62 @@
 # Third-Party Software Notices
 
-`NeonCat.SensorHost` original source code is licensed under the MIT License (see [LICENSE](LICENSE)).
-The following third-party libraries, embedded resources, optional helpers, and external prerequisites are used or referenced by `NeonCat.SensorHost`. This document is synchronized with [compliance/third-party-ledger.json](compliance/third-party-ledger.json).
+`NeonCat.SensorHost` original source code and `NeonCat.SensorHost.Installer.exe` are licensed under the MIT License (see [LICENSE](LICENSE)).
+The following third-party libraries, embedded resources, distributed runtime/native helpers, optional helpers, and external prerequisites are used or referenced by `NeonCat.SensorHost`. This document is synchronized with [compliance/third-party-ledger.json](compliance/third-party-ledger.json).
 
 ---
 
 ## 1. Active .NET Runtime & NuGet Dependencies (`net10.0-windows`, `win-x64`)
 
-| Component | Version | License (SPDX) | Upstream Repository / URL | Upstream Commit | Primary Runtime DLL SHA-256 |
-| --- | --- | --- | --- | --- | --- |
-| `LibreHardwareMonitorLib` | `0.9.6` | `MPL-2.0` | https://github.com/LibreHardwareMonitor/LibreHardwareMonitor | `3d331e3370efb858411f19511373eff65a218701` | `984b539048880d37257a5edeab36378152c54943069f400d68a34565292d35da` |
-| `DiskInfoToolkit` | `1.1.2` | `MPL-2.0` | https://github.com/Blacktempel/DiskInfoToolkit | `25319eae5781e75bcf141e844ceab2afe94d40ea` | `f3e9030740e6351fd3586d38b72bdeb21d530cd7ccde5d18743c25d28584226d` |
-| `RAMSPDToolkit-NDD` | `1.4.2` | `MPL-2.0` | https://github.com/Blacktempel/RAMSPDToolkit | `3b47b960e0830fef344624ad5e389675d5f0a1ce` | `42c1ccaf90592542ec64e801ae599ed803bb98f4039b2abb7119cb8ea2087cba` |
-| `BlackSharp.Core` | `1.0.7` | `MPL-2.0` | https://github.com/Blacktempel/BlackSharp | `c70b735c6cec123ee8a046ac4a0bc6c606f52cf0` | `fbacd3ae711be82f35edbf0dd1da00d01cc2629e19d3cbf24a1b5eadcd9d4872` |
-| `HidSharp` | `2.6.4` | `Apache-2.0` | https://software.seekye.com/hidsharp | N/A | `79f2bc8ddff102e6dbede84b2c211a3aea2ed675bf762fa0f02ecb65f61ee812` |
-| `Mono.Posix.NETStandard` | `1.0.0` | `MIT` | https://github.com/mono/mono.posix | N/A | `be0215d90462adbae5f03d6e5c3a969c9842a866b013df7a395769c5c352fa7e` |
-| `System.IO.FileSystem.AccessControl` | `5.0.0` | `MIT` | https://github.com/dotnet/runtime | N/A | Inbox in `.NET 10` shared framework |
-| `System.IO.Ports` | `10.0.3` | `MIT` | https://github.com/dotnet/dotnet | `c2435c3e0f46de784341ac3ed62863ce77e117b4` | `331ff3528809bf54382461fdf0fbdfdcb6c221d770da7c755ef531801a80554a` |
-| `runtime.native.System.IO.Ports` | `10.0.3` | `MIT` | https://github.com/dotnet/dotnet | `c2435c3e0f46de784341ac3ed62863ce77e117b4` | Meta-package (non-Windows RIDs excluded) |
-| `System.Management` | `10.0.2` | `MIT` | https://github.com/dotnet/dotnet | `44525024595742ebe09023abe709df51de65009b` | `7e84191a217de1647d75e3f7bf52d09b85bf14a303c30a3974cc47266819f468` |
-| `System.CodeDom` | `10.0.2` | `MIT` | https://github.com/dotnet/dotnet | `44525024595742ebe09023abe709df51de65009b` | `4601240981dae4637ad8bd2e731dd18aa69298e83d61e9b1b67bd679e401eeeb` |
+| Component | Version | License (SPDX) | Copyright Holder(s) | Upstream Repository / URL | Upstream Commit | Primary Runtime DLL SHA-256 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `LibreHardwareMonitorLib` | `0.9.6` | `MPL-2.0` | Copyright (c) LibreHardwareMonitor Contributors | https://github.com/LibreHardwareMonitor/LibreHardwareMonitor | `3d331e3370efb858411f19511373eff65a218701` | `984b539048880d37257a5edeab36378152c54943069f400d68a34565292d35da` |
+| `DiskInfoToolkit` | `1.1.2` | `MPL-2.0` | Copyright (c) Florian K. | https://github.com/Blacktempel/DiskInfoToolkit | `25319eae5781e75bcf141e844ceab2afe94d40ea` | `f3e9030740e6351fd3586d38b72bdeb21d530cd7ccde5d18743c25d28584226d` |
+| `RAMSPDToolkit-NDD` | `1.4.2` | `MPL-2.0` | Copyright (c) Florian K. | https://github.com/Blacktempel/RAMSPDToolkit | `3b47b960e0830fef344624ad5e389675d5f0a1ce` | `42c1ccaf90592542ec64e801ae599ed803bb98f4039b2abb7119cb8ea2087cba` |
+| `BlackSharp.Core` | `1.0.7` | `MPL-2.0` | Copyright (c) Florian K. | https://github.com/Blacktempel/BlackSharp | `c70b735c6cec123ee8a046ac4a0bc6c606f52cf0` | `fbacd3ae711be82f35edbf0dd1da00d01cc2629e19d3cbf24a1b5eadcd9d4872` |
+| `HidSharp` | `2.6.4` | `Apache-2.0` | Copyright 2010-2025 James F. Bellinger | https://software.seekye.com/hidsharp | N/A | `79f2bc8ddff102e6dbede84b2c211a3aea2ed675bf762fa0f02ecb65f61ee812` |
+| `Mono.Posix.NETStandard` | `1.0.0` | `MIT` | Copyright (c) Microsoft Corporation; Mono Project Contributors | https://github.com/mono/mono.posix | N/A | `be0215d90462adbae5f03d6e5c3a969c9842a866b013df7a395769c5c352fa7e` |
+| `System.IO.FileSystem.AccessControl` | `5.0.0` | `MIT` | Copyright (c) .NET Foundation and Contributors | https://github.com/dotnet/runtime | N/A | Inbox in `.NET 10` shared framework |
+| `System.IO.Ports` | `10.0.3` | `MIT` | Copyright (c) .NET Foundation and Contributors | https://github.com/dotnet/dotnet | `c2435c3e0f46de784341ac3ed62863ce77e117b4` | `331ff3528809bf54382461fdf0fbdfdcb6c221d770da7c755ef531801a80554a` |
+| `runtime.native.System.IO.Ports` | `10.0.3` | `MIT` | Copyright (c) .NET Foundation and Contributors | https://github.com/dotnet/dotnet | `c2435c3e0f46de784341ac3ed62863ce77e117b4` | Meta-package (non-Windows RIDs excluded) |
+| `System.Management` | `10.0.2` | `MIT` | Copyright (c) .NET Foundation and Contributors | https://github.com/dotnet/dotnet | `44525024595742ebe09023abe709df51de65009b` | `7e84191a217de1647d75e3f7bf52d09b85bf14a303c30a3974cc47266819f468` |
+| `System.CodeDom` | `10.0.2` | `MIT` | Copyright (c) .NET Foundation and Contributors | https://github.com/dotnet/dotnet | `44525024595742ebe09023abe709df51de65009b` | `4601240981dae4637ad8bd2e731dd18aa69298e83d61e9b1b67bd679e401eeeb` |
+| `NeonCat.Contracts` / `NeonCat.Protocol` | `0.6.3` | `MIT` | Copyright (c) 2026 NeonCat Project | https://github.com/mojingjing-git/NeonCat.OpenSpec | N/A | Suite open protocol & contract packages |
 
 - **MPL-2.0 License Text**: [licenses/MPL-2.0.txt](licenses/MPL-2.0.txt). `LibreHardwareMonitorLib`, `DiskInfoToolkit`, `RAMSPDToolkit-NDD`, and `BlackSharp.Core` are consumed as unmodified dynamically linked NuGet assemblies; complete upstream source code is available at the repositories listed above.
 - **Apache-2.0 License Text**: [licenses/Apache-2.0.txt](licenses/Apache-2.0.txt). `HidSharp` Copyright 2010-2025 James F. Bellinger.
-- **MIT License Text**: [licenses/MIT.txt](licenses/MIT.txt). Covers `NeonCat.SensorHost`, `Mono.Posix.NETStandard`, `System.IO.FileSystem.AccessControl`, `System.IO.Ports`, `runtime.native.System.IO.Ports`, `System.Management`, and `System.CodeDom`.
+- **MIT License Text**: [licenses/MIT.txt](licenses/MIT.txt). Covers `NeonCat.SensorHost`, `NeonCat.SensorHost.Installer.exe`, `NeonCat.Contracts`, `NeonCat.Protocol`, `Mono.Posix.NETStandard`, `System.IO.FileSystem.AccessControl`, `System.IO.Ports`, `runtime.native.System.IO.Ports`, `System.Management`, and `System.CodeDom`.
 
 ---
 
-## 2. Embedded `PawnIO.Modules` Resources inside `LibreHardwareMonitorLib.dll` (`0.9.6`)
+## 2. Distributed Runtime, Native Helpers & Installer Binaries
 
-`LibreHardwareMonitorLib.dll` embeds **12** compiled PawnIO bytecode modules licensed under **`LGPL-2.1-or-later`**.
+The self-contained `win-x64` distribution of `NeonCat.SensorHost` includes the following runtime, native helper, and installer components:
+
+| Component / Binary | Version / Origin | License | Copyright Holder(s) | SHA-256 (win-x64) / Notes |
+| --- | --- | --- | --- | --- |
+| `libMonoPosixHelper.dll` | `Mono.Posix.NETStandard 1.0.0` (embeds `zlib 1.2.5`) | `MIT` / `Zlib` | Copyright (c) Microsoft Corporation; Mono Project Contributors; `zlib 1.2.5` Copyright (C) 1995-2010 Jean-loup Gailly and Mark Adler | `b16f77c155a36559a44da32e17e0bf63d899db0bb48c6590bc8eba7bb0ff87a8` (`1,495,800` bytes); see [licenses/Zlib.txt](licenses/Zlib.txt) |
+| `MonoPosixHelper.dll` | `Mono.Posix.NETStandard 1.0.0` | `MIT` | Copyright (c) Microsoft Corporation; Mono Project Contributors | `a57141b26d6ea3326b165bdcb15ca2bcd34737370f52358e12ffc8df41b92c62` (`87,600` bytes); see [licenses/MIT.txt](licenses/MIT.txt) |
+| `Microsoft.DiaSymReader.Native.amd64.dll` | `14.50.35740.0` (`.NET 10.0.15` runtime pack) | Microsoft .NET Library License | Copyright (c) Microsoft Corporation. All rights reserved. | `ad3e85687b8d2d2eb09d1f097fdf7095372dbb044db5b64179f2d4b8024fed2b` (`2,387,256` bytes); see [licenses/Microsoft-DotNet-Library.txt](licenses/Microsoft-DotNet-Library.txt) |
+| `.NET 10 Runtime` (`Microsoft.NETCore.App.Runtime.win-x64`, `msquic.dll`, `System.IO.Compression.Native.dll` / `zlib-ng`) | `10.0.15` | `MIT` / `Zlib` | Copyright (c) .NET Foundation and Contributors; `zlib-ng` Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler | Self-contained CoreCLR runtime & compression; see [licenses/MIT.txt](licenses/MIT.txt) and [licenses/Zlib.txt](licenses/Zlib.txt) |
+| `NeonCat.SensorHost.Installer.exe` | `0.6.0` | `MIT` | Copyright (c) 2026 NeonCat Project | Transactional SCM installer & manifest verifier; see [LICENSE](LICENSE) |
+
+---
+
+## 3. Embedded `PawnIO.Modules` Resources inside `LibreHardwareMonitorLib.dll` (`0.9.6`)
+
+`LibreHardwareMonitorLib.dll` (`0.9.6`, upstream commit `3d331e3370efb858411f19511373eff65a218701`) embeds **12** compiled `PawnIO.Modules` (`v2.2`) bytecode modules licensed under **`LGPL-2.1-or-later`** (Copyright (c) namazso & PawnIO.Modules Contributors).
 - **License Text**: [licenses/LGPL-2.1.txt](licenses/LGPL-2.1.txt)
-- **Corresponding Source Code**: https://github.com/namazso/PawnIO.Modules
-- **Dynamic Replaceability**: `NeonCat.SensorHost` keeps `LibreHardwareMonitorLib.dll` dynamically replaceable and supports running user-built custom host replacements via `--console --pipe <custom>`.
+- **Corresponding Upstream Source Code**:
+  - `PawnIO.Modules` (`v2.2`): https://github.com/namazso/PawnIO.Modules
+  - `LibreHardwareMonitorLib` (`0.9.6`, commit `3d331e3370efb858411f19511373eff65a218701`): https://github.com/LibreHardwareMonitor/LibreHardwareMonitor/tree/3d331e3370efb858411f19511373eff65a218701
+- **LGPL-2.1 §6(c) Three-Year Written Source Offer**: In addition to the upstream public source repositories above, NeonCat Project offers—valid for at least **three (3) years** from the date you received this distribution—to provide any third party, for a charge no more than the cost of physically performing source distribution, a complete machine-readable copy of the corresponding source code for the `LGPL-2.1-or-later` `PawnIO.Modules` (`v2.2`) and `LibreHardwareMonitorLib` (`0.9.6`) components covered by this notice. Requests may be directed through the project repository issue tracker or contact channel listed in `README.md`.
+- **LGPL-2.1 §6 User Modification & Debugging / Reverse-Engineering Notice**: Pursuant to Section 6 of `LGPL-2.1`, users are expressly permitted to modify the `LGPL-2.1`-covered library modules for their own use and to perform reverse engineering for the sole purpose of debugging such modifications; no end-user license terms of `NeonCat` restrict these `LGPL-2.1` rights.
+- **Dynamic Replaceability Instructions**:
+  1. **Custom Pipe Replacement (`--console --pipe <custom>`)**: Build a custom `NeonCat.SensorHost` or modified `LibreHardwareMonitorLib.dll` from source and launch `NeonCat.SensorHost.exe --console --pipe <custom>` (for example, `NeonCat.OpenSensors.Custom.v1`).
+  2. **In-Place Replacement with Windows SCM Management**: To replace `LibreHardwareMonitorLib.dll` in an installed service deployment:
+     - Stop the Windows service: `sc.exe stop NeonCat.SensorHost` (or manage via Services / `NeonCat.SensorHost.Installer.exe`).
+     - Replace `LibreHardwareMonitorLib.dll` inside the active installed directory (`%ProgramFiles%\NeonCat.SensorHost\<version>\LibreHardwareMonitorLib.dll`) with your rebuilt compatible assembly.
+     - Restart the Windows service: `sc.exe start NeonCat.SensorHost`.
 
 | # | Module | Embedded Manifest Resource Name | Size (Bytes) | SHA-256 |
 | --- | --- | --- | --- | --- |
@@ -51,18 +75,18 @@ The following third-party libraries, embedded resources, optional helpers, and e
 
 ---
 
-## 3. Embedded Hardware ID Datasets inside `DiskInfoToolkit.dll` (`1.1.2`)
+## 4. Embedded Hardware ID Datasets inside `DiskInfoToolkit.dll` (`1.1.2`)
 
 Dual-licensed upstream under `GPL-2.0-or-later OR BSD-3-Clause`; redistributed under **`BSD-3-Clause`** (see [licenses/BSD-3-Clause.txt](licenses/BSD-3-Clause.txt)).
 
-| Resource Name | Dataset Version | Size (Bytes) | SHA-256 | Upstream Source |
-| --- | --- | --- | --- | --- |
-| `DiskInfoToolkit.Resources.pci.ids.gz` | `2025.11.16` | `367833` | `719b15819752a579f9b365be229d3e09c4d0a3eca83600f95bc8f37275c5864b` | https://pci-ids.ucw.cz/ |
-| `DiskInfoToolkit.Resources.usb.ids.gz` | `2025.09.15` | `262947` | `6262e2af5a3f99cf91f8c7d93a0a6ab6a23eef0f92b86ba61320ad1ef3906955` | http://www.linux-usb.org/usb-ids.html |
+| Resource Name | Dataset Version | Copyright Holder(s) | Size (Bytes) | SHA-256 | Upstream Source |
+| --- | --- | --- | --- | --- | --- |
+| `DiskInfoToolkit.Resources.pci.ids.gz` | `2025.11.16` | Copyright (c) Martin Mares and Albert Pool, and contributors from the PCI ID Project | `367833` | `719b15819752a579f9b365be229d3e09c4d0a3eca83600f95bc8f37275c5864b` | https://pci-ids.ucw.cz/ |
+| `DiskInfoToolkit.Resources.usb.ids.gz` | `2025.09.15` | Copyright (c) Stephen J. Gowdy and contributors from the Linux USB IDs Repository | `262947` | `6262e2af5a3f99cf91f8c7d93a0a6ab6a23eef0f92b86ba61320ad1ef3906955` | http://www.linux-usb.org/usb-ids.html |
 
 ---
 
-## 4. Optional ETW FPS Helper Sidecar
+## 5. Optional ETW FPS Helper Sidecar
 
 | Component | Version | License (SPDX) | Copyright | Upstream Repository |
 | --- | --- | --- | --- | --- |
@@ -73,7 +97,7 @@ Dual-licensed upstream under `GPL-2.0-or-later OR BSD-3-Clause`; redistributed u
 
 ---
 
-## 5. External Optional Kernel Driver Prerequisite (NOT Bundled)
+## 6. External Optional Kernel Driver Prerequisite (NOT Bundled)
 
 | Component | License (SPDX) | Official Site | Upstream Source | Bundled in `NeonCat.SensorHost`? |
 | --- | --- | --- | --- | --- |

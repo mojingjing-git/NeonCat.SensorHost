@@ -2,7 +2,9 @@ BSD 3-Clause License
 
 Applied by election to:
 - The PCI ID Repository (pci.ids, dataset 2025.11.16, https://pci-ids.ucw.cz/)
+  Copyright (c) Martin Mares and Albert Pool, and contributors from the PCI ID Project.
 - The Linux USB IDs Repository (usb.ids, dataset 2025.09.15, http://www.linux-usb.org/usb-ids.html)
+  Copyright (c) Stephen J. Gowdy <linux.usb.ids@gmail.com> and contributors from the Linux USB IDs Repository.
 (Dual-licensed upstream under GPL-2.0-or-later OR BSD-3-Clause; redistributed here under BSD-3-Clause.)
 
 Redistribution and use in source and binary forms, with or without

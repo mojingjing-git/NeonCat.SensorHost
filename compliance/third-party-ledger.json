@@ -1288,7 +1288,7 @@
       "complianceNote": "Verified from decompressed header inside DiskInfoToolkit.dll (Linux USB IDs database)."
     }
   ],
-  "bundledThirdPartyBinaries": [
+  "optionalExternalHelpers": [
     {
       "name": "PresentMon",
       "componentRole": "Optional ETW frame-time and FPS telemetry helper (not bundled by default)",

@@ -79,6 +79,7 @@ function Resolve-RuntimeDllPath {
     $candidates = @(
         (Join-Path $OutputDir "runtimes\win-x64\lib\net10.0\$FileName"),
         (Join-Path $OutputDir "runtimes\win-x64\lib\netstandard2.0\$FileName"),
+        (Join-Path $OutputDir "runtimes\win-x64\native\$FileName"),
         (Join-Path $OutputDir "runtimes\win\lib\net10.0\$FileName"),
         (Join-Path $OutputDir $FileName)
     )
@@ -127,7 +128,9 @@ $requiredFiles = @(
     'licenses\Apache-2.0.txt',
     'licenses\BSD-3-Clause.txt',
     'licenses\MIT.txt',
-    'licenses\MIT-PresentMon.txt'
+    'licenses\MIT-PresentMon.txt',
+    'licenses\Zlib.txt',
+    'licenses\Microsoft-DotNet-Library.txt'
 )
 foreach ($rel in $requiredFiles) {
     $full = Join-Path $RepoRoot $rel
@@ -138,6 +141,69 @@ foreach ($rel in $requiredFiles) {
         $stagedFull = Join-Path $StagedPackageRoot $rel
         if (-not (Test-Path -LiteralPath $stagedFull)) {
             $failures.Add("Missing required compliance file in staged package: $rel")
+        }
+    }
+}
+
+# 1b. Verify license text completeness and characteristic clauses (reject truncated license stubs)
+$licenseChecks = @(
+    @{
+        RelPath = 'licenses\MPL-2.0.txt'
+        MinBytes = 15000
+        Patterns = @(
+            '5\.1\.',
+            '5\.2\.',
+            '6\.\s+Disclaimer of Warranty',
+            '7\.\s+Limitation of Liability',
+            '8\.\s+Litigation',
+            '9\.\s+Miscellaneous',
+            '10\.\s+Versions of the License',
+            'Exhibit A',
+            'Exhibit B',
+            'Incompatible With Secondary Licenses'
+        )
+    },
+    @{
+        RelPath = 'licenses\Apache-2.0.txt'
+        MinBytes = 10000
+        Patterns = @(
+            '4\.\s+Redistribution',
+            '\(d\)',
+            '7\.\s+Disclaimer of Warranty',
+            '8\.\s+Limitation of Liability',
+            '9\.\s+Accepting Warranty or Additional Liability',
+            'APPENDIX:\s+How to apply the Apache License'
+        )
+    },
+    @{
+        RelPath = 'licenses\Zlib.txt'
+        MinBytes = 700
+        Patterns = @('Jean-loup Gailly', 'Mark Adler', 'zlib')
+    },
+    @{
+        RelPath = 'licenses\Microsoft-DotNet-Library.txt'
+        MinBytes = 2000
+        Patterns = @('MICROSOFT \.NET LIBRARY', 'Distributable Code')
+    },
+    @{
+        RelPath = 'licenses\BSD-3-Clause.txt'
+        MinBytes = 1200
+        Patterns = @('Martin Mares', 'Albert Pool', 'Stephen J\. Gowdy')
+    }
+)
+foreach ($lc in $licenseChecks) {
+    $lcPath = Join-Path $RepoRoot $lc.RelPath
+    if (-not (Test-Path -LiteralPath $lcPath)) {
+        continue
+    }
+    $item = Get-Item -LiteralPath $lcPath
+    if ($item.Length -lt $lc.MinBytes) {
+        $failures.Add("License file appears truncated ($($item.Length) B < $($lc.MinBytes) B): $($lc.RelPath)")
+    }
+    $lcText = Get-Content -LiteralPath $lcPath -Raw -Encoding UTF8
+    foreach ($pat in $lc.Patterns) {
+        if ($lcText -notmatch $pat) {
+            $failures.Add("License file '$($lc.RelPath)' missing expected clause matching '$pat'")
         }
     }
 }
@@ -246,6 +312,121 @@ foreach ($dep in ($ledger.nugetDependencies | Where-Object { $_.activeOnWinX64Ne
 if ($noticesContent -notmatch 'PresentMon' -or $noticesContent -notmatch '1\.9\.2') {
     $failures.Add('THIRD-PARTY-NOTICES.md missing PresentMon 1.9.2 MIT attribution.')
 }
+if ($noticesContent -notmatch [regex]::Escape('Microsoft.DiaSymReader.Native.amd64.dll')) {
+    $failures.Add('THIRD-PARTY-NOTICES.md missing Microsoft.DiaSymReader.Native.amd64.dll attribution.')
+}
+
+# 3b. Verify Mono.Posix.NETStandard native helper DLLs (libMonoPosixHelper.dll / MonoPosixHelper.dll)
+$verifiedNativeHelpers = [System.Collections.Generic.List[object]]::new()
+$monoPosixNode = $ledger.nugetDependencies | Where-Object { $_.id -eq 'Mono.Posix.NETStandard' -and $_.activeOnWinX64Net10 -eq $true } | Select-Object -First 1
+$nativeHelperTargets = @(
+    @{ FileName = 'libMonoPosixHelper.dll'; LedgerRelPath = 'runtimes/win-x64/native/libMonoPosixHelper.dll' },
+    @{ FileName = 'MonoPosixHelper.dll'; LedgerRelPath = 'runtimes/win-x64/native/MonoPosixHelper.dll' }
+)
+foreach ($nh in $nativeHelperTargets) {
+    $asset = $null
+    if ($null -ne $monoPosixNode) {
+        $asset = $monoPosixNode.nativeRuntimeAssets | Where-Object { $_.relativePath -eq $nh.LedgerRelPath } | Select-Object -First 1
+    }
+    if ($null -eq $asset) {
+        $failures.Add("Ledger entry missing for native helper asset: $($nh.LedgerRelPath)")
+        continue
+    }
+
+    $nhPath = Resolve-RuntimeDllPath -OutputDir $BuildOutputDir -FileName $nh.FileName
+    if ($null -eq $nhPath) {
+        $failures.Add("Built native helper DLL missing in '$BuildOutputDir': $($nh.FileName)")
+        continue
+    }
+
+    $actualHash = Get-FileSha256Lower -Path $nhPath
+    $actualSize = (Get-Item -LiteralPath $nhPath).Length
+    $expectedHash = $asset.sha256.ToLowerInvariant()
+    $expectedSize = [long]$asset.sizeBytes
+    $matched = ($actualHash -eq $expectedHash -and $actualSize -eq $expectedSize)
+    if (-not $matched) {
+        $failures.Add("Native helper DLL integrity mismatch for $($nh.FileName): expected sha256=$expectedHash size=$expectedSize, actual sha256=$actualHash size=$actualSize")
+    }
+    if ($noticesContent -notmatch [regex]::Escape($nh.FileName) -or
+        $noticesContent -notmatch [regex]::Escape($expectedHash)) {
+        $failures.Add("THIRD-PARTY-NOTICES.md missing native helper name or SHA-256 for $($nh.FileName)")
+    }
+
+    $verifiedNativeHelpers.Add([ordered]@{
+        id            = 'Mono.Posix.NETStandard'
+        fileName      = $nh.FileName
+        sizeBytes     = $actualSize
+        sha256        = $actualHash
+        matchedLedger = $matched
+    })
+}
+
+# 3c. Release-mode deps.json & disk DLL audit (verify zero unregistered third-party DLLs)
+$isReleaseMode = (-not [string]::IsNullOrWhiteSpace($StagedPackageRoot)) -and
+    -not (Test-Path -LiteralPath (Join-Path $BuildOutputDir 'testhost.dll')) -and
+    -not (Test-Path -LiteralPath (Join-Path $BuildOutputDir 'xunit.core.dll'))
+
+if ($isReleaseMode) {
+    $depsJsonPath = Join-Path $BuildOutputDir 'NeonCat.SensorHost.deps.json'
+    if (-not (Test-Path -LiteralPath $depsJsonPath)) {
+        $failures.Add("Release mode requires NeonCat.SensorHost.deps.json in '$BuildOutputDir'.")
+    } else {
+        $deps = Get-Content -LiteralPath $depsJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $runtimePackDlls = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        $nonRuntimePackDlls = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+        foreach ($targetProp in $deps.targets.PSObject.Properties) {
+            foreach ($pkgProp in $targetProp.Value.PSObject.Properties) {
+                $isRuntimePack = $pkgProp.Name -like 'runtimepack.Microsoft.NETCore.App.Runtime.win-x64/*'
+                foreach ($sec in @('runtime', 'native')) {
+                    $secProp = $pkgProp.Value.PSObject.Properties[$sec]
+                    if ($null -eq $secProp -or $null -eq $secProp.Value) {
+                        continue
+                    }
+                    foreach ($assetName in $secProp.Value.PSObject.Properties.Name) {
+                        if (-not $assetName.EndsWith('.dll', [System.StringComparison]::OrdinalIgnoreCase)) {
+                            continue
+                        }
+                        $baseName = [System.IO.Path]::GetFileName($assetName)
+                        if ($isRuntimePack) {
+                            $null = $runtimePackDlls.Add($baseName)
+                        } else {
+                            $null = $nonRuntimePackDlls.Add($baseName)
+                        }
+                    }
+                }
+            }
+        }
+
+        if ($runtimePackDlls.Count -eq 0) {
+            $failures.Add("Failed to locate runtimepack.Microsoft.NETCore.App.Runtime.win-x64/* entries in '$depsJsonPath'.")
+        }
+
+        $registeredDlls = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($fn in @('NeonCat.SensorHost.dll', 'NeonCat.Contracts.dll', 'NeonCat.Protocol.dll')) {
+            $null = $registeredDlls.Add($fn)
+        }
+        foreach ($c in $dllChecks) {
+            $null = $registeredDlls.Add($c.FileName)
+        }
+        foreach ($nh in $nativeHelperTargets) {
+            $null = $registeredDlls.Add($nh.FileName)
+        }
+
+        foreach ($depDll in $nonRuntimePackDlls) {
+            if (-not $registeredDlls.Contains($depDll) -and -not $runtimePackDlls.Contains($depDll)) {
+                $failures.Add("Unregistered third-party DLL in NeonCat.SensorHost.deps.json: $depDll")
+            }
+        }
+
+        $diskDlls = Get-ChildItem -Path $BuildOutputDir -Filter '*.dll' -Recurse -File -ErrorAction SilentlyContinue
+        foreach ($diskDll in $diskDlls) {
+            if (-not $registeredDlls.Contains($diskDll.Name) -and -not $runtimePackDlls.Contains($diskDll.Name)) {
+                $failures.Add("Unregistered third-party DLL on disk in release output: $($diskDll.Name)")
+            }
+        }
+    }
+}
 
 # 4. Extract and verify all 12 embedded PawnIO.Modules SHA-256 hashes from built LibreHardwareMonitorLib.dll
 $lhmDllPath = Resolve-RuntimeDllPath -OutputDir $BuildOutputDir -FileName 'LibreHardwareMonitorLib.dll'
@@ -336,16 +517,18 @@ $sbom = [ordered]@{
         license    = 'MIT'
         repository = 'NeonCat.SensorHost'
     }
-    buildOutputDirectory = [System.IO.Path]::GetRelativePath($RepoRoot, $BuildOutputDir)
+    buildOutputDirectory = if ($isReleaseMode) { 'SensorHost' } else { [System.IO.Path]::GetRelativePath($RepoRoot, $BuildOutputDir) }
     verificationPassed   = ($failures.Count -eq 0)
     summary              = [ordered]@{
         verifiedRuntimeDllsCount       = $verifiedDlls.Count
+        verifiedNativeHelpersCount     = $verifiedNativeHelpers.Count
         verifiedPawnIoModulesCount     = $verifiedPawnModules.Count
         verifiedEmbeddedDatasetsCount  = $verifiedDataResources.Count
         bundledKernelDriversCount      = 0
         failureCount                   = $failures.Count
     }
     runtimeDependencies      = $verifiedDlls
+    nativeRuntimeHelpers     = $verifiedNativeHelpers
     embeddedPawnIoModules    = $verifiedPawnModules
     embeddedHardwareDatasets = $verifiedDataResources
     optionalExternalHelpers  = @(
