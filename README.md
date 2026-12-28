@@ -18,7 +18,7 @@
   - Verifies ECDSA P-256 signatures against the pinned public key and enforces monotonic anti-downgrade policy.
   - Stages and SHA-256 verifies all payload files using handle-locked `CreateFileW(FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT)` to prevent TOCTOU swaps and reparse-point redirection.
   - Persists a 7-state recoverable transaction (`Verified -> Staged -> Installed -> ServiceStopped -> ServiceConfigurationSwitched -> HealthChecked -> Committed`) guarded by a cross-process `InstallRoot` named mutex, with pre-created `pending-upgrade` staging recovery, verified SCM binary-path/account identity checks before upgrades, bounded service stop/start polling, automatic rollback on health check failure or crash recovery, and preservation of user `EnableEtwFps` posture across upgrades.
-  - Registers a strictly quoted service path (`"%ProgramFiles%\NeonCat.SensorHost\<version>\NeonCat.SensorHost.exe" --service`) with restricted service account options, explicit `SE_DACL_PROTECTED` SCM DACL hardening, Windows Add/Remove Programs registration, and clean 3-state `Active / Disabled / Uninstalled` lifecycle management that never removes a shared system `PawnIO` driver.
+  - Registers a strictly quoted service path (`"%ProgramFiles%\NeonCat.SensorHost\versions\<version>-m<monotonic>\NeonCat.SensorHost.exe" --service`) for SCM service `NeonCatSensorHost` with restricted service account options, explicit `SE_DACL_PROTECTED` SCM DACL hardening, Windows Add/Remove Programs registration, and clean 3-state `Active / Disabled / Uninstalled` lifecycle management that never removes a shared system `PawnIO` driver.
 
 ## Building & Testing Independently
 
@@ -61,9 +61,9 @@ Supported operations:
 
 ## Custom Host Replacement (LGPL-2.1 / MPL-2.0 Compliance)
 
-To comply fully with LGPL-2.1 (for embedded `PawnIO.Modules` inside `LibreHardwareMonitorLib.dll`) and MPL-2.0 (for `LibreHardwareMonitorLib`, `DiskInfoToolkit`, `RAMSPDToolkit-NDD`, and `BlackSharp.Core`):
+To comply fully with LGPL-2.1 (for embedded `PawnIO.Modules` inside `LibreHardwareMonitorLib.dll` `0.9.6`, commit `3d331e3370efb858411f19511373eff65a218701`) and MPL-2.0 (for `LibreHardwareMonitorLib`, `DiskInfoToolkit`, `RAMSPDToolkit-NDD`, and `BlackSharp.Core`):
 
-1. `LibreHardwareMonitorLib.dll` is dynamically linked and never statically merged into `NeonCat.SensorHost.exe`; you may rebuild `LibreHardwareMonitorLib` or `PawnIO.Modules` from their upstream repositories and replace the DLL in-place.
+1. `LibreHardwareMonitorLib.dll` is dynamically linked and never statically merged into `NeonCat.SensorHost.exe`. You may rebuild `LibreHardwareMonitorLib` or `PawnIO.Modules` from their upstream repositories and replace `%ProgramFiles%\NeonCat.SensorHost\versions\<version>-m<monotonic>\LibreHardwareMonitorLib.dll` in-place after stopping the `NeonCatSensorHost` Windows service (`sc.exe stop NeonCatSensorHost` / `sc.exe start NeonCatSensorHost`).
 2. You may build and run your own custom `NeonCat.SensorHost` binary from this repository without proprietary dependencies:
 
 ```powershell
@@ -76,8 +76,11 @@ dotnet build src\NeonCat.SensorHost\NeonCat.SensorHost.csproj -c Release
 - **PawnIO (Advanced Hardware Sensors)**: Not bundled. Install separately via `winget install --id namazso.PawnIO -e` or from `https://pawnio.eu/`. PawnIO is a signed driver compatible with Windows HVCI (Memory Integrity) and Secure Boot — keep Windows security features enabled.
 - **PresentMon (Optional ETW FPS Telemetry)**: Completely independent of PawnIO. Place official MIT `PresentMon.exe` (`https://github.com/GameTechDev/PresentMon`) alongside `NeonCat.SensorHost.exe` and explicitly pass `--enable-etw-fps` when desired.
 
-## Licensing & Compliance
+## Licensing, Source Repository & Contact
 
-- `NeonCat.SensorHost` wrapper source: [LICENSE](LICENSE) (MIT)
+- Project Repository: https://github.com/mojingjing-git/NeonCat.SensorHost
+- Issue Tracker & LGPL-2.1 §6(c) Written Source Offer Contact: https://github.com/mojingjing-git/NeonCat.SensorHost/issues (open an issue to request corresponding machine-readable source code under LGPL-2.1 §6(c), valid for at least 3 years from distribution; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md))
+- `NeonCat.SensorHost` (`0.6.1`) & `NeonCat.SensorHost.Installer.exe` (`0.6.1`) wrapper source: [LICENSE](LICENSE) (MIT)
+- `NeonCat.Contracts` / `NeonCat.Protocol`: `0.6.4` (MIT, https://github.com/mojingjing-git/NeonCat.OpenSpec)
 - Third-party attributions & SHA-256 inventory: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) & [compliance/third-party-ledger.json](compliance/third-party-ledger.json)
-- Full third-party license texts: [licenses/](licenses/)
+- Full third-party license texts & `.NET 10.0.15` notices (`Brotli`, `msquic.dll`, `zlib-ng`): [licenses/](licenses/) and [licenses/DotNet-10-THIRD-PARTY-NOTICES.txt](licenses/DotNet-10-THIRD-PARTY-NOTICES.txt)

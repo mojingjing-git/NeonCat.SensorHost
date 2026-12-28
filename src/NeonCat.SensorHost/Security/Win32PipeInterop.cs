@@ -69,6 +69,15 @@ public static unsafe partial class Win32PipeInterop
     public const uint PipeRejectRemoteClients = 0x00000008;
 
     public const uint OpenExisting = 3;
+    public const uint OpenAlways = 4;
+    public const uint FileShareRead = 0x00000001;
+    public const uint FileShareWrite = 0x00000002;
+    public const uint FileShareDelete = 0x00000004;
+    public const uint FileAttributeDirectory = 0x00000010;
+    public const uint FileAttributeReparsePoint = 0x00000400;
+    public const uint FileFlagOpenReparsePoint = 0x00200000;
+    public const uint FileFlagBackupSemantics = 0x02000000;
+    public const uint FileTypeDisk = 0x00000001;
     public const uint SecuritySqosPresent = 0x00100000;
     public const uint SecurityIdentification = 0x00010000;
 
@@ -76,6 +85,7 @@ public static unsafe partial class Win32PipeInterop
     public const uint SecurityDescriptorRevision = 1;
     public const uint AclRevision = 2;
     public const ushort SeDaclProtected = 0x1000;
+    public const uint SeFileObject = 1;
     public const uint SeKernelObject = 6;
     public const uint OwnerSecurityInformation = 0x00000001;
     public const uint DaclSecurityInformation = 0x00000004;
@@ -148,6 +158,21 @@ public static unsafe partial class Win32PipeInterop
         public uint HighDateTime;
 
         public ulong ToUInt64() => ((ulong)HighDateTime << 32) | LowDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ByHandleFileInformation
+    {
+        public uint FileAttributes;
+        public FileTime CreationTime;
+        public FileTime LastAccessTime;
+        public FileTime LastWriteTime;
+        public uint VolumeSerialNumber;
+        public uint FileSizeHigh;
+        public uint FileSizeLow;
+        public uint NumberOfLinks;
+        public uint FileIndexHigh;
+        public uint FileIndexLow;
     }
 
     [StructLayout(LayoutKind.Sequential)]
@@ -247,6 +272,15 @@ public static unsafe partial class Win32PipeInterop
         uint dwCreationDisposition,
         uint dwFlagsAndAttributes,
         nint hTemplateFile);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetFileInformationByHandle(
+        SafeFileHandle hFile,
+        out ByHandleFileInformation lpFileInformation);
+
+    [LibraryImport("kernel32.dll", SetLastError = true)]
+    public static partial uint GetFileType(SafeFileHandle hFile);
 
     [LibraryImport("kernel32.dll", EntryPoint = "WaitNamedPipeW", SetLastError = true, StringMarshalling = StringMarshalling.Utf16)]
     [return: MarshalAs(UnmanagedType.Bool)]

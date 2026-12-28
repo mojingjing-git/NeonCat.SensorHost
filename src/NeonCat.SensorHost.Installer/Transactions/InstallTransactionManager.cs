@@ -1,4 +1,8 @@
+using System.Buffers.Binary;
+using System.Security.AccessControl;
 using System.Security.Cryptography;
+using System.Security.Principal;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Win32.SafeHandles;
 using NeonCat.SensorHost.Installer.Security;
@@ -19,9 +23,12 @@ public sealed class InstallTransactionManager
     public string StagingRoot => Path.Combine(InstallRoot, "staging");
     public string VersionsRoot => Path.Combine(InstallRoot, "versions");
     public string StateRoot => Path.Combine(InstallRoot, "state");
+    public string LogsRoot => Path.Combine(StateRoot, "Logs");
     public string TransactionJournalPath => Path.Combine(StateRoot, "install-transaction.json");
     public string CurrentReleasePath => Path.Combine(StateRoot, "current-release.json");
     public string ServiceConfigPath => Path.Combine(StateRoot, "service-config.json");
+
+    private bool IsLiveScmMode => _serviceAdapter is WindowsScmServiceAdapter;
 
     private readonly byte[] _pinnedPublicKeySpki;
     private readonly IServiceControllerAdapter _serviceAdapter;
@@ -63,10 +70,181 @@ public sealed class InstallTransactionManager
 
     private void EnsureWorkingDirectories()
     {
+        if (IsLiveScmMode)
+        {
+            ValidateLiveScmInstallRoot();
+        }
+
         Directory.CreateDirectory(InstallRoot);
+        if (IsLiveScmMode)
+        {
+            ApplyProtectedInstallRootAcl(InstallRoot);
+        }
+
         Directory.CreateDirectory(StagingRoot);
         Directory.CreateDirectory(VersionsRoot);
         Directory.CreateDirectory(StateRoot);
+
+        if (IsLiveScmMode)
+        {
+            Directory.CreateDirectory(LogsRoot);
+            ApplyProtectedServiceLogsAcl(LogsRoot);
+        }
+    }
+
+    private void ValidateLiveScmInstallRoot()
+    {
+        ValidateProgramFilesInstallRoot(InstallRoot);
+        ValidateExistingDirectoryAncestorsNoReparsePoint(InstallRoot);
+        foreach (string subDir in (string[])[StagingRoot, VersionsRoot, StateRoot, LogsRoot])
+        {
+            if (Directory.Exists(subDir))
+            {
+                HandleLockedFileAccess.EnsureDirectoryNotReparsePoint(subDir);
+            }
+        }
+    }
+
+    internal static void ValidateProgramFilesInstallRoot(string installRoot, string? programFilesOverride = null)
+    {
+        if (string.IsNullOrWhiteSpace(installRoot))
+        {
+            throw new SecurityRejectionException("UNSAFE_INSTALL_ROOT", "InstallRoot cannot be empty.");
+        }
+
+        string programFiles = programFilesOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        if (string.IsNullOrWhiteSpace(programFiles))
+        {
+            throw new SecurityRejectionException("UNSAFE_INSTALL_ROOT", "Unable to resolve %ProgramFiles% root.");
+        }
+
+        string fullInstallRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(installRoot));
+        string fullProgramFiles = Path.TrimEndingDirectorySeparator(Path.GetFullPath(programFiles));
+        string requiredPrefix = fullProgramFiles + Path.DirectorySeparatorChar;
+
+        if (!fullInstallRoot.StartsWith(requiredPrefix, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new SecurityRejectionException(
+                "UNSAFE_INSTALL_ROOT",
+                $"Live SCM install root '{fullInstallRoot}' must reside strictly under '{fullProgramFiles}'.");
+        }
+    }
+
+    internal static void ValidateExistingDirectoryAncestorsNoReparsePoint(string targetPath)
+    {
+        string fullTarget = Path.TrimEndingDirectorySeparator(Path.GetFullPath(targetPath));
+        string? root = Path.GetPathRoot(fullTarget);
+        if (string.IsNullOrWhiteSpace(root))
+        {
+            throw new SecurityRejectionException("UNSAFE_INSTALL_ROOT", $"Unable to resolve path root for '{fullTarget}'.");
+        }
+
+        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+        {
+            throw new SecurityRejectionException("REPARSE_POINT_REJECTED", $"Rejected reparse point on root '{root}'.");
+        }
+
+        string remainder = fullTarget[root.Length..].TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        string[] segments = remainder.Split(
+            [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
+            StringSplitOptions.RemoveEmptyEntries);
+
+        string current = root;
+        foreach (string seg in segments)
+        {
+            current = Path.Combine(current, seg);
+            if (!Directory.Exists(current))
+            {
+                if (File.Exists(current))
+                {
+                    throw new SecurityRejectionException("UNSAFE_INSTALL_ROOT", $"Path component '{current}' is a file, not a directory.");
+                }
+                break;
+            }
+
+            HandleLockedFileAccess.EnsureDirectoryNotReparsePoint(current);
+        }
+    }
+
+    private static void ApplyProtectedInstallRootAcl(string installRoot)
+    {
+        DirectorySecurity security = new();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+        const InheritanceFlags inheritAll = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            FileSystemRights.FullControl,
+            inheritAll,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            FileSystemRights.FullControl,
+            inheritAll,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, null),
+            FileSystemRights.ReadAndExecute,
+            inheritAll,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+
+        new DirectoryInfo(installRoot).SetAccessControl(security);
+    }
+
+    private static void ApplyProtectedServiceLogsAcl(string logsRoot)
+    {
+        DirectorySecurity security = new();
+        security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
+
+        const InheritanceFlags inheritAll = InheritanceFlags.ContainerInherit | InheritanceFlags.ObjectInherit;
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.LocalSystemSid, null),
+            FileSystemRights.FullControl,
+            inheritAll,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinAdministratorsSid, null),
+            FileSystemRights.FullControl,
+            inheritAll,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(
+            ResolveServiceAccountSid(ScmServiceRegistrationHelper.DefaultServiceName),
+            FileSystemRights.Modify,
+            inheritAll,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+        security.AddAccessRule(new FileSystemAccessRule(
+            new SecurityIdentifier(WellKnownSidType.BuiltinUsersSid, null),
+            FileSystemRights.Read,
+            inheritAll,
+            PropagationFlags.None,
+            AccessControlType.Allow));
+
+        new DirectoryInfo(logsRoot).SetAccessControl(security);
+    }
+
+    internal static SecurityIdentifier ResolveServiceAccountSid(string serviceName)
+    {
+        try
+        {
+            return (SecurityIdentifier)new NTAccount($@"NT SERVICE\{serviceName}").Translate(typeof(SecurityIdentifier));
+        }
+        catch (IdentityNotMappedException)
+        {
+            byte[] nameUtf16Upper = Encoding.Unicode.GetBytes(serviceName.ToUpperInvariant());
+            byte[] sha1 = SHA1.HashData(nameUtf16Upper);
+            uint s0 = BinaryPrimitives.ReadUInt32LittleEndian(sha1.AsSpan(0, 4));
+            uint s1 = BinaryPrimitives.ReadUInt32LittleEndian(sha1.AsSpan(4, 4));
+            uint s2 = BinaryPrimitives.ReadUInt32LittleEndian(sha1.AsSpan(8, 4));
+            uint s3 = BinaryPrimitives.ReadUInt32LittleEndian(sha1.AsSpan(12, 4));
+            uint s4 = BinaryPrimitives.ReadUInt32LittleEndian(sha1.AsSpan(16, 4));
+            return new SecurityIdentifier($"S-1-5-80-{s0}-{s1}-{s2}-{s3}-{s4}");
+        }
     }
 
     public CurrentReleaseRecord? ReadCurrentRelease()
@@ -105,6 +283,11 @@ public sealed class InstallTransactionManager
         Action<InstallTransactionState>? onStatePersistedObserver = null,
         string? sourceManifestPath = null)
     {
+        if (IsLiveScmMode)
+        {
+            ValidateLiveScmInstallRoot();
+        }
+
         using IDisposable txLock = AcquireTransactionLock();
         EnsureWorkingDirectories();
 
@@ -588,6 +771,11 @@ public sealed class InstallTransactionManager
     /// </summary>
     public InstallExecutionResult RecoverInterruptedTransaction()
     {
+        if (IsLiveScmMode)
+        {
+            ValidateLiveScmInstallRoot();
+        }
+
         using IDisposable txLock = AcquireTransactionLock();
         return RecoverInterruptedTransactionLocked();
     }
@@ -700,6 +888,11 @@ public sealed class InstallTransactionManager
     /// </summary>
     public LifecycleActionResult DisableSensorHost()
     {
+        if (IsLiveScmMode)
+        {
+            ValidateLiveScmInstallRoot();
+        }
+
         using IDisposable txLock = AcquireTransactionLock();
         bool pawnIoPresent = _pawnIoChecker.IsPawnIoPresent();
         _serviceAdapter.DisableService(ScmServiceRegistrationHelper.DefaultServiceName);
@@ -719,6 +912,11 @@ public sealed class InstallTransactionManager
     /// </summary>
     public LifecycleActionResult ReenableSensorHost()
     {
+        if (IsLiveScmMode)
+        {
+            ValidateLiveScmInstallRoot();
+        }
+
         using IDisposable txLock = AcquireTransactionLock();
         CurrentReleaseRecord? current = ReadCurrentRelease();
         if (current is null || !Directory.Exists(current.VersionDirectory))
@@ -732,6 +930,12 @@ public sealed class InstallTransactionManager
         }
 
         VerifyDirectoryMatchesManifest(current.VersionDirectory, current.Files);
+        if (IsLiveScmMode)
+        {
+            ApplyProtectedInstallRootAcl(InstallRoot);
+            Directory.CreateDirectory(LogsRoot);
+            ApplyProtectedServiceLogsAcl(LogsRoot);
+        }
         bool effectiveEnableEtwFps = _enableEtwFps ?? current.EnableEtwFps;
         ServiceAccountMode effectiveAccountMode = _serviceAccountMode ?? current.AccountMode;
 
@@ -766,6 +970,11 @@ public sealed class InstallTransactionManager
     /// </summary>
     public LifecycleActionResult UninstallSensorHost()
     {
+        if (IsLiveScmMode)
+        {
+            ValidateLiveScmInstallRoot();
+        }
+
         bool pawnIoPresent;
         IDisposable? txLock = AcquireTransactionLock();
         try
@@ -1128,30 +1337,13 @@ public sealed class InstallTransactionManager
         }
     }
 
-    private static void VerifyDirectoryMatchesManifest(string directory, IReadOnlyList<ManifestFileEntry> files)
+    internal static void VerifyDirectoryMatchesManifest(string directory, IReadOnlyList<ManifestFileEntry> files)
     {
-        foreach (ManifestFileEntry entry in files)
+        List<(ManifestFileEntry Entry, string FullSourcePath, FileStream LockedStream)> lockedFiles =
+            SignedManifestCrypto.OpenAndVerifyLockedInventory(directory, files);
+        foreach ((_, _, FileStream s) in lockedFiles)
         {
-            string fullPath = Path.Combine(directory, entry.RelativePath);
-            if (!File.Exists(fullPath))
-            {
-                throw new SecurityRejectionException("INSTALLED_FILE_MISSING", $"Expected file missing: '{fullPath}'.");
-            }
-
-            FileInfo fi = new(fullPath);
-            byte[] expectedHash = Convert.FromHexString(entry.Sha256Hex);
-            byte[] actualHash;
-            using (FileStream fs = new(fullPath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            {
-                actualHash = SHA256.HashData(fs);
-            }
-
-            if (fi.Length != entry.SizeBytes || !CryptographicOperations.FixedTimeEquals(actualHash, expectedHash))
-            {
-                throw new SecurityRejectionException(
-                    "INSTALLED_FILE_INTEGRITY_MISMATCH",
-                    $"Integrity check failed for '{fullPath}'.");
-            }
+            s.Dispose();
         }
     }
 

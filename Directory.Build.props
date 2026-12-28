@@ -11,7 +11,7 @@
     <Product>NeonCat SensorHost</Product>
     <Authors>NeonCat Contributors</Authors>
     <Copyright>Copyright (c) 2026 NeonCat Project</Copyright>
-    <Version>0.6.0</Version>
+    <Version>0.6.1</Version>
     <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
     <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
   </PropertyGroup>

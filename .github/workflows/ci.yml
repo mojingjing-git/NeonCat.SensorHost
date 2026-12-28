@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-and-verify:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout NeonCat.SensorHost
+        uses: actions/checkout@v4
+        with:
+          path: NeonCat.SensorHost
+
+      - name: Checkout NeonCat.OpenSpec
+        uses: actions/checkout@v4
+        with:
+          repository: mojingjing-git/NeonCat.OpenSpec
+          path: NeonCat.OpenSpec
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: NeonCat.SensorHost/global.json
+
+      - name: Pack NeonCat.OpenSpec to local feed
+        shell: pwsh
+        run: dotnet pack NeonCat.OpenSpec/NeonCat.OpenSpec.slnx -c Release -o .local-feed
+
+      - name: Restore NeonCat.SensorHost (locked mode)
+        shell: pwsh
+        run: dotnet restore NeonCat.SensorHost/NeonCat.SensorHost.sln --locked-mode
+
+      - name: Build NeonCat.SensorHost
+        shell: pwsh
+        run: dotnet build NeonCat.SensorHost/NeonCat.SensorHost.sln -c Release --no-restore
+
+      - name: Test NeonCat.SensorHost
+        shell: pwsh
+        run: dotnet test NeonCat.SensorHost/NeonCat.SensorHost.sln -c Release --no-restore
+
+      - name: Run Installer Self-Test
+        shell: pwsh
+        run: .\NeonCat.SensorHost\src\NeonCat.SensorHost.Installer\bin\Release\net10.0-windows\NeonCat.SensorHost.Installer.exe --self-test
+
+      - name: Verify PowerShell Script Syntax & Compliance Bundle
+        shell: pwsh
+        run: |
+          $script = 'NeonCat.SensorHost\compliance\verify-compliance-bundle.ps1'
+          $tokens = $null; $errors = $null
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($script, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) { throw "Parse errors: $($errors | Out-String)" }
+          $null = [ScriptBlock]::Create((Get-Content -LiteralPath $script -Raw -Encoding UTF8))
+          & $script -RepoRoot NeonCat.SensorHost

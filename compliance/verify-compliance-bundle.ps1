@@ -5,7 +5,7 @@ param(
     [string]$BuildOutputDir = '',
     [string]$OutputSbomPath = '',
     [string]$StagedPackageRoot = '',
-    [string]$ComponentVersion = '0.6.0'
+    [string]$ComponentVersion = '0.6.1'
 )
 
 Set-StrictMode -Version Latest
@@ -130,7 +130,7 @@ $requiredFiles = @(
     'licenses\MIT.txt',
     'licenses\MIT-PresentMon.txt',
     'licenses\Zlib.txt',
-    'licenses\Microsoft-DotNet-Library.txt'
+    'licenses\DotNet-10-THIRD-PARTY-NOTICES.txt'
 )
 foreach ($rel in $requiredFiles) {
     $full = Join-Path $RepoRoot $rel
@@ -141,6 +141,25 @@ foreach ($rel in $requiredFiles) {
         $stagedFull = Join-Path $StagedPackageRoot $rel
         if (-not (Test-Path -LiteralPath $stagedFull)) {
             $failures.Add("Missing required compliance file in staged package: $rel")
+        }
+    }
+}
+
+if (-not [string]::IsNullOrWhiteSpace($StagedPackageRoot)) {
+    $repoLicensesDir = Join-Path $RepoRoot 'licenses'
+    $stagedLicensesDir = Join-Path $StagedPackageRoot 'licenses'
+    if (Test-Path -LiteralPath $repoLicensesDir) {
+        foreach ($repoLic in (Get-ChildItem -LiteralPath $repoLicensesDir -File)) {
+            $stagedLicPath = Join-Path $stagedLicensesDir $repoLic.Name
+            if (-not (Test-Path -LiteralPath $stagedLicPath)) {
+                $failures.Add("Missing license file in staged package: licenses\$($repoLic.Name)")
+                continue
+            }
+            $repoSha = Get-FileSha256Lower -Path $repoLic.FullName
+            $stagedSha = Get-FileSha256Lower -Path $stagedLicPath
+            if ($repoSha -ne $stagedSha) {
+                $failures.Add("Staged license SHA-256 mismatch for licenses\$($repoLic.Name): repo=$repoSha, staged=$stagedSha")
+            }
         }
     }
 }
@@ -181,9 +200,9 @@ $licenseChecks = @(
         Patterns = @('Jean-loup Gailly', 'Mark Adler', 'zlib')
     },
     @{
-        RelPath = 'licenses\Microsoft-DotNet-Library.txt'
-        MinBytes = 2000
-        Patterns = @('MICROSOFT \.NET LIBRARY', 'Distributable Code')
+        RelPath = 'licenses\DotNet-10-THIRD-PARTY-NOTICES.txt'
+        MinBytes = 50000
+        Patterns = @('brotli', 'msquic', 'zlib-ng')
     },
     @{
         RelPath = 'licenses\BSD-3-Clause.txt'
@@ -312,8 +331,31 @@ foreach ($dep in ($ledger.nugetDependencies | Where-Object { $_.activeOnWinX64Ne
 if ($noticesContent -notmatch 'PresentMon' -or $noticesContent -notmatch '1\.9\.2') {
     $failures.Add('THIRD-PARTY-NOTICES.md missing PresentMon 1.9.2 MIT attribution.')
 }
-if ($noticesContent -notmatch [regex]::Escape('Microsoft.DiaSymReader.Native.amd64.dll')) {
-    $failures.Add('THIRD-PARTY-NOTICES.md missing Microsoft.DiaSymReader.Native.amd64.dll attribution.')
+if ($noticesContent -notmatch [regex]::Escape('licenses/DotNet-10-THIRD-PARTY-NOTICES.txt') -or
+    $noticesContent -notmatch 'Brotli' -or
+    $noticesContent -notmatch 'msquic\.dll' -or
+    $noticesContent -notmatch 'zlib-ng') {
+    $failures.Add('THIRD-PARTY-NOTICES.md missing DotNet-10-THIRD-PARTY-NOTICES.txt / Brotli / msquic.dll / zlib-ng attribution.')
+}
+
+# 3a-2. Reject Microsoft.DiaSymReader.Native.amd64.dll on disk and in .deps.json
+$diaScanRoots = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+$null = $diaScanRoots.Add($BuildOutputDir)
+if (-not [string]::IsNullOrWhiteSpace($StagedPackageRoot)) {
+    $null = $diaScanRoots.Add((Resolve-Path $StagedPackageRoot).Path)
+}
+foreach ($diaRoot in $diaScanRoots) {
+    $diaDiskHits = Get-ChildItem -Path $diaRoot -Filter 'Microsoft.DiaSymReader.Native.amd64.dll' -Recurse -File -ErrorAction SilentlyContinue
+    foreach ($hit in $diaDiskHits) {
+        $failures.Add("Forbidden stripped binary Microsoft.DiaSymReader.Native.amd64.dll found on disk: $($hit.FullName)")
+    }
+    $depsFiles = Get-ChildItem -Path $diaRoot -Filter '*.deps.json' -Recurse -File -ErrorAction SilentlyContinue
+    foreach ($df in $depsFiles) {
+        $dfText = Get-Content -LiteralPath $df.FullName -Raw -Encoding UTF8
+        if ($dfText -match [regex]::Escape('Microsoft.DiaSymReader.Native.amd64.dll')) {
+            $failures.Add("Forbidden stripped binary Microsoft.DiaSymReader.Native.amd64.dll referenced in $($df.FullName)")
+        }
+    }
 }
 
 # 3b. Verify Mono.Posix.NETStandard native helper DLLs (libMonoPosixHelper.dll / MonoPosixHelper.dll)

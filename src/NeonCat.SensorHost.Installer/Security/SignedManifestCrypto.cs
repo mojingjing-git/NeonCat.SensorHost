@@ -16,8 +16,40 @@ public static class EmbeddedReleaseTrustAnchor
     public const string DefaultPublicKeySpkiBase64 =
         "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEAdJqfnC5OkeTSCJxq1lxYULsxl52LWTrtABrm/qMchNj+l4865JnOdCR7KzTWb1zvIKJS0t7gbkNgKAxYtvo1Q==";
 
+    private static readonly IReadOnlyDictionary<string, string> TrustedKeysSpkiBase64 =
+        new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            [DefaultKeyId] = DefaultPublicKeySpkiBase64,
+        };
+
     public static byte[] GetDefaultPublicKeySpki() =>
         Convert.FromBase64String(DefaultPublicKeySpkiBase64);
+
+    public static bool TryGetPublicKeySpki(string? keyId, out byte[]? spkiBytes)
+    {
+        if (!string.IsNullOrWhiteSpace(keyId) &&
+            TrustedKeysSpkiBase64.TryGetValue(keyId.Trim(), out string? base64))
+        {
+            spkiBytes = Convert.FromBase64String(base64);
+            return true;
+        }
+
+        spkiBytes = null;
+        return false;
+    }
+
+    public static bool IsEmbeddedTrustAnchor(ReadOnlySpan<byte> spki)
+    {
+        foreach (string base64 in TrustedKeysSpkiBase64.Values)
+        {
+            if (spki.SequenceEqual(Convert.FromBase64String(base64)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 }
 
 public static class SignedManifestCrypto
@@ -52,6 +84,29 @@ public static class SignedManifestCrypto
 
     public static (bool Valid, DeploymentManifest? Manifest, string? ErrorCode) VerifyEnvelope(
         SignedManifestEnvelope? envelope,
+        IReadOnlyDictionary<string, byte[]> trustAnchors)
+    {
+        ArgumentNullException.ThrowIfNull(trustAnchors);
+
+        if (envelope is null ||
+            string.IsNullOrWhiteSpace(envelope.Algorithm) ||
+            string.IsNullOrWhiteSpace(envelope.KeyId) ||
+            string.IsNullOrWhiteSpace(envelope.PayloadBase64) ||
+            string.IsNullOrWhiteSpace(envelope.SignatureBase64))
+        {
+            return (false, null, "INVALID_ENVELOPE_FIELDS");
+        }
+
+        if (!trustAnchors.TryGetValue(envelope.KeyId.Trim(), out byte[]? matchedSpki))
+        {
+            return (false, null, "UNTRUSTED_KEY_ID");
+        }
+
+        return VerifyEnvelopeCore(envelope, matchedSpki);
+    }
+
+    public static (bool Valid, DeploymentManifest? Manifest, string? ErrorCode) VerifyEnvelope(
+        SignedManifestEnvelope? envelope,
         ReadOnlySpan<byte> pinnedPublicKeySpki)
     {
         if (envelope is null ||
@@ -63,6 +118,24 @@ public static class SignedManifestCrypto
             return (false, null, "INVALID_ENVELOPE_FIELDS");
         }
 
+        ReadOnlySpan<byte> effectiveSpki = pinnedPublicKeySpki;
+        if (EmbeddedReleaseTrustAnchor.IsEmbeddedTrustAnchor(pinnedPublicKeySpki))
+        {
+            if (!EmbeddedReleaseTrustAnchor.TryGetPublicKeySpki(envelope.KeyId, out byte[]? resolvedSpki) || resolvedSpki is null)
+            {
+                return (false, null, "UNTRUSTED_KEY_ID");
+            }
+
+            effectiveSpki = resolvedSpki;
+        }
+
+        return VerifyEnvelopeCore(envelope, effectiveSpki);
+    }
+
+    private static (bool Valid, DeploymentManifest? Manifest, string? ErrorCode) VerifyEnvelopeCore(
+        SignedManifestEnvelope envelope,
+        ReadOnlySpan<byte> pinnedPublicKeySpki)
+    {
         if (!string.Equals(envelope.Algorithm, "ECDSA-P256-SHA256", StringComparison.Ordinal))
         {
             return (false, null, "UNSUPPORTED_SIGNATURE_ALGORITHM");
@@ -228,6 +301,12 @@ public static class SignedManifestCrypto
     internal static List<(ManifestFileEntry Entry, string FullSourcePath, FileStream LockedStream)> OpenAndVerifyLockedSourceInventory(
         string sourceDirectory,
         DeploymentManifest manifest,
+        string? manifestFilePath = null) =>
+        OpenAndVerifyLockedInventory(sourceDirectory, manifest.Files, manifestFilePath);
+
+    internal static List<(ManifestFileEntry Entry, string FullSourcePath, FileStream LockedStream)> OpenAndVerifyLockedInventory(
+        string sourceDirectory,
+        IReadOnlyList<ManifestFileEntry> files,
         string? manifestFilePath = null)
     {
         string fullSourceDir = Path.GetFullPath(sourceDirectory);
@@ -250,7 +329,7 @@ public static class SignedManifestCrypto
         // 1. Traverse directory tree checking every directory BEFORE descending to reject reparse points
         //    and detect any extra unsigned files present alongside signed payload files.
         HashSet<string> expectedRelPaths = new(StringComparer.OrdinalIgnoreCase);
-        foreach (ManifestFileEntry entry in manifest.Files)
+        foreach (ManifestFileEntry entry in files)
         {
             string normalizedRel = entry.RelativePath.Replace('/', '\\');
             if (!expectedRelPaths.Add(normalizedRel))
@@ -273,10 +352,10 @@ public static class SignedManifestCrypto
         }
 
         // 2. Open every declared manifest entry with FILE_SHARE_READ lock and verify exact size + SHA-256.
-        List<(ManifestFileEntry Entry, string FullSourcePath, FileStream LockedStream)> lockedFiles = new(manifest.Files.Count);
+        List<(ManifestFileEntry Entry, string FullSourcePath, FileStream LockedStream)> lockedFiles = new(files.Count);
         try
         {
-            foreach (ManifestFileEntry entry in manifest.Files)
+            foreach (ManifestFileEntry entry in files)
             {
                 string validatedPath = HandleLockedFileAccess.ValidateAndCheckAncestorDirectories(fullSourceDir, entry.RelativePath);
                 SafeFileHandle lockedHandle = HandleLockedFileAccess.OpenLockedSourceFile(validatedPath, fullSourceDir);
@@ -394,14 +473,32 @@ public static class SignedManifestCrypto
         return (true, manifest, null, null);
     }
 
-    public static ECDsa LoadSigningKeyFromPemFile(string keyPemPath)
+    public static ECDsa LoadSigningKeyFromPemFile(string keyPemPath) =>
+        LoadSigningKeyFromPemFile(keyPemPath, passphraseOverride: null);
+
+    internal static ECDsa LoadSigningKeyFromPemFile(string keyPemPath, string? passphraseOverride)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(keyPemPath);
         string pem = File.ReadAllText(keyPemPath);
         ECDsa ecdsa = ECDsa.Create();
         try
         {
-            ecdsa.ImportFromPem(pem);
+            if (pem.Contains("-----BEGIN ENCRYPTED PRIVATE KEY-----", StringComparison.Ordinal))
+            {
+                string? passphrase = passphraseOverride ?? Environment.GetEnvironmentVariable("NEONCAT_SIGNING_KEY_PASSPHRASE");
+                if (string.IsNullOrEmpty(passphrase))
+                {
+                    throw new CryptographicException(
+                        $"Signing key '{keyPemPath}' is encrypted; set NEONCAT_SIGNING_KEY_PASSPHRASE environment variable.");
+                }
+
+                ecdsa.ImportFromEncryptedPem(pem, passphrase);
+            }
+            else
+            {
+                ecdsa.ImportFromPem(pem);
+            }
+
             if (ecdsa.KeySize != 256)
             {
                 throw new CryptographicException($"Expected ECDSA P-256 (256-bit) key, got {ecdsa.KeySize}-bit key.");

@@ -11,11 +11,18 @@
 
   <ItemGroup>
     <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
-    <PackageReference Include="NeonCat.Contracts" Version="[0.6.3]" />
-    <PackageReference Include="NeonCat.Protocol" Version="[0.6.3]" />
+    <PackageReference Include="NeonCat.Contracts" Version="[0.6.4]" />
+    <PackageReference Include="NeonCat.Protocol" Version="[0.6.4]" />
   </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="NeonCat.SensorHost.Tests" />
   </ItemGroup>
+
+  <Target Name="ExcludeUnusedDiaSymReaderFromRuntimePack" AfterTargets="ResolveRuntimePackAssets">
+    <ItemGroup>
+      <RuntimePackAsset Remove="@(RuntimePackAsset)" Condition="'%(Filename)%(Extension)' == 'Microsoft.DiaSymReader.Native.amd64.dll'" />
+      <ReferenceCopyLocalPaths Remove="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)%(Extension)' == 'Microsoft.DiaSymReader.Native.amd64.dll'" />
+    </ItemGroup>
+  </Target>
 </Project>

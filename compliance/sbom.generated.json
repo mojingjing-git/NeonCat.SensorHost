@@ -1,10 +1,10 @@
 {
   "bomFormat": "NeonCat-Compliance-SBOM",
   "specVersion": "1.0.0",
-  "generatedAtUtc": "2026-12-27T23:43:25.2522992+00:00",
+  "generatedAtUtc": "2026-12-28T01:31:18.4986155+00:00",
   "component": {
     "name": "NeonCat.SensorHost",
-    "version": "0.6.0",
+    "version": "0.6.1",
     "license": "MIT",
     "repository": "NeonCat.SensorHost"
   },

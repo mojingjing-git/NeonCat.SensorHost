@@ -8,6 +8,7 @@ using NeonCat.Contracts;
 using NeonCat.Protocol;
 using NeonCat.SensorHost.Hosting;
 using NeonCat.SensorHost.Providers;
+using NeonCat.SensorHost.Security;
 using NeonCat.SensorHost.Server;
 
 namespace NeonCat.SensorHost;
@@ -36,8 +37,9 @@ public static class Program
     private const long MaxCrashLogBytes = 512 * 1024;
     private static readonly Lock CrashLogLock = new();
     private static int _crashHandlersInstalled;
+    private static volatile bool _isServiceMode;
 
-    private static string ResolveHostVersion()
+    internal static string ResolveHostVersion()
     {
         string? infoVersion = typeof(Program).Assembly
             .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
@@ -48,11 +50,12 @@ public static class Program
             return plusIndex > 0 ? infoVersion[..plusIndex] : infoVersion;
         }
 
-        return typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "0.6.0";
+        return typeof(Program).Assembly.GetName().Version?.ToString(3) ?? "0.6.1";
     }
 
     public static async Task<int> Main(string[] args)
     {
+        _isServiceMode = args.Any(a => string.Equals(a, "--service", StringComparison.Ordinal));
         InstallCrashHandlers();
 
         if (args.Length == 0 || args.Any(a => a is "-h" or "--help" or "/?"))
@@ -301,18 +304,19 @@ public static class Program
         string source,
         string detail,
         bool isTerminating,
-        string? logDirectoryOverride = null)
+        string? logDirectoryOverride = null,
+        bool? serviceModeOverride = null)
     {
         try
         {
+            bool effectiveServiceMode = serviceModeOverride ?? _isServiceMode;
+            bool requirePrivilegedOwner = effectiveServiceMode && string.IsNullOrWhiteSpace(logDirectoryOverride);
+
             lock (CrashLogLock)
             {
                 string logDir = !string.IsNullOrWhiteSpace(logDirectoryOverride)
                     ? logDirectoryOverride
-                    : ResolveCrashLogDirectory();
-                Directory.CreateDirectory(logDir);
-                string logPath = Path.Combine(logDir, "crash-sensorhost.log");
-                RotateCrashLogIfNeeded(logPath);
+                    : ResolveCrashLogDirectory(effectiveServiceMode);
 
                 StringBuilder sb = new(1024);
                 sb.AppendLine("============================================================");
@@ -323,8 +327,11 @@ public static class Program
                 sb.AppendLine(detail);
                 sb.AppendLine();
 
-                File.AppendAllText(logPath, sb.ToString(), Encoding.UTF8);
-                return logPath;
+                return CrashLogFileGuard.WriteCrashLogEntry(
+                    logDir,
+                    sb.ToString(),
+                    requirePrivilegedOwner,
+                    MaxCrashLogBytes);
             }
         }
         catch
@@ -333,52 +340,8 @@ public static class Program
         }
     }
 
-    private static void RotateCrashLogIfNeeded(string logPath)
-    {
-        try
-        {
-            FileInfo info = new(logPath);
-            if (!info.Exists || info.Length < MaxCrashLogBytes)
-            {
-                return;
-            }
-
-            string archivePath = logPath + ".1";
-            if (File.Exists(archivePath))
-            {
-                File.Delete(archivePath);
-            }
-            File.Move(logPath, archivePath, overwrite: true);
-        }
-        catch
-        {
-        }
-    }
-
-    private static string ResolveCrashLogDirectory()
-    {
-        string programData = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData);
-        if (!string.IsNullOrWhiteSpace(programData))
-        {
-            string candidate = Path.Combine(programData, "NeonCat", "SensorHost", "Logs");
-            try
-            {
-                Directory.CreateDirectory(candidate);
-                return candidate;
-            }
-            catch
-            {
-            }
-        }
-
-        string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        if (!string.IsNullOrWhiteSpace(localAppData))
-        {
-            return Path.Combine(localAppData, "NeonCat", "SensorHost", "Logs");
-        }
-
-        return Path.Combine(Path.GetTempPath(), "NeonCat.SensorHost.Logs");
-    }
+    internal static string ResolveCrashLogDirectory(bool? serviceModeOverride = null, string? baseDirectoryOverride = null) =>
+        CrashLogFileGuard.ResolveCrashLogDirectory(serviceModeOverride ?? _isServiceMode, baseDirectoryOverride);
 
     private static void PrintUsage()
     {

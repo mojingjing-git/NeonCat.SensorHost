@@ -1,11 +1,7 @@
 zlib License (SPDX: Zlib)
 
-Applies to:
-- zlib 1.2.5 embedded in libMonoPosixHelper.dll / MonoPosixHelper.dll
-  (Mono.Posix.NETStandard 1.0.0)
-  Copyright (C) 1995-2010 Jean-loup Gailly and Mark Adler
-- zlib-ng used by .NET 10.0.15 System.IO.Compression.Native.dll
-  Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler
+Applies to: .NET 10 Runtime (zlib-ng / System.IO.Compression.Native.dll) and bundled zlib compression components.
+Copyright (C) 1995-2024 Jean-loup Gailly and Mark Adler
 
 --------------------------------------------------------------------------------
 
