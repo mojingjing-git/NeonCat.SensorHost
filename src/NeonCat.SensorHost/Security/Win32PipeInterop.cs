@@ -499,4 +499,12 @@ public static unsafe partial class Win32PipeInterop
         nint* propertyArray,
         uint propertyArrayCount,
         out uint sessionCount);
+
+    // user32.dll — Foreground window PID resolution (returns 0 / null in Session 0)
+
+    [LibraryImport("user32.dll")]
+    public static partial nint GetForegroundWindow();
+
+    [LibraryImport("user32.dll", SetLastError = true)]
+    public static partial uint GetWindowThreadProcessId(nint hWnd, out uint lpdwProcessId);
 }

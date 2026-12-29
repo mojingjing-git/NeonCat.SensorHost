@@ -25,6 +25,9 @@ public sealed partial class LhmSensorProvider : ISensorProvider
     public const float HighSpeedPumpHeuristicRpm = 3000.0f;
     public const double MinActiveCpuCoreClockMhz = 400.0;
     public const int ConsecutiveReadFailureRebuildThreshold = 3;
+    public const long StaticCatalogTopologyTtlMs = 5_000;
+
+    private static readonly Lazy<bool> CachedDefaultElevatedOrSystem = new(DefaultCheckElevatedOrSystem);
 
     private static readonly string[] SupportedMetrics =
     [
@@ -75,9 +78,16 @@ public sealed partial class LhmSensorProvider : ISensorProvider
     private string? _lastStickyCaseFanId;
     private long _catalogVersion = 1;
     private long _lastMaxSampleAgeMs;
-    private IReadOnlyList<SensorCatalogEntry> _cachedCatalog = Array.Empty<SensorCatalogEntry>();
+    private RedactedSensorCatalog _cachedCatalog = RedactedSensorCatalog.Empty;
     private long _cachedCatalogVersion = -1;
+    private RedactedSensorCatalog _cachedStaticTopology = RedactedSensorCatalog.Empty;
+    private long _cachedStaticTopologyVersion = -1;
+    private long _cachedStaticTopologyAtMs = long.MinValue;
+    private readonly Dictionary<string, (double? Value, double? MaxValue)> _latestDynamicValues = new(StringComparer.Ordinal);
     private PawnIoDetectionResult _lastPawnIoStatus;
+    private long _driverProbeGeneration;
+    private long _lastAppliedPawnIoGen;
+    private bool _hasAppliedPawnIoGen;
 
     public SensorCapabilityKind CapabilityKind => SensorCapabilityKind.AdvancedHardwareSensors;
     public IReadOnlyList<string> SupportedMetricIds => SupportedMetrics;
@@ -185,8 +195,11 @@ public sealed partial class LhmSensorProvider : ISensorProvider
     {
         _pawnIoDetector = pawnIoDetector ?? new PawnIoDetector();
         _reader = reader ?? new LibreHardwareMonitorReader();
-        _hasElevatedDriverPrivilege = hasElevatedDriverPrivilege ?? DefaultCheckElevatedOrSystem;
-        _lastPawnIoStatus = _pawnIoDetector.Detect();
+        _hasElevatedDriverPrivilege = hasElevatedDriverPrivilege ?? (static () => CachedDefaultElevatedOrSystem.Value);
+        (PawnIoDetectionResult initialResult, long initialGen) = _pawnIoDetector.DetectWithGeneration();
+        _lastPawnIoStatus = initialResult;
+        _lastAppliedPawnIoGen = initialGen;
+        _hasAppliedPawnIoGen = true;
     }
 
     private static bool DefaultCheckElevatedOrSystem()
@@ -208,10 +221,27 @@ public sealed partial class LhmSensorProvider : ISensorProvider
         }
     }
 
-    private PawnIoDetectionResult UpdateDriverStatusLocked(bool forceRefresh = false)
+    private (PawnIoDetectionResult Result, long Generation) ProbeAndCommitDriverStatus(bool forceRefresh = false)
+    {
+        (PawnIoDetectionResult detected, long probeGen) = _pawnIoDetector.DetectWithGeneration(forceRefresh);
+        lock (_sync)
+        {
+            if (!_hasAppliedPawnIoGen || probeGen > _lastAppliedPawnIoGen)
+            {
+                _lastAppliedPawnIoGen = probeGen;
+                _hasAppliedPawnIoGen = true;
+                long capturedGen = Interlocked.Increment(ref _driverProbeGeneration);
+                ApplyDriverStatusLocked(detected);
+                return (detected, capturedGen);
+            }
+
+            return (_lastPawnIoStatus, Volatile.Read(ref _driverProbeGeneration));
+        }
+    }
+
+    private void ApplyDriverStatusLocked(PawnIoDetectionResult detected)
     {
         PawnIoDetectionResult prev = _lastPawnIoStatus;
-        PawnIoDetectionResult detected = _pawnIoDetector.Detect(forceRefresh);
         bool statusChanged =
             prev.DriverInstalled != detected.DriverInstalled ||
             prev.VersionSupported != detected.VersionSupported ||
@@ -227,23 +257,27 @@ public sealed partial class LhmSensorProvider : ISensorProvider
         {
             InvalidateCatalogAndBumpVersionLocked();
         }
-
-        return detected;
     }
 
     public PawnIoDetectionResult RefreshDriverStatus(bool forceRefresh = false)
     {
-        PawnIoDetectionResult detected;
-        lock (_sync)
-        {
-            detected = UpdateDriverStatusLocked(forceRefresh);
-        }
+        (PawnIoDetectionResult detected, long capturedGen) = ProbeAndCommitDriverStatus(forceRefresh);
 
         if (!detected.DriverInstalled)
         {
             lock (_readerSync)
             {
-                _reader.Close();
+                bool shouldClose;
+                lock (_sync)
+                {
+                    shouldClose = capturedGen == Volatile.Read(ref _driverProbeGeneration) &&
+                                  !_lastPawnIoStatus.DriverInstalled;
+                }
+
+                if (shouldClose)
+                {
+                    _reader.Close();
+                }
             }
         }
 
@@ -281,6 +315,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
             bool targetAllowWakeDiscreteGpu = false;
             bool targetStorage = false;
             bool rebuildRelevantChange;
+            bool catalogTopologyChanged;
 
             lock (_sync)
             {
@@ -311,6 +346,13 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 {
                     return false;
                 }
+
+                catalogTopologyChanged = modeChanged ||
+                                         activeSubsystemsChanged ||
+                                         allowWakeChanged ||
+                                         diskModeChanged ||
+                                         excludeUsbChanged ||
+                                         exclusionsChanged;
 
                 _probePolicy = policy;
                 _controllerProbeMode = nextMode;
@@ -365,7 +407,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                         InvalidateCatalogAndBumpVersionLocked();
                     }
                 }
-                else if (excludeUsbChanged || exclusionsChanged)
+                else if (catalogTopologyChanged)
                 {
                     lock (_sync)
                     {
@@ -373,7 +415,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                     }
                 }
             }
-            else if (modeChanged || activeSubsystemsChanged || allowWakeChanged || diskModeChanged || excludeUsbChanged || exclusionsChanged)
+            else if (catalogTopologyChanged)
             {
                 lock (_sync)
                 {
@@ -518,7 +560,23 @@ public sealed partial class LhmSensorProvider : ISensorProvider
 
     public (long CatalogVersion, IReadOnlyList<SensorCatalogEntry> Entries) GetCatalogSnapshot(long monotonicTimestampMs)
     {
+        (long catalogVersion, RedactedSensorCatalog catalog) = GetRedactedCatalogSnapshot(monotonicTimestampMs);
+        return (catalogVersion, catalog.Entries);
+    }
+
+    internal (long CatalogVersion, RedactedSensorCatalog Catalog) GetRedactedCatalogSnapshot(long monotonicTimestampMs)
+    {
         ObjectDisposedException.ThrowIf(_disposed, this);
+
+        lock (_sync)
+        {
+            if (_powerSuspended)
+            {
+                return (_catalogVersion, RedactedSensorCatalog.Empty);
+            }
+        }
+
+        (PawnIoDetectionResult _, long capturedGen) = ProbeAndCommitDriverStatus();
 
         bool closeReaderForMissingDriver = false;
         long unavailableVersion = 0;
@@ -526,18 +584,17 @@ public sealed partial class LhmSensorProvider : ISensorProvider
         {
             if (_powerSuspended)
             {
-                return (_catalogVersion, Array.Empty<SensorCatalogEntry>());
+                return (_catalogVersion, RedactedSensorCatalog.Empty);
             }
 
-            _ = UpdateDriverStatusLocked();
             if (!_lastPawnIoStatus.DriverInstalled)
             {
                 closeReaderForMissingDriver = true;
                 unavailableVersion = _catalogVersion;
             }
-            else if (_cachedCatalogVersion == _catalogVersion && _cachedCatalog.Count > 0)
+            else if (TryGetCachedOrOverlayedCatalogLocked(monotonicTimestampMs, out RedactedSensorCatalog? ready))
             {
-                return (_catalogVersion, _cachedCatalog);
+                return (_catalogVersion, ready!);
             }
         }
 
@@ -545,9 +602,19 @@ public sealed partial class LhmSensorProvider : ISensorProvider
         {
             lock (_readerSync)
             {
-                _reader.Close();
+                bool shouldClose;
+                lock (_sync)
+                {
+                    shouldClose = capturedGen == Volatile.Read(ref _driverProbeGeneration) &&
+                                  !_lastPawnIoStatus.DriverInstalled;
+                }
+
+                if (shouldClose)
+                {
+                    _reader.Close();
+                }
             }
-            return (unavailableVersion, Array.Empty<SensorCatalogEntry>());
+            return (unavailableVersion, RedactedSensorCatalog.Empty);
         }
 
         lock (_readerSync)
@@ -560,18 +627,17 @@ public sealed partial class LhmSensorProvider : ISensorProvider
             {
                 if (_powerSuspended)
                 {
-                    return (_catalogVersion, Array.Empty<SensorCatalogEntry>());
+                    return (_catalogVersion, RedactedSensorCatalog.Empty);
                 }
 
-                _ = UpdateDriverStatusLocked();
                 if (!_lastPawnIoStatus.DriverInstalled)
                 {
                     missingDriver = true;
                     missingDriverVersion = _catalogVersion;
                 }
-                else if (_cachedCatalogVersion == _catalogVersion && _cachedCatalog.Count > 0)
+                else if (TryGetCachedOrOverlayedCatalogLocked(monotonicTimestampMs, out RedactedSensorCatalog? ready))
                 {
-                    return (_catalogVersion, _cachedCatalog);
+                    return (_catalogVersion, ready!);
                 }
                 else
                 {
@@ -582,7 +648,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
             if (missingDriver)
             {
                 _reader.Close();
-                return (missingDriverVersion, Array.Empty<SensorCatalogEntry>());
+                return (missingDriverVersion, RedactedSensorCatalog.Empty);
             }
 
             try
@@ -624,25 +690,44 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 }
             }
 
-            IReadOnlyList<SensorCatalogEntry> redactedEntries = entries.Select(static e => e with
-            {
-                HardwareId = DiagnosticRedactor.Redact(e.HardwareId),
-                ParentHardwareId = e.ParentHardwareId is null ? null : DiagnosticRedactor.Redact(e.ParentHardwareId),
-                HardwareName = DiagnosticRedactor.Redact(e.HardwareName),
-                HardwareType = DiagnosticRedactor.Redact(e.HardwareType),
-                SensorId = DiagnosticRedactor.Redact(e.SensorId),
-                SensorName = DiagnosticRedactor.Redact(e.SensorName),
-                SensorType = DiagnosticRedactor.Redact(e.SensorType),
-                Unit = DiagnosticRedactor.Redact(e.Unit)
-            }).ToArray();
+            RedactedSensorCatalog redactedCatalog = RedactedSensorCatalog.FromRaw(entries);
 
             lock (_sync)
             {
-                _cachedCatalog = redactedEntries;
+                _latestDynamicValues.Clear();
+                _cachedStaticTopology = redactedCatalog;
+                _cachedStaticTopologyVersion = _catalogVersion;
+                _cachedStaticTopologyAtMs = monotonicTimestampMs;
+                _cachedCatalog = redactedCatalog;
                 _cachedCatalogVersion = _catalogVersion;
                 return (_catalogVersion, _cachedCatalog);
             }
         }
+    }
+
+    private bool TryGetCachedOrOverlayedCatalogLocked(long monotonicTimestampMs, out RedactedSensorCatalog? catalog)
+    {
+        bool topologyFresh = _cachedStaticTopologyVersion == _catalogVersion &&
+                             _cachedStaticTopology.Count > 0 &&
+                             _cachedStaticTopologyAtMs != long.MinValue &&
+                             monotonicTimestampMs >= _cachedStaticTopologyAtMs &&
+                             (monotonicTimestampMs - _cachedStaticTopologyAtMs) < StaticCatalogTopologyTtlMs;
+        if (!topologyFresh)
+        {
+            catalog = null;
+            return false;
+        }
+
+        if (_cachedCatalogVersion == _catalogVersion && _cachedCatalog.Count > 0)
+        {
+            catalog = _cachedCatalog;
+            return true;
+        }
+
+        _cachedCatalog = _cachedStaticTopology.WithDynamicValues(_latestDynamicValues);
+        _cachedCatalogVersion = _catalogVersion;
+        catalog = _cachedCatalog;
+        return true;
     }
 
     public void OnSystemPowerSuspend()
@@ -655,6 +740,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 _wasOpenBeforeSuspend = wasOpen;
                 _powerSuspended = true;
                 _voltageResolver.Reset();
+                InvalidateCatalogLocked();
             }
 
             _reader.Close();
@@ -773,9 +859,12 @@ public sealed partial class LhmSensorProvider : ISensorProvider
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
+        (PawnIoDetectionResult _, long capturedGen) = ProbeAndCommitDriverStatus();
+
         lock (_readerSync)
         {
             List<MetricSample>? missingDriverSamples = null;
+            bool closeReaderForMissingDriver = false;
             string? unavailableReason = null;
             bool metricNeedsFanOrCooler = false;
             bool voltageRequested = false;
@@ -789,10 +878,9 @@ public sealed partial class LhmSensorProvider : ISensorProvider
 
             lock (_sync)
             {
-                _ = UpdateDriverStatusLocked();
-
                 if (!_lastPawnIoStatus.DriverInstalled)
                 {
+                    closeReaderForMissingDriver = capturedGen == Volatile.Read(ref _driverProbeGeneration);
                     missingDriverSamples = new List<MetricSample>(requestedMetricIds.Count);
                     foreach (string metricId in requestedMetricIds)
                     {
@@ -855,7 +943,10 @@ public sealed partial class LhmSensorProvider : ISensorProvider
 
             if (missingDriverSamples is not null)
             {
-                _reader.Close();
+                if (closeReaderForMissingDriver)
+                {
+                    _reader.Close();
+                }
                 return new ProviderSampleSnapshot(Array.Empty<DeviceDescriptor>(), missingDriverSamples);
             }
 
@@ -891,7 +982,8 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                         }
                         else
                         {
-                            InvalidateCatalogLocked();
+                            UpdateLatestDynamicValuesLocked(rawReadings);
+                            _cachedCatalogVersion = -1;
                         }
 
                         _consecutiveReadFailures = 0;
@@ -900,10 +992,15 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 else
                 {
                     rawReadings = _reader.UpdateAndReadAll();
+                    RedactedSensorCatalog redacted = RedactedSensorCatalog.FromRaw(ConvertReadingsToCatalog(rawReadings));
                     lock (_sync)
                     {
-                        _cachedCatalog = ConvertReadingsToCatalog(rawReadings);
+                        _cachedCatalog = redacted;
                         _cachedCatalogVersion = _catalogVersion;
+                        _cachedStaticTopology = redacted;
+                        _cachedStaticTopologyVersion = _catalogVersion;
+                        _cachedStaticTopologyAtMs = monotonicTimestampMs;
+                        UpdateLatestDynamicValuesLocked(rawReadings);
                         _consecutiveReadFailures = 0;
                     }
                 }
@@ -1016,15 +1113,38 @@ public sealed partial class LhmSensorProvider : ISensorProvider
         Volatile.Write(ref _lastMaxSampleAgeMs, maxAge);
     }
 
+    private void UpdateLatestDynamicValuesLocked(IReadOnlyList<RawHardwareSensorReading> rawReadings)
+    {
+        for (int i = 0; i < rawReadings.Count; i++)
+        {
+            RawHardwareSensorReading r = rawReadings[i];
+            if (r.SkippedForSleep && string.Equals(r.SensorName, "__gpu_sleep_marker__", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            string rawSensorId = !string.IsNullOrWhiteSpace(r.SensorIdentifier)
+                ? r.SensorIdentifier!
+                : $"{r.HardwareIdentifier}/{r.SensorType.ToString().ToLowerInvariant()}/{r.SensorName}";
+            string redactedSensorId = DiagnosticRedactor.Redact(rawSensorId);
+            double? val = r.SkippedForSleep ? null : LibreHardwareMonitorReader.SanitizeFinite(r.Value);
+            double? maxVal = r.SkippedForSleep ? null : LibreHardwareMonitorReader.SanitizeFinite(r.MaxValue);
+            _latestDynamicValues[redactedSensorId] = (val, maxVal);
+        }
+    }
+
     private void InvalidateCatalogLocked()
     {
         _cachedCatalogVersion = -1;
+        _cachedStaticTopologyVersion = -1;
+        _cachedStaticTopologyAtMs = long.MinValue;
+        _latestDynamicValues.Clear();
     }
 
     private void InvalidateCatalogAndBumpVersionLocked()
     {
         Interlocked.Increment(ref _catalogVersion);
-        _cachedCatalogVersion = -1;
+        InvalidateCatalogLocked();
     }
 
     private static ProviderSampleSnapshot BuildUnavailableSnapshot(
@@ -1058,4 +1178,78 @@ public sealed partial class LhmSensorProvider : ISensorProvider
             _reader.Dispose();
         }
     }
+}
+
+/// <summary>
+/// Typed wrapper guaranteeing that all cached catalog entries have passed through
+/// <see cref="DiagnosticRedactor.Redact"/> before entering provider or pipe caches.
+/// </summary>
+internal sealed class RedactedSensorCatalog
+{
+    public static readonly RedactedSensorCatalog Empty = new(Array.Empty<SensorCatalogEntry>());
+
+    public IReadOnlyList<SensorCatalogEntry> Entries { get; }
+    public int Count => Entries.Count;
+
+    private RedactedSensorCatalog(IReadOnlyList<SensorCatalogEntry> redactedEntries)
+    {
+        Entries = redactedEntries;
+    }
+
+    public static RedactedSensorCatalog FromRaw(IReadOnlyList<SensorCatalogEntry> rawEntries)
+    {
+        if (rawEntries.Count == 0)
+        {
+            return Empty;
+        }
+
+        SensorCatalogEntry[] redacted = new SensorCatalogEntry[rawEntries.Count];
+        for (int i = 0; i < rawEntries.Count; i++)
+        {
+            redacted[i] = RedactEntry(rawEntries[i]);
+        }
+
+        return new RedactedSensorCatalog(redacted);
+    }
+
+    public RedactedSensorCatalog WithDynamicValues(
+        IReadOnlyDictionary<string, (double? Value, double? MaxValue)> dynamicValues)
+    {
+        if (Entries.Count == 0 || dynamicValues.Count == 0)
+        {
+            return this;
+        }
+
+        SensorCatalogEntry[] updated = new SensorCatalogEntry[Entries.Count];
+        bool anyChanged = false;
+        for (int i = 0; i < Entries.Count; i++)
+        {
+            SensorCatalogEntry entry = Entries[i];
+            if (dynamicValues.TryGetValue(entry.SensorId, out (double? Value, double? MaxValue) dyn) &&
+                (entry.Value != dyn.Value || entry.MaxValue != dyn.MaxValue))
+            {
+                updated[i] = entry with { Value = dyn.Value, MaxValue = dyn.MaxValue };
+                anyChanged = true;
+            }
+            else
+            {
+                updated[i] = entry;
+            }
+        }
+
+        return anyChanged ? new RedactedSensorCatalog(updated) : this;
+    }
+
+    internal static SensorCatalogEntry RedactEntry(SensorCatalogEntry e) =>
+        e with
+        {
+            HardwareId = DiagnosticRedactor.Redact(e.HardwareId),
+            ParentHardwareId = e.ParentHardwareId is null ? null : DiagnosticRedactor.Redact(e.ParentHardwareId),
+            HardwareName = DiagnosticRedactor.Redact(e.HardwareName),
+            HardwareType = DiagnosticRedactor.Redact(e.HardwareType),
+            SensorId = DiagnosticRedactor.Redact(e.SensorId),
+            SensorName = DiagnosticRedactor.Redact(e.SensorName),
+            SensorType = DiagnosticRedactor.Redact(e.SensorType),
+            Unit = DiagnosticRedactor.Redact(e.Unit)
+        };
 }

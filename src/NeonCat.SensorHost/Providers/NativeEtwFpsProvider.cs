@@ -76,6 +76,23 @@ public sealed class EtwFpsFrameAggregator
     }
 
     /// <summary>
+    /// Resets LastPresentTicks and invalidates all per-PID 2-second frame-delta windows after ETW event loss
+    /// so delayed-discovery dropped gaps never poison average or P99 frame times.
+    /// </summary>
+    public void InvalidateWindowsOnEventsLost()
+    {
+        foreach (PidBucket bucket in _buckets.Values)
+        {
+            bucket.Frames.Clear();
+            bucket.HasLastPresentTicks = false;
+            bucket.LastPresentTicks = 0;
+        }
+
+        _focusPid = 0;
+        _focusLockedAtMs = 0;
+    }
+
+    /// <summary>
     /// Records an already-measured inter-present frame interval (in milliseconds) for a process.
     /// </summary>
     public void RecordFrameTime(uint processId, double frameTimeMs, long monotonicTimestampMs)
@@ -114,14 +131,21 @@ public sealed class EtwFpsFrameAggregator
         PidBucket bucket = GetOrCreateBucket(processId, monotonicTimestampMs);
         if (bucket.HasLastPresentTicks)
         {
-            long deltaTicks = presentQpcTicks - bucket.LastPresentTicks;
-            if (deltaTicks > 0)
+            if (presentQpcTicks <= bucket.LastPresentTicks)
             {
-                double frameTimeMs = deltaTicks * 1000.0 / qpcFrequency;
-                if (frameTimeMs > 0.05 && frameTimeMs <= 10_000.0)
+                bucket.LastEventMonotonicMs = monotonicTimestampMs;
+                if (_lastFullPruneMs == long.MinValue || monotonicTimestampMs - _lastFullPruneMs >= PruneThrottleIntervalMs)
                 {
-                    EnqueueFrame(bucket, frameTimeMs, monotonicTimestampMs);
+                    PruneStaleBuckets(monotonicTimestampMs);
                 }
+                return;
+            }
+
+            long deltaTicks = presentQpcTicks - bucket.LastPresentTicks;
+            double frameTimeMs = deltaTicks * 1000.0 / qpcFrequency;
+            if (frameTimeMs > 0.05 && frameTimeMs <= 10_000.0)
+            {
+                EnqueueFrame(bucket, frameTimeMs, monotonicTimestampMs);
             }
         }
 
@@ -469,6 +493,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
     private const uint EventTraceRealTimeMode = 0x00000100;
     private const uint ProcessTraceModeRealTime = 0x00000100;
+    internal const uint ProcessTraceModeRawTimestamp = 0x00001000u;
     private const uint ProcessTraceModeEventRecord = 0x10000000;
     private const uint EventControlCodeEnableProvider = 1;
     private const byte TraceLevelInformation = 4;
@@ -491,6 +516,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
     private readonly EtwFpsFrameAggregator _aggregator;
     private readonly INativeFpsTraceApi _traceApi;
     private readonly Func<ulong, string, bool>? _stopSessionByHandle;
+    private readonly Func<ulong, string, (bool Ok, uint EventsLost)>? _queryEventsLost;
     private readonly int _stopJoinTimeoutMs;
     private readonly long _qpcFrequency;
     private readonly object _sync = new();
@@ -505,6 +531,8 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
     private volatile bool _systemSuspended;
     private volatile bool _captureActive;
     private int _activationCount;
+    private long _totalEventsLost;
+    private long _eventsLostWindowInvalidations;
     private string? _lastStartError;
     private int _disposed;
 
@@ -512,6 +540,8 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
     public SensorCapabilityKind CapabilityKind => SensorCapabilityKind.GameFpsEtw;
     public IReadOnlyList<string> SupportedMetricIds => SupportedMetrics;
     public int ActivationCount => Volatile.Read(ref _activationCount);
+    internal long TotalEventsLost => Interlocked.Read(ref _totalEventsLost);
+    internal long EventsLostWindowInvalidations => Interlocked.Read(ref _eventsLostWindowInvalidations);
 
     public bool EtwFpsAuthorized
     {
@@ -603,7 +633,8 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         long? qpcFrequencyOverride,
         INativeFpsTraceApi? traceApi,
         int stopJoinTimeoutMs = 2000,
-        Func<ulong, string, bool>? stopSessionByHandle = null)
+        Func<ulong, string, bool>? stopSessionByHandle = null,
+        Func<ulong, string, (bool Ok, uint EventsLost)>? queryEventsLost = null)
     {
         int pid = hostProcessId ?? Environment.ProcessId;
         EtwSessionName = $"{SessionNamePrefix}{pid}";
@@ -615,6 +646,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         _qpcFrequency = qpcFrequencyOverride ?? Stopwatch.Frequency;
         _traceApi = traceApi ?? Win32NativeFpsTraceApi.Instance;
         _stopSessionByHandle = stopSessionByHandle;
+        _queryEventsLost = queryEventsLost;
         _stopJoinTimeoutMs = Math.Clamp(stopJoinTimeoutMs, 10, 10_000);
         _aggregator = new EtwFpsFrameAggregator(
             windowMs: EtwFpsFrameAggregator.DefaultWindowMs,
@@ -758,7 +790,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
                     {
                         EtwEventTraceLogfileW logfile = default;
                         logfile.LoggerName = loggerNamePtr;
-                        logfile.ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord;
+                        logfile.ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord | ProcessTraceModeRawTimestamp;
                         logfile.BufferCallback = (nint)(delegate* unmanaged[Stdcall]<EtwEventTraceLogfileW*, uint>)&OnNativeBufferCallback;
                         logfile.EventRecordCallback = (nint)(delegate* unmanaged[Stdcall]<EtwEventRecord*, void>)&OnNativeEventRecord;
                         logfile.Context = GCHandle.ToIntPtr(ctxHandle);
@@ -773,6 +805,10 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
                         sessionCtx.ConsumerHandle = consumerHandle;
                         _activeSession = sessionCtx;
+                        lock (_aggregationSync)
+                        {
+                            EstablishEventsLostBaselineLocked(sessionCtx);
+                        }
                         _lastStartError = null;
                         _captureActive = true;
 
@@ -925,6 +961,8 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
             {
                 return BuildUnavailableSnapshot(requestedMetricIds, monotonicTimestampMs, MetricAvailability.Unavailable, "SYSTEM_POWER_SUSPENDED");
             }
+
+            CheckEventsLostLocked(_activeSession);
 
             AggregatedFpsMetrics? metrics = _aggregator.TryComputeMetrics(monotonicTimestampMs);
             if (metrics is null)
@@ -1266,6 +1304,105 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         }
     }
 
+    private (bool Ok, uint EventsLost) QuerySessionEventsLost(FpsTraceSessionContext session)
+    {
+        if (Volatile.Read(ref session.StopRequested) != 0 ||
+            Volatile.Read(ref session.ControllerStopped) != 0 ||
+            !ReferenceEquals(_activeSession, session))
+        {
+            return (false, 0u);
+        }
+
+        if (_queryEventsLost is not null)
+        {
+            return _queryEventsLost(session.SessionHandle, session.SessionName);
+        }
+
+        if (!ReferenceEquals(_traceApi, Win32NativeFpsTraceApi.Instance) || session.SessionHandle == 0)
+        {
+            return (false, 0u);
+        }
+
+        int propsSize = sizeof(Win32PipeInterop.EventTraceProperties);
+        int nameBytes = (session.SessionName.Length + 2) * 2;
+        int totalSize = propsSize + nameBytes;
+        nint buf = Marshal.AllocHGlobal(totalSize);
+        try
+        {
+            new Span<byte>((void*)buf, totalSize).Clear();
+            Win32PipeInterop.EventTraceProperties props = new()
+            {
+                Wnode = new Win32PipeInterop.WnodeHeader
+                {
+                    BufferSize = (uint)totalSize,
+                    Flags = Win32PipeInterop.WnodeFlagTracedGuid
+                },
+                LoggerNameOffset = (uint)propsSize
+            };
+            Marshal.StructureToPtr(props, buf, fDeleteOld: false);
+            uint err = Win32PipeInterop.ControlTrace(session.SessionHandle, null, buf, Win32PipeInterop.EventTraceControlQuery);
+            if (err != Win32PipeInterop.ErrorSuccess)
+            {
+                return (false, 0u);
+            }
+
+            Win32PipeInterop.EventTraceProperties resultProps = Marshal.PtrToStructure<Win32PipeInterop.EventTraceProperties>(buf);
+            return (true, resultProps.EventsLost);
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
+
+    private void EstablishEventsLostBaselineLocked(FpsTraceSessionContext session)
+    {
+        if (!ReferenceEquals(_activeSession, session))
+        {
+            return;
+        }
+
+        (bool ok, uint currentLost) = QuerySessionEventsLost(session);
+        session.HasQueriedEventsLostBaseline = ok;
+        session.LastQueriedEventsLost = ok ? currentLost : 0u;
+    }
+
+    private void CheckEventsLostLocked(FpsTraceSessionContext? session)
+    {
+        if (session is null || !ReferenceEquals(_activeSession, session))
+        {
+            return;
+        }
+
+        (bool ok, uint currentLost) = QuerySessionEventsLost(session);
+        if (!ok || !ReferenceEquals(_activeSession, session))
+        {
+            return;
+        }
+
+        long delta;
+        if (!session.HasQueriedEventsLostBaseline)
+        {
+            session.HasQueriedEventsLostBaseline = true;
+            session.LastQueriedEventsLost = currentLost;
+            delta = currentLost;
+        }
+        else
+        {
+            delta = currentLost >= session.LastQueriedEventsLost
+                ? currentLost - session.LastQueriedEventsLost
+                : 0L;
+            session.LastQueriedEventsLost = currentLost;
+        }
+
+        if (delta > 0)
+        {
+            Interlocked.Add(ref _totalEventsLost, delta);
+            Interlocked.Increment(ref _eventsLostWindowInvalidations);
+            _aggregator.InvalidateWindowsOnEventsLost();
+        }
+    }
+
     private void JoinThreadOutsideLock(Thread? thread) =>
         EtwSessionHelpers.JoinThreadOutsideLock(
             thread,
@@ -1330,6 +1467,8 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         public ulong SessionHandle;
         public ulong ConsumerHandle = InvalidProcessTraceHandle;
         public Thread? ProcessingThread;
+        public bool HasQueriedEventsLostBaseline;
+        public uint LastQueriedEventsLost;
     }
 
     private sealed unsafe class Win32NativeFpsTraceApi : INativeFpsTraceApi

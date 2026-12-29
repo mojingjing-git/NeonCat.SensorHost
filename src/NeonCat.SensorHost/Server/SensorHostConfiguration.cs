@@ -23,7 +23,7 @@ public sealed class SensorHostConfiguration
     public int FirstFrameTimeoutMs { get; init; } = 5_000;
     public int SessionIdleTimeoutMs { get; init; } = 30_000;
     public int OutboundWriteTimeoutMs { get; init; } = 5_000;
-    public int MinSampleCacheMs { get; init; } = 200;
+    public int MinSampleCacheMs { get; init; } = 500;
     public long IdleSleepThresholdMs { get; init; } = IdleSleepController.DefaultIdleThresholdMs;
     public int IdleMonitorTickMs { get; init; } = 500;
 }

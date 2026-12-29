@@ -636,6 +636,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
                     hwName,
                     context,
                     hasIntegratedGpu,
+                    presentGpus,
                     monotonicTimestampMs,
                     readings,
                     coveredGpus,
@@ -804,7 +805,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
             if (LhmSensorProvider.IsGpuHardwareType(hardware.HardwareType))
             {
                 GpuHardwareMetadata meta = ResolveGpuMetadata(hardware, hwId);
-                string powerState = QueryGpuPowerState(meta);
+                string powerState = QueryGpuPowerState(meta, presentGpus);
                 bool isDiscrete = LhmSensorProvider.InferIsDiscreteGpu(hardware.HardwareType, hwName);
                 redactValuesForSleepingGpu = GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(
                     context.AllowWakeDiscreteGpu,
@@ -833,6 +834,12 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         {
             presentGpus = Array.Empty<SleepingGpuInfo>();
             return false;
+        }
+
+        if (allowWakeDiscreteGpu && IsOpen && _sessionGpuEnabled)
+        {
+            presentGpus = Array.Empty<SleepingGpuInfo>();
+            return true;
         }
 
         presentGpus = InspectPresentGpusSafe();
@@ -1023,6 +1030,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         string hwName,
         LhmPollContext context,
         bool hasIntegratedGpu,
+        IReadOnlyList<SleepingGpuInfo> presentGpus,
         long monotonicTimestampMs,
         List<RawHardwareSensorReading> readings,
         List<GpuHardwareMetadata> coveredGpus,
@@ -1032,7 +1040,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         GpuHardwareMetadata gpuMeta = ResolveGpuMetadata(hardware, hwId);
         coveredGpus.Add(gpuMeta);
         bool isDiscrete = LhmSensorProvider.InferIsDiscreteGpu(hardware.HardwareType, hwName);
-        string powerState = QueryGpuPowerState(gpuMeta);
+        string powerState = QueryGpuPowerState(gpuMeta, presentGpus);
 
         if (GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(
                 context.AllowWakeDiscreteGpu,
@@ -1075,7 +1083,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
 
         if (context.AllowWakeDiscreteGpu && GpuPowerStateProbe.IsSleepingPowerState(powerState))
         {
-            string refreshedState = QueryGpuPowerState(gpuMeta);
+            string refreshedState = QueryGpuPowerState(gpuMeta, presentGpus: null);
             if (!string.Equals(refreshedState, GpuPowerStateProbe.PowerStateUnknown, StringComparison.OrdinalIgnoreCase))
             {
                 powerState = refreshedState;
@@ -1292,8 +1300,14 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         return false;
     }
 
-    private string QueryGpuPowerState(GpuHardwareMetadata gpuMeta)
+    private string QueryGpuPowerState(GpuHardwareMetadata gpuMeta, IReadOnlyList<SleepingGpuInfo>? presentGpus = null)
     {
+        if (presentGpus is { Count: > 0 } &&
+            TryMatchPowerStateFromPresentGpus(gpuMeta, presentGpus, out string matchedState))
+        {
+            return matchedState;
+        }
+
         if (!string.IsNullOrWhiteSpace(gpuMeta.NormalizedPnpId))
         {
             string direct = _gpuPowerStateProbe.QueryPowerState(gpuMeta.NormalizedPnpId);
@@ -1314,6 +1328,77 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         }
 
         return GpuPowerStateProbe.PowerStateUnknown;
+    }
+
+    private static bool TryMatchPowerStateFromPresentGpus(
+        GpuHardwareMetadata gpuMeta,
+        IReadOnlyList<SleepingGpuInfo> presentGpus,
+        out string powerState)
+    {
+        powerState = GpuPowerStateProbe.PowerStateUnknown;
+
+        if (!string.IsNullOrWhiteSpace(gpuMeta.NormalizedPnpId))
+        {
+            for (int i = 0; i < presentGpus.Count; i++)
+            {
+                SleepingGpuInfo gpu = presentGpus[i];
+                if (string.Equals(gpu.PnpInstanceId, gpuMeta.NormalizedPnpId, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!string.Equals(gpu.PowerState, GpuPowerStateProbe.PowerStateUnknown, StringComparison.OrdinalIgnoreCase))
+                    {
+                        powerState = gpu.PowerState;
+                        return true;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        if (gpuMeta.VendorId != 0)
+        {
+            string? fallbackVendorMatch = null;
+            int vendorMatchCount = 0;
+
+            for (int i = 0; i < presentGpus.Count; i++)
+            {
+                SleepingGpuInfo gpu = presentGpus[i];
+                if (gpu.VendorId != gpuMeta.VendorId)
+                {
+                    continue;
+                }
+
+                if (gpuMeta.DeviceIdHex != 0 && gpu.DeviceIdHex != 0 && gpu.DeviceIdHex != gpuMeta.DeviceIdHex)
+                {
+                    continue;
+                }
+
+                if (gpuMeta.PciBus.HasValue && gpuMeta.PciDevice.HasValue && gpuMeta.PciFunction.HasValue &&
+                    gpu.PciBus == gpuMeta.PciBus && gpu.PciDevice == gpuMeta.PciDevice && gpu.PciFunction == gpuMeta.PciFunction)
+                {
+                    if (!string.Equals(gpu.PowerState, GpuPowerStateProbe.PowerStateUnknown, StringComparison.OrdinalIgnoreCase))
+                    {
+                        powerState = gpu.PowerState;
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                vendorMatchCount++;
+                fallbackVendorMatch = gpu.PowerState;
+            }
+
+            if (vendorMatchCount == 1 &&
+                !string.IsNullOrWhiteSpace(fallbackVendorMatch) &&
+                !string.Equals(fallbackVendorMatch, GpuPowerStateProbe.PowerStateUnknown, StringComparison.OrdinalIgnoreCase))
+            {
+                powerState = fallbackVendorMatch;
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private GpuHardwareMetadata ResolveGpuMetadata(IHardware hardware, string hwId)

@@ -534,11 +534,14 @@ public interface IHostLocalAddressResolver
 
 internal sealed class WindowsHostLocalAddressResolver : IHostLocalAddressResolver
 {
-    private readonly Lock _sync = new();
+    private sealed record LocalAddressMapSnapshot(
+        Dictionary<uint, int[]> V4Map,
+        Dictionary<UInt128, int[]> V6Map,
+        long RefreshedAtMs);
+
+    private readonly Lock _refreshSync = new();
     private readonly Func<long> _monotonicClockMs;
-    private Dictionary<uint, int[]> _v4Map = [];
-    private Dictionary<UInt128, int[]> _v6Map = [];
-    private long _lastRefreshMs = long.MinValue;
+    private LocalAddressMapSnapshot _snapshot = new([], [], long.MinValue);
     private const long RefreshTtlMs = 15_000;
 
     public WindowsHostLocalAddressResolver(Func<long>? monotonicClockMs = null)
@@ -548,6 +551,36 @@ internal sealed class WindowsHostLocalAddressResolver : IHostLocalAddressResolve
     }
 
     public void Refresh()
+    {
+        using (_refreshSync.EnterScope())
+        {
+            RefreshCoreLocked();
+        }
+    }
+
+    private LocalAddressMapSnapshot EnsureFreshSnapshot(long nowMs)
+    {
+        LocalAddressMapSnapshot snap = Volatile.Read(ref _snapshot);
+        if (snap.RefreshedAtMs != long.MinValue && (nowMs - snap.RefreshedAtMs) < RefreshTtlMs)
+        {
+            return snap;
+        }
+
+        using (_refreshSync.EnterScope())
+        {
+            snap = Volatile.Read(ref _snapshot);
+            long recheckNow = _monotonicClockMs();
+            if (snap.RefreshedAtMs != long.MinValue && (recheckNow - snap.RefreshedAtMs) < RefreshTtlMs)
+            {
+                return snap;
+            }
+
+            RefreshCoreLocked();
+            return Volatile.Read(ref _snapshot);
+        }
+    }
+
+    private void RefreshCoreLocked()
     {
         var v4Builder = new Dictionary<uint, List<int>>();
         var v6Builder = new Dictionary<UInt128, List<int>>();
@@ -627,12 +660,7 @@ internal sealed class WindowsHostLocalAddressResolver : IHostLocalAddressResolve
             v6Final[kv.Key] = kv.Value.ToArray();
         }
 
-        using (_sync.EnterScope())
-        {
-            _v4Map = v4Final;
-            _v6Map = v6Final;
-            _lastRefreshMs = _monotonicClockMs();
-        }
+        Volatile.Write(ref _snapshot, new LocalAddressMapSnapshot(v4Final, v6Final, _monotonicClockMs()));
     }
 
     public bool TryResolveInterfaceIndex(ReadOnlySpan<byte> localAddressNetworkOrder, out int ifIndex, out bool isAmbiguous)
@@ -640,27 +668,9 @@ internal sealed class WindowsHostLocalAddressResolver : IHostLocalAddressResolve
         ifIndex = -1;
         isAmbiguous = false;
 
-        long now = _monotonicClockMs();
-        Dictionary<uint, int[]> v4Map;
-        Dictionary<UInt128, int[]> v6Map;
-        bool stale;
-
-        using (_sync.EnterScope())
-        {
-            v4Map = _v4Map;
-            v6Map = _v6Map;
-            stale = _lastRefreshMs == long.MinValue || (now - _lastRefreshMs) >= RefreshTtlMs;
-        }
-
-        if (stale)
-        {
-            Refresh();
-            using (_sync.EnterScope())
-            {
-                v4Map = _v4Map;
-                v6Map = _v6Map;
-            }
-        }
+        LocalAddressMapSnapshot snap = EnsureFreshSnapshot(_monotonicClockMs());
+        Dictionary<uint, int[]> v4Map = snap.V4Map;
+        Dictionary<UInt128, int[]> v6Map = snap.V6Map;
 
         if (localAddressNetworkOrder.Length == 4)
         {

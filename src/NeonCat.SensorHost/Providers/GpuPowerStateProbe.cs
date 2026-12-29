@@ -55,6 +55,8 @@ public interface IGpuPowerStateProbe
 [SupportedOSPlatform("windows")]
 public sealed unsafe partial class CfgMgr32GpuPowerStateProbe : IGpuPowerStateProbe
 {
+    public const long StaticInventoryCacheTtlMs = 20_000;
+
     private const uint CmLocateDevNodeNormal = 0x00000000;
     private const uint CmGetIdListFilterPresent = 0x00000100;
     private const uint CmGetIdListFilterClass = 0x00000200;
@@ -71,6 +73,73 @@ public sealed unsafe partial class CfgMgr32GpuPowerStateProbe : IGpuPowerStatePr
     private static readonly DevPropKey DevPkeyDeviceAddress = new(DevPkeyDeviceFmtid, 30);
     private static readonly DevPropKey DevPkeyDevicePowerData = new(DevPkeyDeviceFmtid, 32);
 
+    internal interface ICfgMgrBackend
+    {
+        IReadOnlyList<string> EnumeratePresentDisplayPnpIds();
+        bool TryLocateDevNode(string pnpInstanceId, out uint devInst);
+        string ReadPowerState(uint devInst);
+        bool TryReadPciBdf(uint devInst, out int? pciBus, out int? pciDevice, out int? pciFunction);
+        string? ReadFriendlyOrDescName(uint devInst);
+    }
+
+    private sealed class Win32CfgMgrBackend : ICfgMgrBackend
+    {
+        public static readonly Win32CfgMgrBackend Instance = new();
+
+        public IReadOnlyList<string> EnumeratePresentDisplayPnpIds() =>
+            CfgMgr32GpuPowerStateProbe.EnumeratePresentDisplayPnpIds();
+
+        public bool TryLocateDevNode(string pnpInstanceId, out uint devInst) =>
+            CM_Locate_DevNodeW(out devInst, pnpInstanceId, CmLocateDevNodeNormal) == CrSuccess;
+
+        public string ReadPowerState(uint devInst) =>
+            ReadPowerStateFromDevInst(devInst);
+
+        public bool TryReadPciBdf(uint devInst, out int? pciBus, out int? pciDevice, out int? pciFunction) =>
+            TryReadPnpPciBdfFromDevInst(devInst, out pciBus, out pciDevice, out pciFunction);
+
+        public string? ReadFriendlyOrDescName(uint devInst) =>
+            ReadStringPropertyFromDevInst(devInst, DevPkeyDeviceFriendlyName)
+            ?? ReadStringPropertyFromDevInst(devInst, DevPkeyDeviceDesc);
+    }
+
+    private sealed record CachedDisplayAdapterStatic(
+        string PnpInstanceId,
+        uint VendorId,
+        uint DeviceIdHex,
+        int? PciBus,
+        int? PciDevice,
+        int? PciFunction,
+        string DeviceName,
+        string Vendor,
+        bool IsDiscrete);
+
+    private readonly ICfgMgrBackend _backend;
+    private readonly Func<long> _monotonicClockMs;
+    private readonly object _inventoryCacheLock = new();
+    private CachedDisplayAdapterStatic[]? _cachedStaticAdapters;
+    private long _cachedInventoryAtMonoMs = long.MinValue;
+
+    public CfgMgr32GpuPowerStateProbe()
+        : this(Win32CfgMgrBackend.Instance, null)
+    {
+    }
+
+    internal CfgMgr32GpuPowerStateProbe(ICfgMgrBackend backend, Func<long>? monotonicClockMs = null)
+    {
+        _backend = backend ?? throw new ArgumentNullException(nameof(backend));
+        _monotonicClockMs = monotonicClockMs ?? (static () => Environment.TickCount64);
+    }
+
+    public void InvalidateStaticInventoryCache()
+    {
+        lock (_inventoryCacheLock)
+        {
+            _cachedStaticAdapters = null;
+            _cachedInventoryAtMonoMs = long.MinValue;
+        }
+    }
+
     public string QueryPowerState(string? rawOrNormalizedPnpInstanceId)
     {
         string? normalized = GpuPowerStateProbe.NormalizePnpInstanceId(rawOrNormalizedPnpInstanceId);
@@ -79,12 +148,12 @@ public sealed unsafe partial class CfgMgr32GpuPowerStateProbe : IGpuPowerStatePr
             return "Unknown";
         }
 
-        if (CM_Locate_DevNodeW(out uint devInst, normalized, CmLocateDevNodeNormal) != CrSuccess)
+        if (!_backend.TryLocateDevNode(normalized, out uint devInst))
         {
             return "Unknown";
         }
 
-        return ReadPowerStateFromDevInst(devInst);
+        return _backend.ReadPowerState(devInst);
     }
 
     public string QueryPowerStateByPciIdentity(
@@ -101,42 +170,60 @@ public sealed unsafe partial class CfgMgr32GpuPowerStateProbe : IGpuPowerStatePr
 
         try
         {
-            IReadOnlyList<string> displayIds = EnumeratePresentDisplayPnpIds();
-            string? fallbackVendorMatch = null;
-            int vendorMatchCount = 0;
-
-            foreach (string pnpId in displayIds)
+            (CachedDisplayAdapterStatic[] adapters, bool fromCache) = GetOrRefreshStaticAdapters();
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                (uint ven, uint dev) = GpuPowerStateProbe.ParsePciVenDev(pnpId);
-                if (ven != vendorId)
+                bool invalidated = false;
+                string? fallbackVendorMatch = null;
+                int vendorMatchCount = 0;
+
+                for (int i = 0; i < adapters.Length; i++)
+                {
+                    CachedDisplayAdapterStatic adapter = adapters[i];
+                    if (adapter.VendorId != vendorId)
+                    {
+                        continue;
+                    }
+
+                    if (deviceIdHex != 0 && adapter.DeviceIdHex != 0 && adapter.DeviceIdHex != deviceIdHex)
+                    {
+                        continue;
+                    }
+
+                    if (!_backend.TryLocateDevNode(adapter.PnpInstanceId, out uint devInst))
+                    {
+                        if (fromCache)
+                        {
+                            InvalidateStaticInventoryCache();
+                            (adapters, fromCache) = RefreshStaticAdapters();
+                            invalidated = true;
+                            break;
+                        }
+
+                        continue;
+                    }
+
+                    if (pciBus.HasValue && pciDevice.HasValue && pciFunction.HasValue &&
+                        adapter.PciBus == pciBus && adapter.PciDevice == pciDevice && adapter.PciFunction == pciFunction)
+                    {
+                        return _backend.ReadPowerState(devInst);
+                    }
+
+                    vendorMatchCount++;
+                    fallbackVendorMatch = _backend.ReadPowerState(devInst);
+                }
+
+                if (invalidated)
                 {
                     continue;
                 }
 
-                if (deviceIdHex != 0 && dev != 0 && dev != deviceIdHex)
+                if (vendorMatchCount == 1 && !string.IsNullOrWhiteSpace(fallbackVendorMatch))
                 {
-                    continue;
+                    return fallbackVendorMatch;
                 }
 
-                if (CM_Locate_DevNodeW(out uint devInst, pnpId, CmLocateDevNodeNormal) != CrSuccess)
-                {
-                    continue;
-                }
-
-                if (pciBus.HasValue && pciDevice.HasValue && pciFunction.HasValue &&
-                    TryReadPnpPciBdfFromDevInst(devInst, out int? bus, out int? device, out int? func) &&
-                    bus == pciBus && device == pciDevice && func == pciFunction)
-                {
-                    return ReadPowerStateFromDevInst(devInst);
-                }
-
-                vendorMatchCount++;
-                fallbackVendorMatch = ReadPowerStateFromDevInst(devInst);
-            }
-
-            if (vendorMatchCount == 1 && !string.IsNullOrWhiteSpace(fallbackVendorMatch))
-            {
-                return fallbackVendorMatch;
+                break;
             }
         }
         catch
@@ -150,62 +237,131 @@ public sealed unsafe partial class CfgMgr32GpuPowerStateProbe : IGpuPowerStatePr
     {
         try
         {
-            IReadOnlyList<string> displayIds = EnumeratePresentDisplayPnpIds();
-            if (displayIds.Count == 0)
+            (CachedDisplayAdapterStatic[] adapters, bool fromCache) = GetOrRefreshStaticAdapters();
+            for (int attempt = 0; attempt < 2; attempt++)
             {
-                return Array.Empty<SleepingGpuInfo>();
+                if (adapters.Length == 0)
+                {
+                    return Array.Empty<SleepingGpuInfo>();
+                }
+
+                bool invalidated = false;
+                List<SleepingGpuInfo> gpus = new(adapters.Length);
+                for (int i = 0; i < adapters.Length; i++)
+                {
+                    CachedDisplayAdapterStatic adapter = adapters[i];
+                    if (!_backend.TryLocateDevNode(adapter.PnpInstanceId, out uint devInst))
+                    {
+                        if (fromCache)
+                        {
+                            InvalidateStaticInventoryCache();
+                            (adapters, fromCache) = RefreshStaticAdapters();
+                            invalidated = true;
+                            break;
+                        }
+
+                        continue;
+                    }
+
+                    string powerState = _backend.ReadPowerState(devInst);
+                    gpus.Add(new SleepingGpuInfo(
+                        PnpInstanceId: adapter.PnpInstanceId,
+                        DeviceName: adapter.DeviceName,
+                        Vendor: adapter.Vendor,
+                        VendorId: adapter.VendorId,
+                        DeviceIdHex: adapter.DeviceIdHex,
+                        PciBus: adapter.PciBus,
+                        PciDevice: adapter.PciDevice,
+                        PciFunction: adapter.PciFunction,
+                        IsDiscrete: adapter.IsDiscrete,
+                        PowerState: powerState));
+                }
+
+                if (!invalidated)
+                {
+                    return gpus;
+                }
             }
 
-            List<SleepingGpuInfo> gpus = new(displayIds.Count);
-            foreach (string rawPnpId in displayIds)
-            {
-                string? normalized = GpuPowerStateProbe.NormalizePnpInstanceId(rawPnpId);
-                if (string.IsNullOrWhiteSpace(normalized) ||
-                    !normalized.StartsWith(@"PCI\", StringComparison.OrdinalIgnoreCase))
-                {
-                    continue;
-                }
-
-                (uint ven, uint dev) = GpuPowerStateProbe.ParsePciVenDev(normalized);
-                if (ven == 0 || ven == MicrosoftBasicDisplayVendorId)
-                {
-                    continue;
-                }
-
-                if (CM_Locate_DevNodeW(out uint devInst, normalized, CmLocateDevNodeNormal) != CrSuccess)
-                {
-                    continue;
-                }
-
-                string powerState = ReadPowerStateFromDevInst(devInst);
-                _ = TryReadPnpPciBdfFromDevInst(devInst, out int? pciBus, out int? pciDevice, out int? pciFunction);
-                string? rawName = ReadStringPropertyFromDevInst(devInst, DevPkeyDeviceFriendlyName)
-                    ?? ReadStringPropertyFromDevInst(devInst, DevPkeyDeviceDesc);
-
-                (string vendor, bool isDiscrete) = GpuPowerStateProbe.InferVendorAndDiscrete(ven, rawName);
-                string deviceName = string.IsNullOrWhiteSpace(rawName)
-                    ? $"{vendor} Display Adapter ({dev:X4})"
-                    : rawName.Trim();
-
-                gpus.Add(new SleepingGpuInfo(
-                    PnpInstanceId: normalized,
-                    DeviceName: deviceName,
-                    Vendor: vendor,
-                    VendorId: ven,
-                    DeviceIdHex: dev,
-                    PciBus: pciBus,
-                    PciDevice: pciDevice,
-                    PciFunction: pciFunction,
-                    IsDiscrete: isDiscrete,
-                    PowerState: powerState));
-            }
-
-            return gpus;
+            return Array.Empty<SleepingGpuInfo>();
         }
         catch
         {
             return Array.Empty<SleepingGpuInfo>();
         }
+    }
+
+    private (CachedDisplayAdapterStatic[] Adapters, bool FromCache) GetOrRefreshStaticAdapters()
+    {
+        long nowMs = _monotonicClockMs();
+        lock (_inventoryCacheLock)
+        {
+            if (_cachedStaticAdapters is not null &&
+                _cachedInventoryAtMonoMs != long.MinValue &&
+                nowMs >= _cachedInventoryAtMonoMs &&
+                (nowMs - _cachedInventoryAtMonoMs) < StaticInventoryCacheTtlMs)
+            {
+                return (_cachedStaticAdapters, true);
+            }
+        }
+
+        return RefreshStaticAdapters();
+    }
+
+    private (CachedDisplayAdapterStatic[] Adapters, bool FromCache) RefreshStaticAdapters()
+    {
+        IReadOnlyList<string> displayIds = _backend.EnumeratePresentDisplayPnpIds();
+        List<CachedDisplayAdapterStatic> built = new(displayIds.Count);
+        foreach (string rawPnpId in displayIds)
+        {
+            string? normalized = GpuPowerStateProbe.NormalizePnpInstanceId(rawPnpId);
+            if (string.IsNullOrWhiteSpace(normalized) ||
+                !normalized.StartsWith(@"PCI\", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+
+            (uint ven, uint dev) = GpuPowerStateProbe.ParsePciVenDev(normalized);
+            if (ven == 0 || ven == MicrosoftBasicDisplayVendorId)
+            {
+                continue;
+            }
+
+            if (!_backend.TryLocateDevNode(normalized, out uint devInst))
+            {
+                continue;
+            }
+
+            _ = _backend.TryReadPciBdf(devInst, out int? pciBus, out int? pciDevice, out int? pciFunction);
+            string? rawName = _backend.ReadFriendlyOrDescName(devInst);
+            (string vendor, bool isDiscrete) = GpuPowerStateProbe.InferVendorAndDiscrete(ven, rawName);
+            string deviceName = string.IsNullOrWhiteSpace(rawName)
+                ? $"{vendor} Display Adapter ({dev:X4})"
+                : rawName.Trim();
+
+            built.Add(new CachedDisplayAdapterStatic(
+                PnpInstanceId: normalized,
+                VendorId: ven,
+                DeviceIdHex: dev,
+                PciBus: pciBus,
+                PciDevice: pciDevice,
+                PciFunction: pciFunction,
+                DeviceName: deviceName,
+                Vendor: vendor,
+                IsDiscrete: isDiscrete));
+        }
+
+        CachedDisplayAdapterStatic[] array = built.Count == 0
+            ? Array.Empty<CachedDisplayAdapterStatic>()
+            : built.ToArray();
+        long committedAt = _monotonicClockMs();
+        lock (_inventoryCacheLock)
+        {
+            _cachedStaticAdapters = array;
+            _cachedInventoryAtMonoMs = committedAt;
+        }
+
+        return (array, false);
     }
 
     public static bool TryReadPnpPciBdf(string? rawOrNormalizedPnpId, out int? pciBus, out int? pciDevice, out int? pciFunction)

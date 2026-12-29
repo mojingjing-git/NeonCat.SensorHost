@@ -285,9 +285,11 @@ public sealed class PawnIoDetector
     private readonly Func<long> _monotonicClockMs;
     private readonly long _cacheTtlMs;
     private readonly object _cacheLock = new();
+    private readonly object _probeLock = new();
     private bool? _cachedWingetAvailable;
     private PawnIoDetectionResult? _cachedResult;
     private long _cachedAtMonoMs = long.MinValue;
+    private long _resultGeneration;
 
     public PawnIoDetector(
         IPawnIoProbeBackend? backend = null,
@@ -365,76 +367,107 @@ public sealed class PawnIoDetector
         return (true, false, StatusCodeOk);
     }
 
-    public PawnIoDetectionResult Detect(bool forceRefresh = false)
+    public PawnIoDetectionResult Detect(bool forceRefresh = false) =>
+        DetectWithGeneration(forceRefresh).Result;
+
+    internal (PawnIoDetectionResult Result, long Generation) DetectWithGeneration(bool forceRefresh = false)
     {
         long nowMs = _monotonicClockMs();
-        bool wingetAvailable;
 
-        lock (_cacheLock)
+        if (!forceRefresh)
         {
-            if (!forceRefresh &&
-                _cachedResult is not null &&
-                _cacheTtlMs > 0 &&
-                _cachedAtMonoMs != long.MinValue &&
-                (nowMs - _cachedAtMonoMs) < _cacheTtlMs)
+            lock (_cacheLock)
             {
-                return _cachedResult;
+                if (_cachedResult is not null &&
+                    _cacheTtlMs > 0 &&
+                    _cachedAtMonoMs != long.MinValue &&
+                    nowMs >= _cachedAtMonoMs &&
+                    (nowMs - _cachedAtMonoMs) < _cacheTtlMs)
+                {
+                    return (_cachedResult, _resultGeneration);
+                }
+            }
+        }
+
+        lock (_probeLock)
+        {
+            bool? cachedWinget;
+            lock (_cacheLock)
+            {
+                long recheckNowMs = _monotonicClockMs();
+                if (!forceRefresh &&
+                    _cachedResult is not null &&
+                    _cacheTtlMs > 0 &&
+                    _cachedAtMonoMs != long.MinValue &&
+                    recheckNowMs >= _cachedAtMonoMs &&
+                    (recheckNowMs - _cachedAtMonoMs) < _cacheTtlMs)
+                {
+                    return (_cachedResult, _resultGeneration);
+                }
+
+                cachedWinget = _cachedWingetAvailable;
             }
 
-            if (_cachedWingetAvailable.HasValue)
+            bool wingetAvailable;
+            if (cachedWinget.HasValue)
             {
-                wingetAvailable = _cachedWingetAvailable.Value;
+                wingetAvailable = cachedWinget.Value;
             }
             else
             {
                 wingetAvailable = _backend.IsWingetAvailable();
-                _cachedWingetAvailable = wingetAvailable;
+                lock (_cacheLock)
+                {
+                    _cachedWingetAvailable ??= wingetAvailable;
+                    wingetAvailable = _cachedWingetAvailable.Value;
+                }
+            }
+
+            PawnIoRegistrySnapshot reg = _backend.ReadServiceRegistry();
+            PawnIoServiceStatus svcStatus = _backend.QueryServiceStatus();
+            (bool lhmInstalled, Version? lhmVersion) = _backend.QueryLhmPawnIoStatus();
+            bool hvciEnabled = _backend.IsHvciEnabled();
+
+            bool driverInstalled = reg.KeyPresent || lhmInstalled ||
+                svcStatus is PawnIoServiceStatus.Running or PawnIoServiceStatus.Stopped or PawnIoServiceStatus.StartPending;
+
+            string? driverVersion = lhmVersion?.ToString()
+                ?? _backend.ReadDriverFileVersion(reg.ImagePath)
+                ?? _backend.ReadUninstallDisplayVersion();
+
+            (bool versionSupported, bool legacyConflict, string statusCode) =
+                EvaluateVersionStatus(driverInstalled, driverVersion);
+
+            PawnIoGuidanceDescriptor guidance = EvaluateGuidance(
+                driverInstalled: driverInstalled,
+                serviceStatus: svcStatus,
+                wingetAvailable: wingetAvailable,
+                hvciEnabled: hvciEnabled,
+                lastWingetExitCode: null,
+                driverVersion: driverVersion);
+
+            var result = new PawnIoDetectionResult(
+                RegistryKeyPresent: reg.KeyPresent,
+                DriverInstalled: driverInstalled,
+                ServiceStatus: svcStatus,
+                DriverVersion: driverVersion,
+                ServiceStartType: reg.StartType,
+                HvciEnabled: hvciEnabled,
+                WingetAvailable: wingetAvailable,
+                Guidance: guidance,
+                VersionSupported: versionSupported,
+                LegacyUpgradeConflict: legacyConflict,
+                StatusCode: statusCode);
+
+            long committedAt = _monotonicClockMs();
+            lock (_cacheLock)
+            {
+                _cachedResult = result;
+                _cachedAtMonoMs = committedAt;
+                long gen = ++_resultGeneration;
+                return (result, gen);
             }
         }
-
-        PawnIoRegistrySnapshot reg = _backend.ReadServiceRegistry();
-        PawnIoServiceStatus svcStatus = _backend.QueryServiceStatus();
-        (bool lhmInstalled, Version? lhmVersion) = _backend.QueryLhmPawnIoStatus();
-        bool hvciEnabled = _backend.IsHvciEnabled();
-
-        bool driverInstalled = reg.KeyPresent || lhmInstalled ||
-            svcStatus is PawnIoServiceStatus.Running or PawnIoServiceStatus.Stopped or PawnIoServiceStatus.StartPending;
-
-        string? driverVersion = lhmVersion?.ToString()
-            ?? _backend.ReadDriverFileVersion(reg.ImagePath)
-            ?? _backend.ReadUninstallDisplayVersion();
-
-        (bool versionSupported, bool legacyConflict, string statusCode) =
-            EvaluateVersionStatus(driverInstalled, driverVersion);
-
-        PawnIoGuidanceDescriptor guidance = EvaluateGuidance(
-            driverInstalled: driverInstalled,
-            serviceStatus: svcStatus,
-            wingetAvailable: wingetAvailable,
-            hvciEnabled: hvciEnabled,
-            lastWingetExitCode: null,
-            driverVersion: driverVersion);
-
-        var result = new PawnIoDetectionResult(
-            RegistryKeyPresent: reg.KeyPresent,
-            DriverInstalled: driverInstalled,
-            ServiceStatus: svcStatus,
-            DriverVersion: driverVersion,
-            ServiceStartType: reg.StartType,
-            HvciEnabled: hvciEnabled,
-            WingetAvailable: wingetAvailable,
-            Guidance: guidance,
-            VersionSupported: versionSupported,
-            LegacyUpgradeConflict: legacyConflict,
-            StatusCode: statusCode);
-
-        lock (_cacheLock)
-        {
-            _cachedResult = result;
-            _cachedAtMonoMs = _monotonicClockMs();
-        }
-
-        return result;
     }
 
     public static PawnIoGuidanceDescriptor EvaluateGuidance(
