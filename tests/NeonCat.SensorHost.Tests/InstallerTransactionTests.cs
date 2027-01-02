@@ -691,6 +691,570 @@ public sealed class InstallerTransactionTests
         }
     }
 
+    [Fact]
+    public void UninstallSensorHost_RejectsMismatchedServiceRegistrationOrArpAndPreservesBothRoots()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.UninstallOwnership.{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            byte[] spki = trusted.ExportSubjectPublicKeyInfo();
+            string rootA = Path.Combine(workspace, "rootA");
+            string rootB = Path.Combine(workspace, "rootB");
+            string serviceConfigPathA = Path.Combine(rootA, "state", "service-config.json");
+            string arpPathA = Path.Combine(rootA, "state", "add-remove-programs.json");
+            InstallTransactionManager mgrA = new(
+                installRoot: rootA,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: new FileBackedServiceAdapter(serviceConfigPathA),
+                uninstallStore: new FileBackedUninstallRegistryStore(arpPathA),
+                pawnIoChecker: new StubPawnIoChecker());
+
+            string srcA = Path.Combine(workspace, "srcA");
+            SignedManifestEnvelope envA = InstallerSelfTestRunner.CreateSignedReleasePayload(srcA, "1.0.0", 100, trusted, "trusted");
+            Assert.True(mgrA.ExecuteSignedInstall(srcA, envA, _ => new HealthCheckOutcome(true, "ok")).Succeeded);
+            string versionDirA = mgrA.ReadCurrentRelease()!.VersionDirectory;
+            Assert.True(Directory.Exists(versionDirA));
+            Assert.True(File.Exists(serviceConfigPathA));
+            Assert.True(File.Exists(arpPathA));
+
+            // B stores independent files while the machine-wide service and ARP registrations belong to A.
+            Directory.CreateDirectory(Path.Combine(rootB, "independent"));
+            string bDataFile = Path.Combine(rootB, "independent", "user-data.bin");
+            File.WriteAllText(bDataFile, "b-independent-data");
+            string bInstallerFile = Path.Combine(rootB, InstallTransactionManager.PersistedInstallerFileName);
+            File.WriteAllText(bInstallerFile, "b-persisted-installer");
+
+            InstallTransactionManager mgrBMismatch = new(
+                installRoot: rootB,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: new FileBackedServiceAdapter(serviceConfigPathA),
+                uninstallStore: new FileBackedUninstallRegistryStore(arpPathA),
+                pawnIoChecker: new StubPawnIoChecker());
+            LifecycleActionResult serviceRejected = mgrBMismatch.UninstallSensorHost();
+            Assert.False(serviceRejected.Succeeded);
+            Assert.Contains("UNINSTALL_IDENTITY_MISMATCH", serviceRejected.Detail, StringComparison.Ordinal);
+            Assert.True(File.Exists(bDataFile));
+            Assert.True(File.Exists(bInstallerFile));
+            Assert.True(File.Exists(serviceConfigPathA));
+            Assert.True(File.Exists(arpPathA));
+            Assert.True(Directory.Exists(versionDirA));
+            Assert.NotNull(mgrA.ReadCurrentRelease());
+
+            // Registry ownership alone conflicting with requested root is also rejected.
+            InstallTransactionManager mgrBArpMismatch = new(
+                installRoot: rootB,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(rootB, "state", "service-config.json")),
+                uninstallStore: new FileBackedUninstallRegistryStore(arpPathA),
+                pawnIoChecker: new StubPawnIoChecker());
+            LifecycleActionResult arpRejected = mgrBArpMismatch.UninstallSensorHost();
+            Assert.False(arpRejected.Succeeded);
+            Assert.Contains("UNINSTALL_IDENTITY_MISMATCH", arpRejected.Detail, StringComparison.Ordinal);
+            Assert.True(File.Exists(bDataFile));
+            Assert.True(File.Exists(bInstallerFile));
+            Assert.True(File.Exists(serviceConfigPathA));
+            Assert.True(File.Exists(arpPathA));
+
+            // Explicitly pointing at B with no ownership evidence never deletes B's independent files.
+            InstallTransactionManager mgrBExplicit = new(
+                installRoot: rootB,
+                pinnedPublicKeySpki: spki,
+                pawnIoChecker: new StubPawnIoChecker());
+            LifecycleActionResult explicitRejected = mgrBExplicit.UninstallSensorHost();
+            Assert.False(explicitRejected.Succeeded);
+            Assert.Contains("UNINSTALL_IDENTITY_UNVERIFIED", explicitRejected.Detail, StringComparison.Ordinal);
+            Assert.True(File.Exists(bDataFile));
+            Assert.True(File.Exists(bInstallerFile));
+            Assert.False(Directory.Exists(Path.Combine(rootB, "state")));
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void UninstallSensorHost_ClearsMatchingCustomRootPartialInstallAndIsIdempotent()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.UninstallPartial.{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            byte[] spki = trusted.ExportSubjectPublicKeyInfo();
+            string customRoot = Path.Combine(workspace, "Custom Install", "NeonCat.SensorHost");
+            string serviceConfigPath = Path.Combine(customRoot, "state", "service-config.json");
+            string arpPath = Path.Combine(customRoot, "state", "add-remove-programs.json");
+            InstallTransactionManager mgr = new(
+                installRoot: customRoot,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: new FileBackedServiceAdapter(serviceConfigPath),
+                uninstallStore: new FileBackedUninstallRegistryStore(arpPath),
+                pawnIoChecker: new StubPawnIoChecker());
+
+            string src = Path.Combine(workspace, "src");
+            SignedManifestEnvelope env = InstallerSelfTestRunner.CreateSignedReleasePayload(src, "1.0.0", 100, trusted, "trusted");
+            Assert.True(mgr.ExecuteSignedInstall(src, env, _ => new HealthCheckOutcome(true, "ok")).Succeeded);
+
+            // Simulate an incomplete install: version directory and current-release are missing, registrations remain,
+            // and a residual installer binary still has matching ownership credentials.
+            string versionDir = mgr.ReadCurrentRelease()!.VersionDirectory;
+            Directory.Delete(versionDir, recursive: true);
+            File.Delete(mgr.CurrentReleasePath);
+            string persistedInstaller = Path.Combine(customRoot, InstallTransactionManager.PersistedInstallerFileName);
+            File.WriteAllText(persistedInstaller, "residual-installer");
+            Assert.True(File.Exists(serviceConfigPath));
+            Assert.NotNull(mgr.ReadAddRemoveProgramsEntry());
+
+            LifecycleActionResult uninstalled = mgr.UninstallSensorHost();
+            Assert.True(uninstalled.Succeeded);
+            Assert.Equal(SensorHostInstallLifecycleState.Uninstalled, uninstalled.ResultingState);
+            Assert.False(File.Exists(persistedInstaller));
+            Assert.False(Directory.Exists(mgr.VersionsRoot));
+            Assert.False(Directory.Exists(mgr.StagingRoot));
+            Assert.False(Directory.Exists(mgr.StateRoot));
+            Assert.Null(mgr.ReadServiceRegistration());
+            Assert.Null(mgr.ReadAddRemoveProgramsEntry());
+
+            // Repeated uninstall on the now-absent root succeeds without error.
+            LifecycleActionResult repeated = mgr.UninstallSensorHost();
+            Assert.True(repeated.Succeeded);
+            Assert.Equal(SensorHostInstallLifecycleState.Uninstalled, repeated.ResultingState);
+
+            // Repeated uninstall on an empty directory also succeeds and removes the empty root.
+            Directory.CreateDirectory(customRoot);
+            LifecycleActionResult emptyDirectory = mgr.UninstallSensorHost();
+            Assert.True(emptyDirectory.Succeeded);
+            Assert.Equal(SensorHostInstallLifecycleState.Uninstalled, emptyDirectory.ResultingState);
+            Assert.False(Directory.Exists(customRoot));
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Gate", "Critical")]
+    [Trait("GateId", "sensorhost.uninstall.ownership_required")]
+    public void UninstallSensorHost_RejectsSameNamedInstallerWithoutOwnershipCredential()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.UninstallResidualInstaller.{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            string root = Path.Combine(workspace, "B");
+            InstallTransactionManager mgr = CreateFileBackedUninstallManager(root);
+            string installerFile = Path.Combine(root, InstallTransactionManager.PersistedInstallerFileName);
+            Directory.CreateDirectory(root);
+            File.WriteAllText(installerFile, "same-named-installer");
+            Dictionary<string, string> before = SnapshotTree(root);
+
+            LifecycleActionResult result = mgr.UninstallSensorHost();
+
+            Assert.False(result.Succeeded);
+            Assert.Contains("UNINSTALL_IDENTITY_UNVERIFIED", result.Detail, StringComparison.Ordinal);
+            Assert.True(File.Exists(installerFile));
+            Assert.Equal("same-named-installer", File.ReadAllText(installerFile));
+            AssertSnapshotEqual(before, root);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData("plain")]
+    [InlineData("logs")]
+    [InlineData("tmp")]
+    [InlineData("backup")]
+    [InlineData("no-record")]
+    [InlineData("empty-record")]
+    [InlineData("different-root")]
+    [InlineData("different-root-minimal")]
+    [InlineData("installer")]
+    public void UninstallSensorHost_RejectsUnownedRootWithoutDeletingOrModifyingFiles(string caseName)
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.UninstallUnowned.{caseName}.{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            string root = Path.Combine(workspace, "B");
+            InstallTransactionManager mgr = CreateFileBackedUninstallManager(root);
+            string fixtureRelative = caseName switch
+            {
+                "logs" => Path.Combine("state", "Logs", "foreign.txt"),
+                "tmp" => "notes.tmp.csv",
+                "backup" => "notes.rollback.bak",
+                "installer" => InstallTransactionManager.PersistedInstallerFileName,
+                "no-record" or "empty-record" or "different-root" or "different-root-minimal" => Path.Combine("versions", "foreign", "notes.csv"),
+                _ => "notes.csv"
+            };
+            string fixturePath = Path.Combine(root, fixtureRelative);
+            Directory.CreateDirectory(Path.GetDirectoryName(fixturePath)!);
+            File.WriteAllText(fixturePath, "independent-" + caseName);
+
+            if (caseName == "empty-record")
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(mgr.TransactionJournalPath)!);
+            File.WriteAllText(mgr.TransactionJournalPath, "{}");
+            }
+            else if (caseName == "different-root")
+            {
+                InstallTransactionRecord foreignJournal = CreateJournalRecord(
+                    transactionId: "foreign-tx",
+                    stagingDirectory: Path.Combine(workspace, "A", "staging", "foreign-tx"),
+                    targetVersionDirectory: Path.Combine(workspace, "A", "versions", "1.0.0-m10"),
+                    state: InstallTransactionState.Staged,
+                    candidateOwned: false,
+                    candidatePromoted: false);
+                Directory.CreateDirectory(Path.GetDirectoryName(mgr.TransactionJournalPath)!);
+            File.WriteAllText(
+                    mgr.TransactionJournalPath,
+                    JsonSerializer.Serialize(foreignJournal, InstallJsonContext.Default.InstallTransactionRecord));
+            }
+            else if (caseName == "different-root-minimal")
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(mgr.TransactionJournalPath)!);
+                string foreignTarget = Path.Combine(workspace, "A", "versions", "1.0.0-m10");
+                File.WriteAllText(
+                    mgr.TransactionJournalPath,
+                    JsonSerializer.Serialize(new { targetVersionDirectory = foreignTarget }));
+            }
+
+            Dictionary<string, string> before = SnapshotTree(root);
+            LifecycleActionResult result = mgr.UninstallSensorHost();
+
+            Assert.False(result.Succeeded);
+            string expectedCode = caseName.StartsWith("different-root", StringComparison.Ordinal) ? "UNINSTALL_IDENTITY_MISMATCH" : "UNINSTALL_IDENTITY_UNVERIFIED";
+            Assert.Contains(expectedCode, result.Detail, StringComparison.Ordinal);
+            Assert.True(File.Exists(fixturePath));
+            Assert.Equal("independent-" + caseName, File.ReadAllText(fixturePath));
+            AssertSnapshotEqual(before, root);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    [Trait("Gate", "Critical")]
+    [Trait("GateId", "sensorhost.uninstall.preserves_foreign_content")]
+    public void UninstallSensorHost_CleansOwnedArtifactsButPreservesForeignContentAndRepeatedCallDeletesNothing()
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.UninstallOwnedForeign.{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            byte[] spki = trusted.ExportSubjectPublicKeyInfo();
+            string root = Path.Combine(workspace, "Custom", "NeonCat.SensorHost");
+            string serviceConfigPath = Path.Combine(root, "state", "service-config.json");
+            string arpPath = Path.Combine(root, "state", "add-remove-programs.json");
+            InstallTransactionManager mgr = new(
+                installRoot: root,
+                pinnedPublicKeySpki: spki,
+                serviceAdapter: new FileBackedServiceAdapter(serviceConfigPath),
+                uninstallStore: new FileBackedUninstallRegistryStore(arpPath),
+                pawnIoChecker: new StubPawnIoChecker());
+
+            string src = Path.Combine(workspace, "src");
+            SignedManifestEnvelope env = InstallerSelfTestRunner.CreateSignedReleasePayload(src, "1.0.0", 100, trusted, "trusted");
+            Assert.True(mgr.ExecuteSignedInstall(src, env, _ => new HealthCheckOutcome(true, "ok")).Succeeded);
+            string versionDir = mgr.ReadCurrentRelease()!.VersionDirectory;
+            string persistedInstaller = Path.Combine(root, InstallTransactionManager.PersistedInstallerFileName);
+            File.WriteAllText(persistedInstaller, "owned-installer");
+
+            string[] foreignFiles =
+            [
+                Path.Combine(root, "versions", "foreign", "notes.csv"),
+                Path.Combine(root, "notes.tmp.csv"),
+                Path.Combine(root, "notes.rollback.bak"),
+                Path.Combine(root, "notes.csv"),
+                Path.Combine(root, "state", "Logs", "foreign.txt")
+            ];
+            foreach (string foreignFile in foreignFiles)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(foreignFile)!);
+                File.WriteAllText(foreignFile, "foreign-" + Path.GetFileName(foreignFile));
+            }
+
+            string ownedCrashLog = Path.Combine(root, "state", "Logs", "crash-sensorhost.log");
+            File.WriteAllText(ownedCrashLog, "owned-crash-log");
+            Dictionary<string, string> foreignSnapshot = SnapshotSubset(root, foreignFiles);
+
+            LifecycleActionResult uninstalled = mgr.UninstallSensorHost();
+
+            Assert.True(uninstalled.Succeeded);
+            Assert.Equal(SensorHostInstallLifecycleState.Uninstalled, uninstalled.ResultingState);
+            Assert.Null(mgr.ReadServiceRegistration());
+            Assert.Null(mgr.ReadAddRemoveProgramsEntry());
+            Assert.False(File.Exists(mgr.CurrentReleasePath));
+            Assert.False(File.Exists(mgr.TransactionJournalPath));
+            Assert.False(File.Exists(persistedInstaller));
+            Assert.False(Directory.Exists(versionDir));
+            Assert.False(File.Exists(ownedCrashLog));
+            foreach (string foreignFile in foreignFiles)
+            {
+                Assert.True(File.Exists(foreignFile), $"Foreign file was deleted: {foreignFile}");
+            }
+            AssertSnapshotEqual(foreignSnapshot, root);
+
+            // A repeated uninstall has no ownership evidence anymore and must not delete the remaining foreign content.
+            LifecycleActionResult repeated = mgr.UninstallSensorHost();
+            Assert.False(repeated.Succeeded);
+            Assert.Contains("UNINSTALL_IDENTITY_UNVERIFIED", repeated.Detail, StringComparison.Ordinal);
+            AssertSnapshotEqual(foreignSnapshot, root);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(InstallTransactionState.Pending)]
+    [InlineData(InstallTransactionState.Verified)]
+    [InlineData(InstallTransactionState.Staged)]
+    [InlineData(InstallTransactionState.Installed)]
+    [InlineData(InstallTransactionState.ServiceStopped)]
+    [InlineData(InstallTransactionState.ServiceConfigurationSwitched)]
+    [InlineData(InstallTransactionState.HealthChecked)]
+    [InlineData(InstallTransactionState.RollingBack)]
+    public void RecoverInterruptedTransaction_RejectsJournalPathsOwnedByAnotherRoot(InstallTransactionState state)
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.RecoveryForeign.{state}.{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            string rootA = Path.Combine(workspace, "A");
+            string rootB = Path.Combine(workspace, "B");
+            string txId = "foreign-tx";
+            string relativePath = state == InstallTransactionState.Installed
+                ? Path.Combine("versions", "1.0.0-m10")
+                : Path.Combine("staging", txId);
+            string aSentinel = Path.Combine(rootA, relativePath, "sentinel.bin");
+            string bSentinel = Path.Combine(rootB, relativePath, "sentinel.bin");
+            Directory.CreateDirectory(Path.GetDirectoryName(aSentinel)!);
+            Directory.CreateDirectory(Path.GetDirectoryName(bSentinel)!);
+            File.WriteAllText(aSentinel, "data-A");
+            File.WriteAllText(bSentinel, "data-B");
+            string bExtra = Path.Combine(rootB, "notes.csv");
+            File.WriteAllText(bExtra, "b-extra");
+
+            InstallTransactionManager mgrB = CreateFileBackedUninstallManager(rootB);
+            InstallTransactionRecord journal = CreateJournalRecord(
+                transactionId: txId,
+                stagingDirectory: Path.Combine(rootA, "staging", txId),
+                targetVersionDirectory: Path.Combine(rootA, "versions", "1.0.0-m10"),
+                state: state,
+                candidateOwned: state == InstallTransactionState.Installed,
+                candidatePromoted: state == InstallTransactionState.Installed);
+            Directory.CreateDirectory(Path.GetDirectoryName(mgrB.TransactionJournalPath)!);
+            File.WriteAllText(
+                mgrB.TransactionJournalPath,
+                JsonSerializer.Serialize(journal, InstallJsonContext.Default.InstallTransactionRecord));
+            Dictionary<string, string> beforeA = SnapshotTree(rootA);
+            Dictionary<string, string> beforeB = SnapshotTree(rootB);
+
+            InstallExecutionResult result = mgrB.RecoverInterruptedTransaction();
+
+            Assert.False(result.Succeeded);
+            Assert.Equal("INTERRUPTED_TRANSACTION_OWNERSHIP_MISMATCH", result.ErrorCode);
+            Assert.Contains("Existing files were preserved", result.ErrorDetail ?? string.Empty, StringComparison.Ordinal);
+            AssertSnapshotEqual(beforeA, rootA);
+            AssertSnapshotEqual(beforeB, rootB);
+            Assert.Equal("data-A", File.ReadAllText(aSentinel));
+            Assert.Equal("data-B", File.ReadAllText(bSentinel));
+            InstallTransactionRecord? afterJournal = mgrB.ReadTransactionJournal();
+            Assert.NotNull(afterJournal);
+            Assert.Equal(state, afterJournal!.CurrentState);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    [Theory]
+    [InlineData(InstallTransactionState.Staged)]
+    [InlineData(InstallTransactionState.Installed)]
+    public void RecoverInterruptedTransaction_SameRootRecoveryRemovesOnlyTransactionDirectoriesAndIsIdempotent(InstallTransactionState state)
+    {
+        string workspace = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.RecoverySameRoot.{state}.{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workspace);
+
+        try
+        {
+            string root = Path.Combine(workspace, "B");
+            InstallTransactionManager mgr = CreateFileBackedUninstallManager(root);
+            string txId = "own-tx";
+            string stagingDir = Path.Combine(root, "staging", txId);
+            string candidateDir = Path.Combine(root, "versions", "1.0.0-m10");
+            string unrelatedVersion = Path.Combine(root, "versions", "other", "sentinel.bin");
+            string unrelatedRootFile = Path.Combine(root, "notes.csv");
+            Directory.CreateDirectory(stagingDir);
+            Directory.CreateDirectory(Path.GetDirectoryName(unrelatedVersion)!);
+            Directory.CreateDirectory(candidateDir);
+            File.WriteAllText(Path.Combine(stagingDir, "partial.bin"), "staged");
+            File.WriteAllText(Path.Combine(candidateDir, "candidate.bin"), "candidate");
+            File.WriteAllText(unrelatedVersion, "other-version");
+            File.WriteAllText(unrelatedRootFile, "root-notes");
+
+            bool promoted = state == InstallTransactionState.Installed;
+            InstallTransactionRecord journal = CreateJournalRecord(
+                transactionId: txId,
+                stagingDirectory: stagingDir,
+                targetVersionDirectory: candidateDir,
+                state: state,
+                candidateOwned: promoted,
+                candidatePromoted: promoted);
+            Directory.CreateDirectory(Path.GetDirectoryName(mgr.TransactionJournalPath)!);
+            File.WriteAllText(
+                mgr.TransactionJournalPath,
+                JsonSerializer.Serialize(journal, InstallJsonContext.Default.InstallTransactionRecord));
+            Dictionary<string, string> unrelatedSnapshot = SnapshotSubset(root, [unrelatedVersion, unrelatedRootFile]);
+
+            InstallExecutionResult first = mgr.RecoverInterruptedTransaction();
+
+            Assert.False(first.Succeeded);
+            Assert.Equal("INTERRUPTED_TRANSACTION_CLEANED", first.ErrorCode);
+            Assert.False(Directory.Exists(stagingDir));
+            if (promoted)
+            {
+                Assert.False(Directory.Exists(candidateDir));
+            }
+            else
+            {
+                Assert.True(Directory.Exists(candidateDir));
+            }
+            AssertFilesUnchanged(unrelatedSnapshot, root);
+            InstallTransactionRecord? afterFirst = mgr.ReadTransactionJournal();
+            Assert.NotNull(afterFirst);
+            Assert.Equal(InstallTransactionState.Failed, afterFirst!.CurrentState);
+
+            // Recreate a staging directory after the terminal journal; repeated recovery must not delete anything.
+            Directory.CreateDirectory(stagingDir);
+            string lateFile = Path.Combine(stagingDir, "late.bin");
+            File.WriteAllText(lateFile, "late");
+            InstallExecutionResult second = mgr.RecoverInterruptedTransaction();
+
+            Assert.True(second.Succeeded);
+            Assert.Null(second.ErrorCode);
+            Assert.True(File.Exists(lateFile));
+            AssertFilesUnchanged(unrelatedSnapshot, root);
+        }
+        finally
+        {
+            if (Directory.Exists(workspace))
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+    }
+
+    private static InstallTransactionManager CreateFileBackedUninstallManager(string root) =>
+        new(
+            installRoot: root,
+            serviceAdapter: new FileBackedServiceAdapter(Path.Combine(root, "state", "service-config.json")),
+            uninstallStore: new FileBackedUninstallRegistryStore(Path.Combine(root, "state", "add-remove-programs.json")),
+            pawnIoChecker: new StubPawnIoChecker());
+
+    private static InstallTransactionRecord CreateJournalRecord(
+        string transactionId,
+        string stagingDirectory,
+        string targetVersionDirectory,
+        InstallTransactionState state,
+        bool candidateOwned,
+        bool candidatePromoted) =>
+        new(
+            TransactionId: transactionId,
+            PackageId: "NeonCat.SensorHost",
+            TargetVersion: "1.0.0",
+            TargetMonotonicVersion: 10,
+            PreviousVersion: null,
+            PreviousMonotonicVersion: null,
+            PreviousVersionDirectory: null,
+            TargetVersionDirectory: targetVersionDirectory,
+            CurrentState: state,
+            FailureCode: null,
+            FailureDetail: null,
+            TransitionHistory: [new TransactionStateTransition(state, DateTimeOffset.UtcNow.ToString("O"), state.ToString())])
+        {
+            HasCapturedPreviousReleaseSnapshot = true,
+            WasFirstInstall = true,
+            StagingDirectory = stagingDirectory,
+            CandidateDirectoryOwnedByTx = candidateOwned,
+            CandidateDirectoryPromoted = candidatePromoted
+        };
+
+    private static Dictionary<string, string> SnapshotTree(string root) =>
+        Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)
+            .ToDictionary(
+                file => Path.GetRelativePath(root, file).Replace('/', '\\'),
+                file => File.ReadAllText(file),
+                StringComparer.OrdinalIgnoreCase);
+
+    private static Dictionary<string, string> SnapshotSubset(string root, IEnumerable<string> files) =>
+        files.ToDictionary(
+            file => Path.GetRelativePath(root, file).Replace('/', '\\'),
+            file => File.ReadAllText(file),
+            StringComparer.OrdinalIgnoreCase);
+
+    private static void AssertFilesUnchanged(Dictionary<string, string> expected, string root)
+    {
+        Dictionary<string, string> actual = SnapshotTree(root);
+        foreach ((string relative, string content) in expected)
+        {
+            Assert.True(actual.TryGetValue(relative, out string? actualContent), $"Missing file after operation: {relative}");
+            Assert.Equal(content, actualContent);
+        }
+    }
+
+    private static void AssertSnapshotEqual(Dictionary<string, string> expected, string root)
+    {
+        Dictionary<string, string> actual = SnapshotTree(root);
+        Assert.Equal(expected.Count, actual.Count);
+        foreach ((string relative, string content) in expected)
+        {
+            Assert.True(actual.TryGetValue(relative, out string? actualContent), $"Missing file after operation: {relative}");
+            Assert.Equal(content, actualContent);
+        }
+    }
+
+    private sealed class StubPawnIoChecker : IPawnIoPresenceChecker
+    {
+        public bool IsPawnIoPresent() => false;
+    }
+
     private sealed class RecordingServiceAdapter(IServiceControllerAdapter inner) : IServiceControllerAdapter
     {
         public List<string> RecordedCalls { get; } = [];

@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Runtime.InteropServices;
+using NeonCat.Contracts;
 using NeonCat.SensorHost.Security;
 
 namespace NeonCat.SensorHost.Providers;
@@ -32,6 +33,45 @@ internal static unsafe partial class EtwSessionHelpers
             };
             Marshal.StructureToPtr(props, buf, fDeleteOld: false);
             return Win32PipeInterop.ControlTrace(sessionHandle, null, buf, Win32PipeInterop.EventTraceControlStop) == Win32PipeInterop.ErrorSuccess;
+        }
+        finally
+        {
+            Marshal.FreeHGlobal(buf);
+        }
+    }
+
+    internal static (bool Ok, uint EventsLost) QueryEventsLost(ulong sessionHandle, string sessionName)
+    {
+        if (sessionHandle == 0)
+        {
+            return (false, 0u);
+        }
+
+        int propsSize = sizeof(Win32PipeInterop.EventTraceProperties);
+        int nameBytes = ((sessionName?.Length ?? 0) + 2) * 2;
+        int totalSize = propsSize + nameBytes;
+        nint buf = Marshal.AllocHGlobal(totalSize);
+        try
+        {
+            new Span<byte>((void*)buf, totalSize).Clear();
+            Win32PipeInterop.EventTraceProperties props = new()
+            {
+                Wnode = new Win32PipeInterop.WnodeHeader
+                {
+                    BufferSize = (uint)totalSize,
+                    Flags = Win32PipeInterop.WnodeFlagTracedGuid
+                },
+                LoggerNameOffset = (uint)propsSize
+            };
+            Marshal.StructureToPtr(props, buf, fDeleteOld: false);
+            uint err = Win32PipeInterop.ControlTrace(sessionHandle, null, buf, Win32PipeInterop.EventTraceControlQuery);
+            if (err != Win32PipeInterop.ErrorSuccess)
+            {
+                return (false, 0u);
+            }
+
+            Win32PipeInterop.EventTraceProperties resultProps = Marshal.PtrToStructure<Win32PipeInterop.EventTraceProperties>(buf);
+            return (true, resultProps.EventsLost);
         }
         finally
         {
@@ -105,6 +145,105 @@ internal static unsafe partial class EtwSessionHelpers
         {
             Win32PipeInterop.CloseHandle(hProc);
         }
+    }
+
+    internal static ProviderSampleSnapshot BuildFpsSampleSnapshot(
+        IReadOnlyCollection<string> requestedMetricIds,
+        AggregatedFpsMetrics metrics,
+        string deviceVendor,
+        string providerSource,
+        long monotonicTimestampMs)
+    {
+        // Anonymized device descriptor: never emits executable path, command line, or window title.
+        DeviceDescriptor anonGameDevice = new(
+            DeviceId: "game:foreground",
+            Kind: "game_session",
+            Name: "Interactive Foreground Render Session",
+            Vendor: deviceVendor,
+            VendorId: 0,
+            DeviceIdHex: 0,
+            AdapterLuid: null,
+            PciBus: null,
+            PciDevice: null,
+            PciFunction: null,
+            IsDiscrete: false,
+            DedicatedVramMiB: null,
+            PowerState: "Active");
+
+        List<MetricSample> samples = new(requestedMetricIds.Count);
+        foreach (string metricId in requestedMetricIds)
+        {
+            samples.Add(metricId switch
+            {
+                SensorMetricCatalog.GameFps => new MetricSample(
+                    MetricId: SensorMetricCatalog.GameFps,
+                    DeviceId: "game:foreground",
+                    Source: providerSource,
+                    Value: Math.Round(metrics.Fps, 1),
+                    Unit: "fps",
+                    Quality: SampleQuality.Good,
+                    Availability: MetricAvailability.Available,
+                    Reason: null,
+                    MonotonicTimestampMs: monotonicTimestampMs),
+                SensorMetricCatalog.GameFrameTimeMs => new MetricSample(
+                    MetricId: SensorMetricCatalog.GameFrameTimeMs,
+                    DeviceId: "game:foreground",
+                    Source: providerSource,
+                    Value: Math.Round(metrics.AverageFrameTimeMs, 2),
+                    Unit: "ms",
+                    Quality: SampleQuality.Good,
+                    Availability: MetricAvailability.Available,
+                    Reason: null,
+                    MonotonicTimestampMs: monotonicTimestampMs),
+                SensorMetricCatalog.GameFrameTimeP99Ms => new MetricSample(
+                    MetricId: SensorMetricCatalog.GameFrameTimeP99Ms,
+                    DeviceId: "game:foreground",
+                    Source: providerSource,
+                    Value: Math.Round(metrics.P99FrameTimeMs, 2),
+                    Unit: "ms",
+                    Quality: SampleQuality.Good,
+                    Availability: MetricAvailability.Available,
+                    Reason: null,
+                    MonotonicTimestampMs: monotonicTimestampMs),
+                _ => new MetricSample(
+                    MetricId: metricId,
+                    DeviceId: "game:foreground",
+                    Source: providerSource,
+                    Value: null,
+                    Unit: null,
+                    Quality: SampleQuality.Missing,
+                    Availability: MetricAvailability.Unsupported,
+                    Reason: "UNSUPPORTED_METRIC",
+                    MonotonicTimestampMs: monotonicTimestampMs)
+            });
+        }
+
+        return new ProviderSampleSnapshot([anonGameDevice], samples);
+    }
+
+    internal static ProviderSampleSnapshot BuildUnavailableFpsSnapshot(
+        IReadOnlyCollection<string> requestedMetricIds,
+        string providerSource,
+        long monotonicTimestampMs,
+        MetricAvailability availability,
+        string reason)
+    {
+        List<MetricSample> samples = new(requestedMetricIds.Count);
+        foreach (string metricId in requestedMetricIds)
+        {
+            samples.Add(new MetricSample(
+                MetricId: metricId,
+                DeviceId: "game:foreground",
+                Source: providerSource,
+                Value: null,
+                Unit: metricId == SensorMetricCatalog.GameFps ? "fps" : "ms",
+                Quality: SampleQuality.Missing,
+                Availability: availability,
+                Reason: reason,
+                MonotonicTimestampMs: monotonicTimestampMs));
+        }
+
+        return new ProviderSampleSnapshot(Array.Empty<DeviceDescriptor>(), samples);
     }
 
     [LibraryImport("advapi32.dll", EntryPoint = "StartTraceW", SetLastError = false, StringMarshalling = StringMarshalling.Utf16)]

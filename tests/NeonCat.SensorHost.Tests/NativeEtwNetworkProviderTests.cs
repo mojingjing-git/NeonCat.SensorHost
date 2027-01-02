@@ -20,42 +20,43 @@ public sealed class NativeEtwNetworkProviderTests
     {
         Assert.True(IntPtr.Size == 8, "ETW layout test requires x64 process.");
 
-        Assert.Equal(112, sizeof(NativeEtwNetworkProvider.NetEtwEventRecord));
-        Assert.Equal(80, sizeof(NativeEtwNetworkProvider.NetEtwEventHeader));
-        Assert.Equal(16, sizeof(NativeEtwNetworkProvider.NetEtwEventDescriptor));
-        Assert.Equal(4, sizeof(NativeEtwNetworkProvider.NetEtwBufferContext));
-        Assert.Equal(448, sizeof(NativeEtwNetworkProvider.NetEtwEventTraceLogfileW));
-        Assert.Equal(280, sizeof(NativeEtwNetworkProvider.NetEtwTraceLogfileHeader));
-        Assert.Equal(88, sizeof(NativeEtwNetworkProvider.NetEtwEventTrace));
-        Assert.Equal(48, sizeof(NativeEtwNetworkProvider.NetEtwEventTraceHeader));
-        Assert.Equal(172, sizeof(NativeEtwNetworkProvider.NetEtwTimeZoneInformation));
+        Assert.Equal(112, sizeof(EtwEventRecord));
+        Assert.Equal(80, sizeof(EtwEventHeader));
+        Assert.Equal(16, sizeof(EtwEventDescriptor));
+        Assert.Equal(4, sizeof(EtwBufferContext));
+        Assert.Equal(448, sizeof(EtwEventTraceLogfileW));
+        Assert.Equal(280, sizeof(EtwTraceLogfileHeader));
+        Assert.Equal(88, sizeof(EtwEventTrace));
+        Assert.Equal(48, sizeof(EtwEventTraceHeader));
+        Assert.Equal(172, sizeof(EtwTimeZoneInformation));
+        Assert.Equal(16, sizeof(EtwSystemTime));
         Assert.Equal(120, sizeof(Win32PipeInterop.EventTraceProperties));
 
         // EVENT_RECORD offsets (Windows SDK evntcons.h x64)
-        Assert.Equal(0, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventRecord>(nameof(NativeEtwNetworkProvider.NetEtwEventRecord.EventHeader)).ToInt32());
-        Assert.Equal(12, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventHeader>(nameof(NativeEtwNetworkProvider.NetEtwEventHeader.ProcessId)).ToInt32());
-        Assert.Equal(16, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventHeader>(nameof(NativeEtwNetworkProvider.NetEtwEventHeader.TimeStamp)).ToInt32());
-        Assert.Equal(24, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventHeader>(nameof(NativeEtwNetworkProvider.NetEtwEventHeader.ProviderId)).ToInt32());
-        Assert.Equal(40, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventHeader>(nameof(NativeEtwNetworkProvider.NetEtwEventHeader.EventDescriptor)).ToInt32());
-        Assert.Equal(86, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventRecord>(nameof(NativeEtwNetworkProvider.NetEtwEventRecord.UserDataLength)).ToInt32());
-        Assert.Equal(96, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventRecord>(nameof(NativeEtwNetworkProvider.NetEtwEventRecord.UserData)).ToInt32());
-        Assert.Equal(104, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventRecord>(nameof(NativeEtwNetworkProvider.NetEtwEventRecord.UserContext)).ToInt32());
+        Assert.Equal(0, Marshal.OffsetOf<EtwEventRecord>(nameof(EtwEventRecord.EventHeader)).ToInt32());
+        Assert.Equal(12, Marshal.OffsetOf<EtwEventHeader>(nameof(EtwEventHeader.ProcessId)).ToInt32());
+        Assert.Equal(16, Marshal.OffsetOf<EtwEventHeader>(nameof(EtwEventHeader.TimeStamp)).ToInt32());
+        Assert.Equal(24, Marshal.OffsetOf<EtwEventHeader>(nameof(EtwEventHeader.ProviderId)).ToInt32());
+        Assert.Equal(40, Marshal.OffsetOf<EtwEventHeader>(nameof(EtwEventHeader.EventDescriptor)).ToInt32());
+        Assert.Equal(86, Marshal.OffsetOf<EtwEventRecord>(nameof(EtwEventRecord.UserDataLength)).ToInt32());
+        Assert.Equal(96, Marshal.OffsetOf<EtwEventRecord>(nameof(EtwEventRecord.UserData)).ToInt32());
+        Assert.Equal(104, Marshal.OffsetOf<EtwEventRecord>(nameof(EtwEventRecord.UserContext)).ToInt32());
 
         // EVENT_DESCRIPTOR offsets
-        Assert.Equal(0, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventDescriptor>(nameof(NativeEtwNetworkProvider.NetEtwEventDescriptor.Id)).ToInt32());
-        Assert.Equal(5, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventDescriptor>(nameof(NativeEtwNetworkProvider.NetEtwEventDescriptor.Opcode)).ToInt32());
-        Assert.Equal(6, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventDescriptor>(nameof(NativeEtwNetworkProvider.NetEtwEventDescriptor.Task)).ToInt32());
-        Assert.Equal(8, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventDescriptor>(nameof(NativeEtwNetworkProvider.NetEtwEventDescriptor.Keyword)).ToInt32());
+        Assert.Equal(0, Marshal.OffsetOf<EtwEventDescriptor>(nameof(EtwEventDescriptor.Id)).ToInt32());
+        Assert.Equal(5, Marshal.OffsetOf<EtwEventDescriptor>(nameof(EtwEventDescriptor.Opcode)).ToInt32());
+        Assert.Equal(6, Marshal.OffsetOf<EtwEventDescriptor>(nameof(EtwEventDescriptor.Task)).ToInt32());
+        Assert.Equal(8, Marshal.OffsetOf<EtwEventDescriptor>(nameof(EtwEventDescriptor.Keyword)).ToInt32());
 
         // EVENT_TRACE_LOGFILEW offsets (Windows SDK evntrace.h x64)
-        Assert.Equal(8, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventTraceLogfileW>(nameof(NativeEtwNetworkProvider.NetEtwEventTraceLogfileW.LoggerName)).ToInt32());
-        Assert.Equal(28, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventTraceLogfileW>(nameof(NativeEtwNetworkProvider.NetEtwEventTraceLogfileW.ProcessTraceMode)).ToInt32());
-        Assert.Equal(32, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventTraceLogfileW>(nameof(NativeEtwNetworkProvider.NetEtwEventTraceLogfileW.CurrentEvent)).ToInt32());
-        Assert.Equal(120, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventTraceLogfileW>(nameof(NativeEtwNetworkProvider.NetEtwEventTraceLogfileW.LogfileHeader)).ToInt32());
-        Assert.Equal(400, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventTraceLogfileW>(nameof(NativeEtwNetworkProvider.NetEtwEventTraceLogfileW.BufferCallback)).ToInt32());
-        Assert.Equal(416, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventTraceLogfileW>(nameof(NativeEtwNetworkProvider.NetEtwEventTraceLogfileW.EventsLost)).ToInt32());
-        Assert.Equal(424, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventTraceLogfileW>(nameof(NativeEtwNetworkProvider.NetEtwEventTraceLogfileW.EventRecordCallback)).ToInt32());
-        Assert.Equal(440, Marshal.OffsetOf<NativeEtwNetworkProvider.NetEtwEventTraceLogfileW>(nameof(NativeEtwNetworkProvider.NetEtwEventTraceLogfileW.Context)).ToInt32());
+        Assert.Equal(8, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.LoggerName)).ToInt32());
+        Assert.Equal(28, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.ProcessTraceMode)).ToInt32());
+        Assert.Equal(32, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.CurrentEvent)).ToInt32());
+        Assert.Equal(120, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.LogfileHeader)).ToInt32());
+        Assert.Equal(400, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.BufferCallback)).ToInt32());
+        Assert.Equal(416, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.EventsLost)).ToInt32());
+        Assert.Equal(424, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.EventRecordCallback)).ToInt32());
+        Assert.Equal(440, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.Context)).ToInt32());
     }
 
     [Fact]
@@ -157,7 +158,7 @@ public sealed class NativeEtwNetworkProviderTests
         byte[] tcpRecvV4 = BuildIpv4Payload(pid: 8888, sizeBytes: 4096, remoteIp: "10.20.30.40", localIp: "192.168.1.10", hasSeq: true);
         fixed (byte* pData = tcpRecvV4)
         {
-            NativeEtwNetworkProvider.NetEtwEventRecord rec = BuildEventRecord(
+            EtwEventRecord rec = BuildEventRecord(
                 NativeEtwNetworkProvider.TcpTaskId,
                 NativeEtwNetworkProvider.TcpRecvOpcode,
                 pData,
@@ -169,7 +170,7 @@ public sealed class NativeEtwNetworkProviderTests
         byte[] udpSendV6 = BuildIpv6Payload(pid: 9999, sizeBytes: 2048, remoteIp: "fd00::55", localIp: "fd00::10", hasSeq: false);
         fixed (byte* pData = udpSendV6)
         {
-            NativeEtwNetworkProvider.NetEtwEventRecord rec = BuildEventRecord(
+            EtwEventRecord rec = BuildEventRecord(
                 NativeEtwNetworkProvider.UdpTaskId,
                 NativeEtwNetworkProvider.UdpSendOpcode,
                 pData,
@@ -181,9 +182,9 @@ public sealed class NativeEtwNetworkProviderTests
         byte[] tcpCopyV4 = BuildIpv4Payload(pid: 8888, sizeBytes: 8192, remoteIp: "10.20.30.40", localIp: "192.168.1.10", hasSeq: false);
         fixed (byte* pData = tcpCopyV4)
         {
-            NativeEtwNetworkProvider.NetEtwEventRecord copyRec = BuildEventRecord(
+            EtwEventRecord copyRec = BuildEventRecord(
                 NativeEtwNetworkProvider.TcpTaskId, NativeEtwNetworkProvider.TcpCopyOpcode, pData, (ushort)tcpCopyV4.Length);
-            NativeEtwNetworkProvider.NetEtwEventRecord retxRec = BuildEventRecord(
+            EtwEventRecord retxRec = BuildEventRecord(
                 NativeEtwNetworkProvider.TcpTaskId, NativeEtwNetworkProvider.TcpRetransmitOpcode, pData, (ushort)tcpCopyV4.Length);
             provider.ProcessDecodedEventRecord(in copyRec);
             provider.ProcessDecodedEventRecord(in retxRec);
@@ -394,7 +395,7 @@ public sealed class NativeEtwNetworkProviderTests
         public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) =>
             Win32PipeInterop.ErrorSuccess;
 
-        public ulong OpenTrace(ref NativeEtwNetworkProvider.NetEtwEventTraceLogfileW logfile, out int lastWin32Error)
+        public ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error)
         {
             lastWin32Error = 0;
             lock (_gate)
@@ -429,9 +430,9 @@ public sealed class NativeEtwNetworkProviderTests
 
                 if (bufCb != nint.Zero && ctx != nint.Zero)
                 {
-                    NativeEtwNetworkProvider.NetEtwEventTraceLogfileW lf = default;
+                    EtwEventTraceLogfileW lf = default;
                     lf.Context = ctx;
-                    var fn = (delegate* unmanaged[Stdcall]<NativeEtwNetworkProvider.NetEtwEventTraceLogfileW*, uint>)bufCb;
+                    var fn = (delegate* unmanaged[Stdcall]<EtwEventTraceLogfileW*, uint>)bufCb;
                     _ = fn(&lf);
                 }
 
@@ -480,21 +481,21 @@ public sealed class NativeEtwNetworkProviderTests
 
             fixed (byte* pPayload = payload)
             {
-                NativeEtwNetworkProvider.NetEtwEventRecord rec = BuildEventRecord(task, opcode, pPayload, (ushort)payload.Length);
+                EtwEventRecord rec = BuildEventRecord(task, opcode, pPayload, (ushort)payload.Length);
                 rec.UserContext = ctx;
-                var fn = (delegate* unmanaged[Stdcall]<NativeEtwNetworkProvider.NetEtwEventRecord*, void>)cb;
+                var fn = (delegate* unmanaged[Stdcall]<EtwEventRecord*, void>)cb;
                 fn(&rec);
             }
         }
     }
 
-    private static unsafe NativeEtwNetworkProvider.NetEtwEventRecord BuildEventRecord(
+    private static unsafe EtwEventRecord BuildEventRecord(
         ushort task,
         byte opcode,
         byte* payloadPtr,
         ushort payloadLen)
     {
-        NativeEtwNetworkProvider.NetEtwEventRecord record = default;
+        EtwEventRecord record = default;
         record.EventHeader.ProviderId = NativeEtwNetworkProvider.MicrosoftWindowsKernelNetworkProviderGuid;
         record.EventHeader.EventDescriptor.Task = task;
         record.EventHeader.EventDescriptor.Opcode = opcode;

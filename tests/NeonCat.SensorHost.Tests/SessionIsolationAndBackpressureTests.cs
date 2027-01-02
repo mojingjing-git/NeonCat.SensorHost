@@ -110,6 +110,8 @@ public sealed class SessionIsolationAndBackpressureTests
     }
 
     [Fact]
+    [Trait("Gate", "Critical")]
+    [Trait("GateId", "sensorhost.etw.network_session_isolation")]
     public void NativeEtwNetworkProvider_IsolatesCrossSessionSameRules_RejectsCrossSessionDisableAndTokenReuse()
     {
         var runner = new FakeNetRunner();

@@ -149,7 +149,10 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         SecurityIdentifier clientSid = _config.AuthorizedClientSid
             ?? new SecurityIdentifier(WellKnownSidType.AuthenticatedUserSid, domainSid: null);
 
-        _securityDescriptor = PipeDaclBuilder.BuildSensorHostPipeDescriptor(ownerSid, clientSid);
+        _securityDescriptor = PipeDaclBuilder.BuildSensorHostPipeDescriptor(
+            ownerSid,
+            clientSid,
+            _config.RestrictedServiceSid);
 
         (SafePipeHandle? handle, int createErr) = SecurePipeFactory.TryCreateServerPipe(
             pipeName: _config.PipeName,
@@ -424,6 +427,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         ClientPipeIdentity? trackedIdentity = null;
         bool waitForClientDrainOnClose = false;
         int subscribedFlag = 0;
+        int networkExclusionActiveFlag = 0;
         SessionSubscriptionCache subscriptionCache = new();
 
         int queueCapacity = Math.Clamp(_config.OutboundSendQueueCapacity, 1, 256);
@@ -526,7 +530,16 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                 SensorPipeResponse response;
                 try
                 {
-                    response = await ProcessRequestAsync(request, sessionId, trackedIdentity?.ClientUserSid, subscriptionCache, () => Interlocked.Exchange(ref subscribedFlag, 1) == 0, () => Interlocked.Exchange(ref subscribedFlag, 0) == 1, sessionCts.Token)
+                    response = await ProcessRequestAsync(
+                            request,
+                            sessionId,
+                            trackedIdentity?.ClientUserSid,
+                            subscriptionCache,
+                            () => Interlocked.Exchange(ref subscribedFlag, 1) == 0,
+                            () => Interlocked.Exchange(ref subscribedFlag, 0) == 1,
+                            () => Interlocked.Exchange(ref networkExclusionActiveFlag, 1) == 0,
+                            () => Interlocked.Exchange(ref networkExclusionActiveFlag, 0) == 1,
+                            sessionCts.Token)
                         .ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (sessionCts.IsCancellationRequested)
@@ -548,6 +561,11 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         finally
         {
             if (Interlocked.Exchange(ref subscribedFlag, 0) == 1)
+            {
+                _idleController.OnSubscriberRemoved();
+            }
+
+            if (Interlocked.Exchange(ref networkExclusionActiveFlag, 0) == 1)
             {
                 _idleController.OnSubscriberRemoved();
             }
@@ -960,7 +978,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         Func<bool> tryMarkSubscribed,
         Func<bool> tryMarkUnsubscribed,
         CancellationToken sessionCt) =>
-        ProcessRequestAsync(request, sessionId, clientSid, new SessionSubscriptionCache(), tryMarkSubscribed, tryMarkUnsubscribed, sessionCt);
+        ProcessRequestAsync(request, sessionId, clientSid, new SessionSubscriptionCache(), tryMarkSubscribed, tryMarkUnsubscribed, static () => false, static () => false, sessionCt);
 
     private async ValueTask<SensorPipeResponse> ProcessRequestAsync(
         SensorPipeRequest request,
@@ -969,6 +987,8 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
         SessionSubscriptionCache subscriptionCache,
         Func<bool> tryMarkSubscribed,
         Func<bool> tryMarkUnsubscribed,
+        Func<bool> tryMarkNetworkExclusionActive,
+        Func<bool> tryClearNetworkExclusionActive,
         CancellationToken sessionCt)
     {
         // Authoritative NeonCat.Protocol validator (protocol major, requestId, Enum.IsDefined, metric quota, interval, network exclusion)
@@ -998,7 +1018,7 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             SensorPipeOperation.Unsubscribe => HandleUnsubscribe(request, tryMarkUnsubscribed),
             SensorPipeOperation.GetCatalogPage => HandleGetCatalogPage(request, sessionId, clientSid),
             SensorPipeOperation.RequestRescan => HandleRequestRescan(request, sessionId, clientSid),
-            SensorPipeOperation.ConfigureNetworkExclusion => HandleConfigureNetworkExclusion(request, sessionId),
+            SensorPipeOperation.ConfigureNetworkExclusion => HandleConfigureNetworkExclusion(request, sessionId, tryMarkNetworkExclusionActive, tryClearNetworkExclusionActive),
             _ => RejectUnknownOperation(request)
         };
     }
@@ -1801,7 +1821,11 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             RescanAccepted: accepted);
     }
 
-    private SensorPipeResponse HandleConfigureNetworkExclusion(SensorPipeRequest request, long sessionId)
+    private SensorPipeResponse HandleConfigureNetworkExclusion(
+        SensorPipeRequest request,
+        long sessionId,
+        Func<bool> tryMarkNetworkExclusionActive,
+        Func<bool> tryClearNetworkExclusionActive)
     {
         if (!IsCapabilityAuthorized(SensorCapabilityKind.NetworkTrafficEtw))
         {
@@ -1814,10 +1838,35 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
             return BuildErrorResponse(request.RequestId, configErr ?? "INVALID_NETWORK_EXCLUSION_CONFIG");
         }
 
+        NetworkExclusionConfigDto cfg = request.NetworkExclusionConfig!;
+        bool wantsActive = cfg.Enabled && cfg.Rules is { Count: > 0 };
+        if (wantsActive && tryMarkNetworkExclusionActive())
+        {
+            lock (_idleTransitionLock)
+            {
+                bool woke = _idleController.OnSubscriberAdded();
+                if (woke && !_systemSuspended)
+                {
+                    _lhmProvider.WakeFromIdle();
+                    _fpsProvider.WakeFromIdle();
+                    _networkExclusionProvider.WakeFromIdle();
+                    BumpProviderGeneration();
+                }
+            }
+        }
+
         (NetworkExclusionStatusDto status, string? errorCode) =
-            _networkExclusionProvider.ConfigureForSession(sessionId, request.NetworkExclusionConfig!);
+            _networkExclusionProvider.ConfigureForSession(sessionId, cfg);
         if (!string.IsNullOrEmpty(errorCode))
         {
+            if (tryClearNetworkExclusionActive())
+            {
+                lock (_idleTransitionLock)
+                {
+                    _idleController.OnSubscriberRemoved();
+                }
+            }
+
             return new SensorPipeResponse(
                 ProtocolMajor: SensorProtocolConstants.ProtocolMajor,
                 ProtocolMinor: SensorProtocolConstants.ProtocolMinor,
@@ -1825,6 +1874,14 @@ public sealed class HardenedSensorPipeServer : IAsyncDisposable
                 Ok: false,
                 ErrorCode: errorCode,
                 NetworkExclusionStatus: status);
+        }
+
+        if (!wantsActive && tryClearNetworkExclusionActive())
+        {
+            lock (_idleTransitionLock)
+            {
+                _idleController.OnSubscriberRemoved();
+            }
         }
 
         return new SensorPipeResponse(

@@ -17,6 +17,8 @@ public sealed partial class HardeningAndRelease061Tests
     private static partial bool CreateHardLink(string lpFileName, string lpExistingFileName, nint lpSecurityAttributes);
 
     [Fact]
+    [Trait("Gate", "Critical")]
+    [Trait("GateId", "sensorhost.version.release_061")]
     public void SensorHostProgram_ResolveHostVersion_Returns061()
     {
         Assert.Equal("0.6.1", SensorHostProgram.ResolveHostVersion());

@@ -379,6 +379,21 @@ public static unsafe partial class Win32PipeInterop
 
     [LibraryImport("advapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetSecurityDescriptorOwner(
+        nint pSecurityDescriptor,
+        out nint pOwner,
+        [MarshalAs(UnmanagedType.Bool)] out bool lpbOwnerDefaulted);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static partial bool GetSecurityDescriptorDacl(
+        nint pSecurityDescriptor,
+        [MarshalAs(UnmanagedType.Bool)] out bool lpbDaclPresent,
+        out nint pDacl,
+        [MarshalAs(UnmanagedType.Bool)] out bool lpbDaclDefaulted);
+
+    [LibraryImport("advapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
     public static partial bool InitializeAcl(nint pAcl, uint nAclLength, uint dwAclRevision);
 
     [LibraryImport("advapi32.dll", SetLastError = true)]

@@ -92,6 +92,44 @@ public sealed class PipeSecurityAndProtocolTests
     }
 
     [Fact]
+    public void BuildSensorHostPipeDescriptor_RestrictedLocalService_GrantsServiceSidOnlyWithoutBroadeningToLocalService()
+    {
+        SecurityIdentifier localServiceSid = new(WellKnownSidType.LocalServiceSid, null);
+        SecurityIdentifier serviceSid = PipeDaclBuilder.ResolveServiceAccountSid("NeonCatSensorHost");
+        SecurityIdentifier clientSid = new(WellKnownSidType.AuthenticatedUserSid, null);
+
+        using PipeSecurityDescriptorHandle sd = PipeDaclBuilder.BuildSensorHostPipeDescriptor(
+            localServiceSid,
+            clientSid,
+            restrictedServiceSid: serviceSid);
+
+        Assert.True(Win32PipeInterop.GetSecurityDescriptorOwner(sd.SecurityDescriptorPtr, out nint pOwner, out _));
+        Assert.Equal(localServiceSid.Value, PipeDaclAuditor.SidPointerToString(pOwner));
+
+        Assert.True(Win32PipeInterop.GetSecurityDescriptorDacl(sd.SecurityDescriptorPtr, out bool present, out nint pDacl, out _));
+        Assert.True(present && pDacl != nint.Zero);
+        Assert.True(Win32PipeInterop.GetAclInformation(
+            pDacl,
+            out Win32PipeInterop.AclSizeInformation aclInfo,
+            (uint)System.Runtime.InteropServices.Marshal.SizeOf<Win32PipeInterop.AclSizeInformation>(),
+            Win32PipeInterop.AclSizeInformationClass));
+
+        Assert.Equal(2u, aclInfo.AceCount);
+        var aces = new Dictionary<string, uint>(StringComparer.OrdinalIgnoreCase);
+        for (uint i = 0; i < aclInfo.AceCount; i++)
+        {
+            Assert.True(Win32PipeInterop.GetAce(pDacl, i, out nint pAce));
+            var prefix = System.Runtime.InteropServices.Marshal.PtrToStructure<Win32PipeInterop.AccessAllowedAcePrefix>(pAce);
+            aces[PipeDaclAuditor.SidPointerToString(pAce + 8)] = prefix.Mask;
+        }
+
+        Assert.False(aces.ContainsKey(localServiceSid.Value), "Shared LocalService SID must NOT receive an ACE in RestrictedLocalService mode.");
+        Assert.Equal(Win32PipeInterop.FileAllAccess, aces[serviceSid.Value]);
+        Assert.Equal(Win32PipeInterop.AuthorizedClientPipeDaclMask, aces[clientSid.Value]);
+        PipeDaclAuditor.AssertStrictClientMask(aces[clientSid.Value]);
+    }
+
+    [Fact]
     public async Task HardenedServer_EnforcesSqosIdentification_CapabilityGate_FrameAndJsonLimits_AndEnum99Rejection()
     {
         string pipeName = $"NeonCat.Test.Server.{Guid.NewGuid():N}";
@@ -306,6 +344,8 @@ public sealed class PipeSecurityAndProtocolTests
     }
 
     [Fact]
+    [Trait("Gate", "Critical")]
+    [Trait("GateId", "sensorhost.pipe.bounded_queue_and_redaction")]
     public void BoundedSendQueue_AndDiagnosticRedactor_PreventMemoryGrowthAndSensitiveLeakage()
     {
         int capacity = 4;

@@ -195,26 +195,6 @@ public sealed partial class LhmSensorProvider
         return false;
     }
 
-    private static bool SequenceEqualsOrdinalIgnoreCase(IReadOnlyList<string>? a, IReadOnlyList<string>? b)
-    {
-        if (ReferenceEquals(a, b))
-        {
-            return true;
-        }
-        if (a is null || b is null || a.Count != b.Count)
-        {
-            return false;
-        }
-        for (int i = 0; i < a.Count; i++)
-        {
-            if (!string.Equals(a[i], b[i], StringComparison.OrdinalIgnoreCase))
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
     private static IReadOnlyList<SensorCatalogEntry> ConvertReadingsToCatalog(IReadOnlyList<RawHardwareSensorReading> readings)
     {
         List<SensorCatalogEntry> entries = new(readings.Count);

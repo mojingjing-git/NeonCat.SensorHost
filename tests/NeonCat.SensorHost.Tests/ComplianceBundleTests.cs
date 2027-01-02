@@ -7,6 +7,8 @@ namespace NeonCat.SensorHost.Tests;
 public sealed class ComplianceBundleTests
 {
     [Fact]
+    [Trait("Gate", "Critical")]
+    [Trait("GateId", "sensorhost.compliance.bundle_and_sbom")]
     public void VerifyComplianceBundleScript_PassesAndMatchesAll12PawnIoModulesAndSbom()
     {
         string repoRoot = LocateRepoRoot();

@@ -253,14 +253,14 @@ public sealed class SensorHostLockAndPresentMonTrustTests
 
         try
         {
-            NativeEtwFpsProvider.EtwEventRecord record = default;
+            EtwEventRecord record = default;
             record.EventHeader.ProcessId = 777;
             record.EventHeader.ProviderId = NativeEtwFpsProvider.MicrosoftWindowsDxgiProviderGuid;
             record.EventHeader.EventDescriptor.Id = NativeEtwFpsProvider.DxgiPresentStartEventId;
 
             Task processTask = Task.Run(() =>
             {
-                NativeEtwFpsProvider.EtwEventRecord local = record;
+                EtwEventRecord local = record;
                 provider.ProcessDecodedEventRecord(in local);
             });
             await processTask.WaitAsync(TimeSpan.FromSeconds(2));
@@ -491,7 +491,7 @@ public sealed class SensorHostLockAndPresentMonTrustTests
             byte level,
             ulong matchAnyKeyword) => Win32PipeInterop.ErrorSuccess;
 
-        public ulong OpenTrace(ref NativeEtwFpsProvider.EtwEventTraceLogfileW logfile, out int lastWin32Error)
+        public ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error)
         {
             lastWin32Error = 0;
             return 2;

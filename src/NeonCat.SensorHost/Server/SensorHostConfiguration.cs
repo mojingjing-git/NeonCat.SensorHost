@@ -11,6 +11,7 @@ public sealed class SensorHostConfiguration
     public string ServiceVersion { get; init; } = "0.1.0";
     public string HostIdentityMode { get; init; } = "RestrictedWindowsService";
     public SecurityIdentifier? OwnerServiceSid { get; init; }
+    public SecurityIdentifier? RestrictedServiceSid { get; init; }
     public SecurityIdentifier? AuthorizedClientSid { get; init; }
     public IReadOnlyCollection<SecurityIdentifier>? AllowedClientSids { get; init; }
     public uint? AllowedClientSessionId { get; init; }

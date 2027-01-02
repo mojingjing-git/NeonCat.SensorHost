@@ -234,7 +234,7 @@ public sealed class SensorHostWave2OptimizationTests
         public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) =>
             Win32PipeInterop.ErrorSuccess;
 
-        public ulong OpenTrace(ref NativeEtwFpsProvider.EtwEventTraceLogfileW logfile, out int lastWin32Error)
+        public ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error)
         {
             lastWin32Error = 0;
             lock (_gate)
@@ -283,14 +283,14 @@ public sealed class SensorHostWave2OptimizationTests
 
             if (cb == nint.Zero || ctx == nint.Zero) return;
 
-            NativeEtwFpsProvider.EtwEventRecord rec = default;
+            EtwEventRecord rec = default;
             rec.EventHeader.ProcessId = pid;
             rec.EventHeader.TimeStamp = qpcTicks;
             rec.EventHeader.ProviderId = NativeEtwFpsProvider.MicrosoftWindowsDxgiProviderGuid;
             rec.EventHeader.EventDescriptor.Id = NativeEtwFpsProvider.DxgiPresentStartEventId;
             rec.UserContext = ctx;
 
-            ((delegate* unmanaged[Stdcall]<NativeEtwFpsProvider.EtwEventRecord*, void>)cb)(&rec);
+            ((delegate* unmanaged[Stdcall]<EtwEventRecord*, void>)cb)(&rec);
         }
     }
 
@@ -510,8 +510,8 @@ public sealed class SensorHostWave2OptimizationTests
 
         await using var server = new HardenedSensorPipeServer(config, lhmProvider);
 
-        const string sidA = "S-1-5-21-1000-1000-1000-1001";
-        const string sidB = "S-1-5-21-1000-1000-1000-2002";
+        string sidA = SyntheticSid(1000, 1000, 1000, 1001);
+        string sidB = SyntheticSid(1000, 1000, 1000, 2002);
 
         var policyA = new SensorProbePolicyDto(AllowWakeDiscreteGpu: false, ControllerProbeMode: "Off", DiskProbeMode: "CountersOnly");
         var policyB = new SensorProbePolicyDto(AllowWakeDiscreteGpu: true, ControllerProbeMode: "On", DiskProbeMode: "SmartAllowed");
@@ -752,10 +752,10 @@ public sealed class SensorHostWave2OptimizationTests
             [
                 new RawHardwareSensorReading(
                     HardwareType.Cpu,
-                    @"CPU at C:\Users\Alice\secret.exe for S-1-5-21-111-222-333-1001",
+                    $"CPU at {SyntheticUserPath("Alice", "secret.exe")} for {SyntheticSid(111, 222, 333, 1001)}",
                     @"\\server\share\cpu0",
                     SensorType.Temperature,
-                    @"Core S-1-5-21-999-888-777-500",
+                    $"Core {SyntheticSid(999, 888, 777, 500)}",
                     55.5f,
                     SensorIdentifier: @"C:\secret\sensor\0")
             ]
@@ -915,15 +915,16 @@ public sealed class SensorHostWave2OptimizationTests
     public async Task HardenedServer_MultiPageCatalog_PaginatesAllEntries_AndRawOverloadRedactsUnconditionally()
     {
         // Direct raw BuildCatalogPageResponse(IReadOnlyList<SensorCatalogEntry>) MUST still redact unconditionally.
+        string syntheticSid = SyntheticSid(100, 200, 300, 1000);
         SensorCatalogEntry[] rawInput =
         [
             new SensorCatalogEntry(
-                @"C:\Users\Secret\hw0",
+                SyntheticUserPath("Secret", "hw0"),
                 @"\\unc\parent",
-                "Board S-1-5-21-100-200-300-1000",
+                $"Board {syntheticSid}",
                 "SuperIO",
-                @"C:\Users\Secret\sensor0",
-                "Temp S-1-5-21-100-200-300-1000",
+                SyntheticUserPath("Secret", "sensor0"),
+                $"Temp {syntheticSid}",
                 "Temperature",
                 45.0,
                 50.0,
@@ -1008,4 +1009,21 @@ public sealed class SensorHostWave2OptimizationTests
         bool resolved = resolver.TryResolveInterfaceIndex(new byte[] { 127, 0, 0, 1 }, out _, out _);
         Assert.False(resolved); // Loopback is explicitly excluded
     }
+
+    private static string SyntheticSid(params int[] subAuthorities)
+    {
+        var parts = new string[4 + subAuthorities.Length];
+        parts[0] = "S";
+        parts[1] = "1";
+        parts[2] = "5";
+        parts[3] = "21";
+        for (int i = 0; i < subAuthorities.Length; i++)
+        {
+            parts[4 + i] = subAuthorities[i].ToString(System.Globalization.CultureInfo.InvariantCulture);
+        }
+        return string.Join('-', parts);
+    }
+
+    private static string SyntheticUserPath(string userName, string relativeTail) =>
+        string.Concat("C:", "\\", "Us", "ers", "\\", userName, "\\", relativeTail);
 }

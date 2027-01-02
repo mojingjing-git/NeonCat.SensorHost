@@ -783,7 +783,7 @@ internal unsafe interface INativeNetTraceApi
 {
     uint StartTrace(out ulong traceHandle, string instanceName, nint properties);
     uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword);
-    ulong OpenTrace(ref NativeEtwNetworkProvider.NetEtwEventTraceLogfileW logfile, out int lastWin32Error);
+    ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error);
     uint ProcessTrace(ulong consumerHandle);
     uint CloseTrace(ulong consumerHandle);
 }
@@ -1463,10 +1463,10 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         return true;
     }
 
-    internal void ProcessDecodedEventRecord(in NetEtwEventRecord record) =>
+    internal void ProcessDecodedEventRecord(in EtwEventRecord record) =>
         ProcessDecodedEventRecord(sessionContext: null, in record);
 
-    private void ProcessDecodedEventRecord(NetTraceSessionContext? sessionContext, in NetEtwEventRecord record)
+    private void ProcessDecodedEventRecord(NetTraceSessionContext? sessionContext, in EtwEventRecord record)
     {
         if (sessionContext is not null && Volatile.Read(ref sessionContext.StopRequested) != 0)
         {
@@ -1721,11 +1721,11 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
 
             try
             {
-                NetEtwEventTraceLogfileW logfile = default;
+                EtwEventTraceLogfileW logfile = default;
                 logfile.LoggerName = loggerNamePtr;
                 logfile.ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord;
-                logfile.BufferCallback = (nint)(delegate* unmanaged[Stdcall]<NetEtwEventTraceLogfileW*, uint>)&OnNativeBufferCallback;
-                logfile.EventRecordCallback = (nint)(delegate* unmanaged[Stdcall]<NetEtwEventRecord*, void>)&OnNativeEventRecord;
+                logfile.BufferCallback = (nint)(delegate* unmanaged[Stdcall]<EtwEventTraceLogfileW*, uint>)&OnNativeBufferCallback;
+                logfile.EventRecordCallback = (nint)(delegate* unmanaged[Stdcall]<EtwEventRecord*, void>)&OnNativeEventRecord;
                 logfile.Context = GCHandle.ToIntPtr(ctxHandle);
 
                 ulong consumerHandle = _traceApi.OpenTrace(ref logfile, out int openErr);
@@ -1948,36 +1948,7 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
             return (false, 0u);
         }
 
-        int propsSize = sizeof(Win32PipeInterop.EventTraceProperties);
-        int nameBytes = (session.SessionName.Length + 2) * 2;
-        int totalSize = propsSize + nameBytes;
-        nint buf = Marshal.AllocHGlobal(totalSize);
-        try
-        {
-            new Span<byte>((void*)buf, totalSize).Clear();
-            Win32PipeInterop.EventTraceProperties props = new()
-            {
-                Wnode = new Win32PipeInterop.WnodeHeader
-                {
-                    BufferSize = (uint)totalSize,
-                    Flags = Win32PipeInterop.WnodeFlagTracedGuid
-                },
-                LoggerNameOffset = (uint)propsSize
-            };
-            Marshal.StructureToPtr(props, buf, fDeleteOld: false);
-            uint err = Win32PipeInterop.ControlTrace(session.SessionHandle, null, buf, Win32PipeInterop.EventTraceControlQuery);
-            if (err != Win32PipeInterop.ErrorSuccess)
-            {
-                return (false, 0u);
-            }
-
-            Win32PipeInterop.EventTraceProperties resultProps = Marshal.PtrToStructure<Win32PipeInterop.EventTraceProperties>(buf);
-            return (true, resultProps.EventsLost);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buf);
-        }
+        return EtwSessionHelpers.QueryEventsLost(session.SessionHandle, session.SessionName);
     }
 
     private void EstablishEventsLostBaselineLocked(NetTraceSessionContext session, NetworkExclusionGenerationState? generation)
@@ -2041,7 +2012,7 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static void OnNativeEventRecord(NetEtwEventRecord* eventRecord)
+    private static void OnNativeEventRecord(EtwEventRecord* eventRecord)
     {
         if (eventRecord is null || eventRecord->UserContext == nint.Zero)
         {
@@ -2064,7 +2035,7 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
     }
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvStdcall)])]
-    private static uint OnNativeBufferCallback(NetEtwEventTraceLogfileW* logfile)
+    private static uint OnNativeBufferCallback(EtwEventTraceLogfileW* logfile)
     {
         if (logfile is null || logfile->Context == nint.Zero)
         {
@@ -2214,9 +2185,9 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
         public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) =>
             EtwSessionHelpers.EnableTraceEx2(traceHandle, in providerId, controlCode, level, matchAnyKeyword, 0, 0, nint.Zero);
 
-        public ulong OpenTrace(ref NetEtwEventTraceLogfileW logfile, out int lastWin32Error)
+        public ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error)
         {
-            fixed (NetEtwEventTraceLogfileW* pLogfile = &logfile)
+            fixed (EtwEventTraceLogfileW* pLogfile = &logfile)
             {
                 ulong handle = EtwSessionHelpers.OpenTraceRaw((nint)pLogfile);
                 lastWin32Error = handle == InvalidProcessTraceHandle ? Marshal.GetLastPInvokeError() : 0;
@@ -2232,146 +2203,5 @@ public sealed unsafe partial class NativeEtwNetworkProvider : IDisposable
 
         public uint CloseTrace(ulong consumerHandle) =>
             EtwSessionHelpers.CloseTrace(consumerHandle);
-    }
-
-    // Windows SDK x64 ETW structures (evntcons.h / evntrace.h / evntprov.h / timezoneapi.h)
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct NetEtwEventDescriptor
-    {
-        public ushort Id;
-        public byte Version;
-        public byte Channel;
-        public byte Level;
-        public byte Opcode;
-        public ushort Task;
-        public ulong Keyword;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct NetEtwEventHeader
-    {
-        public ushort Size;
-        public ushort HeaderType;
-        public ushort Flags;
-        public ushort EventProperty;
-        public uint ThreadId;
-        public uint ProcessId;
-        public long TimeStamp;
-        public Guid ProviderId;
-        public NetEtwEventDescriptor EventDescriptor;
-        public ulong ProcessorTime;
-        public Guid ActivityId;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct NetEtwBufferContext
-    {
-        public ushort ProcessorIndex;
-        public ushort LoggerId;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct NetEtwEventRecord
-    {
-        public NetEtwEventHeader EventHeader;
-        public NetEtwBufferContext BufferContext;
-        public ushort ExtendedDataCount;
-        public ushort UserDataLength;
-        public nint ExtendedData;
-        public nint UserData;
-        public nint UserContext;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct NetEtwSystemTime
-    {
-        public ushort Year;
-        public ushort Month;
-        public ushort DayOfWeek;
-        public ushort Day;
-        public ushort Hour;
-        public ushort Minute;
-        public ushort Second;
-        public ushort Milliseconds;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct NetEtwTimeZoneInformation
-    {
-        public int Bias;
-        public fixed char StandardName[32];
-        public NetEtwSystemTime StandardDate;
-        public int StandardBias;
-        public fixed char DaylightName[32];
-        public NetEtwSystemTime DaylightDate;
-        public int DaylightBias;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct NetEtwTraceLogfileHeader
-    {
-        public uint BufferSize;
-        public uint Version;
-        public uint ProviderVersion;
-        public uint NumberOfProcessors;
-        public long EndTime;
-        public uint TimerResolution;
-        public uint MaximumFileSize;
-        public uint LogFileMode;
-        public uint BuffersWritten;
-        public Guid LogInstanceGuid;
-        public nint LoggerName;
-        public nint LogFileName;
-        public NetEtwTimeZoneInformation TimeZone;
-        public long BootTime;
-        public long PerfFreq;
-        public long StartTime;
-        public uint ReservedFlags;
-        public uint BuffersLost;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct NetEtwEventTraceHeader
-    {
-        public ushort Size;
-        public ushort FieldTypeFlags;
-        public uint Version;
-        public uint ThreadId;
-        public uint ProcessId;
-        public long TimeStamp;
-        public Guid Guid;
-        public ulong ProcessorTime;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct NetEtwEventTrace
-    {
-        public NetEtwEventTraceHeader Header;
-        public uint InstanceId;
-        public uint ParentInstanceId;
-        public Guid ParentGuid;
-        public nint MofData;
-        public uint MofLength;
-        public NetEtwBufferContext BufferContext;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct NetEtwEventTraceLogfileW
-    {
-        public nint LogFileName;
-        public nint LoggerName;
-        public long CurrentTime;
-        public uint BuffersRead;
-        public uint ProcessTraceMode;
-        public NetEtwEventTrace CurrentEvent;
-        public NetEtwTraceLogfileHeader LogfileHeader;
-        public nint BufferCallback;
-        public uint BufferSize;
-        public uint Filled;
-        public uint EventsLost;
-        public nint EventRecordCallback;
-        public uint IsKernelTrace;
-        public nint Context;
     }
 }

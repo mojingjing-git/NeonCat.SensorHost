@@ -149,6 +149,7 @@ public static class Program
                 PipeName = customPipeName ?? SensorProtocolConstants.OfficialPipeName,
                 ServiceVersion = HostVersion,
                 HostIdentityMode = "WindowsService",
+                RestrictedServiceSid = PipeDaclBuilder.ResolveServiceAccountSid(WindowsServiceRunner.DefaultServiceName),
                 AuthorizedCapabilities = capabilities,
                 IdleSleepThresholdMs = idleSleepSeconds * 1000,
                 RequireIdentificationSqos = true,

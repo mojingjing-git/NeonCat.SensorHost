@@ -14,35 +14,36 @@ public sealed class NativeEtwFpsAndAggregatorTests
     {
         Assert.True(IntPtr.Size == 8, "ETW layout test requires x64 process.");
 
-        Assert.Equal(112, sizeof(NativeEtwFpsProvider.EtwEventRecord));
-        Assert.Equal(80, sizeof(NativeEtwFpsProvider.EtwEventHeader));
-        Assert.Equal(16, sizeof(NativeEtwFpsProvider.EtwEventDescriptor));
-        Assert.Equal(4, sizeof(NativeEtwFpsProvider.EtwBufferContext));
-        Assert.Equal(448, sizeof(NativeEtwFpsProvider.EtwEventTraceLogfileW));
-        Assert.Equal(280, sizeof(NativeEtwFpsProvider.EtwTraceLogfileHeader));
-        Assert.Equal(88, sizeof(NativeEtwFpsProvider.EtwEventTrace));
-        Assert.Equal(48, sizeof(NativeEtwFpsProvider.EtwEventTraceHeader));
-        Assert.Equal(172, sizeof(NativeEtwFpsProvider.EtwTimeZoneInformation));
+        Assert.Equal(112, sizeof(EtwEventRecord));
+        Assert.Equal(80, sizeof(EtwEventHeader));
+        Assert.Equal(16, sizeof(EtwEventDescriptor));
+        Assert.Equal(4, sizeof(EtwBufferContext));
+        Assert.Equal(448, sizeof(EtwEventTraceLogfileW));
+        Assert.Equal(280, sizeof(EtwTraceLogfileHeader));
+        Assert.Equal(88, sizeof(EtwEventTrace));
+        Assert.Equal(48, sizeof(EtwEventTraceHeader));
+        Assert.Equal(172, sizeof(EtwTimeZoneInformation));
+        Assert.Equal(16, sizeof(EtwSystemTime));
         Assert.Equal(120, sizeof(Win32PipeInterop.EventTraceProperties));
 
         // EVENT_RECORD offsets (Windows SDK 10.0.22621.0 evntcons.h)
-        Assert.Equal(0, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventRecord>(nameof(NativeEtwFpsProvider.EtwEventRecord.EventHeader)).ToInt32());
-        Assert.Equal(12, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventHeader>(nameof(NativeEtwFpsProvider.EtwEventHeader.ProcessId)).ToInt32());
-        Assert.Equal(16, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventHeader>(nameof(NativeEtwFpsProvider.EtwEventHeader.TimeStamp)).ToInt32());
-        Assert.Equal(24, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventHeader>(nameof(NativeEtwFpsProvider.EtwEventHeader.ProviderId)).ToInt32());
-        Assert.Equal(40, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventHeader>(nameof(NativeEtwFpsProvider.EtwEventHeader.EventDescriptor)).ToInt32());
-        Assert.Equal(86, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventRecord>(nameof(NativeEtwFpsProvider.EtwEventRecord.UserDataLength)).ToInt32());
-        Assert.Equal(96, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventRecord>(nameof(NativeEtwFpsProvider.EtwEventRecord.UserData)).ToInt32());
-        Assert.Equal(104, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventRecord>(nameof(NativeEtwFpsProvider.EtwEventRecord.UserContext)).ToInt32());
+        Assert.Equal(0, Marshal.OffsetOf<EtwEventRecord>(nameof(EtwEventRecord.EventHeader)).ToInt32());
+        Assert.Equal(12, Marshal.OffsetOf<EtwEventHeader>(nameof(EtwEventHeader.ProcessId)).ToInt32());
+        Assert.Equal(16, Marshal.OffsetOf<EtwEventHeader>(nameof(EtwEventHeader.TimeStamp)).ToInt32());
+        Assert.Equal(24, Marshal.OffsetOf<EtwEventHeader>(nameof(EtwEventHeader.ProviderId)).ToInt32());
+        Assert.Equal(40, Marshal.OffsetOf<EtwEventHeader>(nameof(EtwEventHeader.EventDescriptor)).ToInt32());
+        Assert.Equal(86, Marshal.OffsetOf<EtwEventRecord>(nameof(EtwEventRecord.UserDataLength)).ToInt32());
+        Assert.Equal(96, Marshal.OffsetOf<EtwEventRecord>(nameof(EtwEventRecord.UserData)).ToInt32());
+        Assert.Equal(104, Marshal.OffsetOf<EtwEventRecord>(nameof(EtwEventRecord.UserContext)).ToInt32());
 
         // EVENT_TRACE_LOGFILEW offsets (Windows SDK 10.0.22621.0 evntrace.h)
-        Assert.Equal(8, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventTraceLogfileW>(nameof(NativeEtwFpsProvider.EtwEventTraceLogfileW.LoggerName)).ToInt32());
-        Assert.Equal(28, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventTraceLogfileW>(nameof(NativeEtwFpsProvider.EtwEventTraceLogfileW.ProcessTraceMode)).ToInt32());
-        Assert.Equal(32, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventTraceLogfileW>(nameof(NativeEtwFpsProvider.EtwEventTraceLogfileW.CurrentEvent)).ToInt32());
-        Assert.Equal(120, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventTraceLogfileW>(nameof(NativeEtwFpsProvider.EtwEventTraceLogfileW.LogfileHeader)).ToInt32());
-        Assert.Equal(400, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventTraceLogfileW>(nameof(NativeEtwFpsProvider.EtwEventTraceLogfileW.BufferCallback)).ToInt32());
-        Assert.Equal(424, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventTraceLogfileW>(nameof(NativeEtwFpsProvider.EtwEventTraceLogfileW.EventRecordCallback)).ToInt32());
-        Assert.Equal(440, Marshal.OffsetOf<NativeEtwFpsProvider.EtwEventTraceLogfileW>(nameof(NativeEtwFpsProvider.EtwEventTraceLogfileW.Context)).ToInt32());
+        Assert.Equal(8, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.LoggerName)).ToInt32());
+        Assert.Equal(28, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.ProcessTraceMode)).ToInt32());
+        Assert.Equal(32, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.CurrentEvent)).ToInt32());
+        Assert.Equal(120, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.LogfileHeader)).ToInt32());
+        Assert.Equal(400, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.BufferCallback)).ToInt32());
+        Assert.Equal(424, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.EventRecordCallback)).ToInt32());
+        Assert.Equal(440, Marshal.OffsetOf<EtwEventTraceLogfileW>(nameof(EtwEventTraceLogfileW.Context)).ToInt32());
     }
 
     [Fact]
@@ -375,7 +376,7 @@ public sealed class NativeEtwFpsAndAggregatorTests
         public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) =>
             Win32PipeInterop.ErrorSuccess;
 
-        public ulong OpenTrace(ref NativeEtwFpsProvider.EtwEventTraceLogfileW logfile, out int lastWin32Error)
+        public ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error)
         {
             lastWin32Error = 0;
             lock (_gate)
@@ -410,9 +411,9 @@ public sealed class NativeEtwFpsAndAggregatorTests
 
                 if (bufCb != nint.Zero && ctx != nint.Zero)
                 {
-                    NativeEtwFpsProvider.EtwEventTraceLogfileW lf = default;
+                    EtwEventTraceLogfileW lf = default;
                     lf.Context = ctx;
-                    var fn = (delegate* unmanaged[Stdcall]<NativeEtwFpsProvider.EtwEventTraceLogfileW*, uint>)bufCb;
+                    var fn = (delegate* unmanaged[Stdcall]<EtwEventTraceLogfileW*, uint>)bufCb;
                     _ = fn(&lf);
                 }
 
@@ -459,14 +460,14 @@ public sealed class NativeEtwFpsAndAggregatorTests
                 return;
             }
 
-            NativeEtwFpsProvider.EtwEventRecord rec = default;
+            EtwEventRecord rec = default;
             rec.EventHeader.ProcessId = processId;
             rec.EventHeader.TimeStamp = qpcTimestamp;
             rec.EventHeader.ProviderId = NativeEtwFpsProvider.MicrosoftWindowsDxgiProviderGuid;
             rec.EventHeader.EventDescriptor.Id = NativeEtwFpsProvider.DxgiPresentStartEventId;
             rec.UserContext = ctx;
 
-            var fn = (delegate* unmanaged[Stdcall]<NativeEtwFpsProvider.EtwEventRecord*, void>)cb;
+            var fn = (delegate* unmanaged[Stdcall]<EtwEventRecord*, void>)cb;
             fn(&rec);
         }
     }

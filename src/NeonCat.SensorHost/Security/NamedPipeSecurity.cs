@@ -1,6 +1,9 @@
+using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Security.Principal;
+using System.Text;
 using Microsoft.Win32.SafeHandles;
 
 namespace NeonCat.SensorHost.Security;
@@ -81,13 +84,40 @@ public sealed class PipeSecurityDescriptorHandle : IDisposable
 public static unsafe class PipeDaclBuilder
 {
     /// <summary>
+    /// Resolves the deterministic per-service SID (NT SERVICE\&lt;serviceName&gt;, S-1-5-80-...).
+    /// </summary>
+    public static SecurityIdentifier ResolveServiceAccountSid(string serviceName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(serviceName);
+        try
+        {
+            return (SecurityIdentifier)new NTAccount($@"NT SERVICE\{serviceName}").Translate(typeof(SecurityIdentifier));
+        }
+        catch (IdentityNotMappedException)
+        {
+            byte[] nameUtf16Upper = Encoding.Unicode.GetBytes(serviceName.ToUpperInvariant());
+            byte[] sha1 = SHA1.HashData(nameUtf16Upper);
+            uint s0 = BinaryPrimitives.ReadUInt32LittleEndian(sha1.AsSpan(0, 4));
+            uint s1 = BinaryPrimitives.ReadUInt32LittleEndian(sha1.AsSpan(4, 4));
+            uint s2 = BinaryPrimitives.ReadUInt32LittleEndian(sha1.AsSpan(8, 4));
+            uint s3 = BinaryPrimitives.ReadUInt32LittleEndian(sha1.AsSpan(12, 4));
+            uint s4 = BinaryPrimitives.ReadUInt32LittleEndian(sha1.AsSpan(16, 4));
+            return new SecurityIdentifier($"S-1-5-80-{s0}-{s1}-{s2}-{s3}-{s4}");
+        }
+    }
+
+    /// <summary>
     /// Builds an explicit SE_DACL_PROTECTED Win32 SECURITY_DESCRIPTOR with distinct Owner/Service and Client ACEs:
-    /// - Owner/Service SID: FILE_ALL_ACCESS (0x001F01FF), including FILE_CREATE_PIPE_INSTANCE (0x0004).
+    /// - Owner SID: actual process/service token identity so CreateNamedPipeW always succeeds.
+    /// - Server ACE(s): FILE_ALL_ACCESS (0x001F01FF), including FILE_CREATE_PIPE_INSTANCE (0x0004).
+    ///   When running as RestrictedLocalService (owner=LocalService + explicit serviceSid=NT SERVICE\NeonCatSensorHost),
+    ///   ONLY the dedicated per-service SID receives FILE_ALL_ACCESS so other LocalService services cannot access or squat the pipe.
     /// - Authorized Client SID: ONLY FILE_READ_DATA | FILE_WRITE_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE (0x00100083).
     /// </summary>
     public static PipeSecurityDescriptorHandle BuildSensorHostPipeDescriptor(
         SecurityIdentifier ownerServiceSid,
-        SecurityIdentifier authorizedClientSid)
+        SecurityIdentifier authorizedClientSid,
+        SecurityIdentifier? restrictedServiceSid = null)
     {
         ArgumentNullException.ThrowIfNull(ownerServiceSid);
         ArgumentNullException.ThrowIfNull(authorizedClientSid);
@@ -97,13 +127,35 @@ public static unsafe class PipeDaclBuilder
             throw new ArgumentException("Owner/Service SID and Authorized Client SID must be distinct subjects.");
         }
 
+        List<(SecurityIdentifier Sid, uint AccessMask)> aces = [];
+        if (restrictedServiceSid is not null)
+        {
+            if (restrictedServiceSid.Equals(authorizedClientSid))
+            {
+                throw new ArgumentException("Restricted Service SID and Authorized Client SID must be distinct subjects.");
+            }
+
+            bool ownerIsSharedServiceAccount =
+                ownerServiceSid.IsWellKnown(WellKnownSidType.LocalServiceSid) ||
+                ownerServiceSid.IsWellKnown(WellKnownSidType.NetworkServiceSid);
+
+            if (!ownerIsSharedServiceAccount && !ownerServiceSid.Equals(restrictedServiceSid))
+            {
+                aces.Add((ownerServiceSid, Win32PipeInterop.FileAllAccess));
+            }
+
+            aces.Add((restrictedServiceSid, Win32PipeInterop.FileAllAccess));
+        }
+        else
+        {
+            aces.Add((ownerServiceSid, Win32PipeInterop.FileAllAccess));
+        }
+
+        aces.Add((authorizedClientSid, Win32PipeInterop.AuthorizedClientPipeDaclMask));
+
         return BuildDescriptorCore(
             ownerSid: ownerServiceSid,
-            aces:
-            [
-                (ownerServiceSid, Win32PipeInterop.FileAllAccess),
-                (authorizedClientSid, Win32PipeInterop.AuthorizedClientPipeDaclMask)
-            ]);
+            aces: aces);
     }
 
     /// <summary>

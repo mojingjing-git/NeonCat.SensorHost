@@ -746,7 +746,7 @@ public sealed class SensorHostContractAndRecoveryTests
             lock (_gate) { traceHandle = ++_nextHandle; return Win32PipeInterop.ErrorSuccess; }
         }
         public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) => Win32PipeInterop.ErrorSuccess;
-        public ulong OpenTrace(ref NativeEtwNetworkProvider.NetEtwEventTraceLogfileW logfile, out int lastWin32Error)
+        public ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error)
         {
             lastWin32Error = 0;
             lock (_gate)
@@ -788,7 +788,7 @@ public sealed class SensorHostContractAndRecoveryTests
             lock (_gate) { traceHandle = ++_nextHandle; return Win32PipeInterop.ErrorSuccess; }
         }
         public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) => Win32PipeInterop.ErrorSuccess;
-        public ulong OpenTrace(ref NativeEtwFpsProvider.EtwEventTraceLogfileW logfile, out int lastWin32Error)
+        public ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error)
         {
             lastWin32Error = 0;
             lock (_gate)

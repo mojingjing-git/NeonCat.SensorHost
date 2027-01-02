@@ -466,7 +466,7 @@ internal unsafe interface INativeFpsTraceApi
 {
     uint StartTrace(out ulong traceHandle, string instanceName, nint properties);
     uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword);
-    ulong OpenTrace(ref NativeEtwFpsProvider.EtwEventTraceLogfileW logfile, out int lastWin32Error);
+    ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error);
     uint ProcessTrace(ulong consumerHandle);
     uint CloseTrace(ulong consumerHandle);
 }
@@ -974,70 +974,12 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
                     "NO_ACTIVE_INTERACTIVE_GAME_PRESENT");
             }
 
-            DeviceDescriptor anonGameDevice = new(
-                DeviceId: "game:foreground",
-                Kind: "game_session",
-                Name: "Interactive Foreground Render Session",
-                Vendor: "Windows.NativeETW",
-                VendorId: 0,
-                DeviceIdHex: 0,
-                AdapterLuid: null,
-                PciBus: null,
-                PciDevice: null,
-                PciFunction: null,
-                IsDiscrete: false,
-                DedicatedVramMiB: null,
-                PowerState: "Active");
-
-            List<MetricSample> samples = new(requestedMetricIds.Count);
-            foreach (string metricId in requestedMetricIds)
-            {
-                samples.Add(metricId switch
-                {
-                    SensorMetricCatalog.GameFps => new MetricSample(
-                        MetricId: SensorMetricCatalog.GameFps,
-                        DeviceId: "game:foreground",
-                        Source: ProviderSource,
-                        Value: Math.Round(metrics.Fps, 1),
-                        Unit: "fps",
-                        Quality: SampleQuality.Good,
-                        Availability: MetricAvailability.Available,
-                        Reason: null,
-                        MonotonicTimestampMs: monotonicTimestampMs),
-                    SensorMetricCatalog.GameFrameTimeMs => new MetricSample(
-                        MetricId: SensorMetricCatalog.GameFrameTimeMs,
-                        DeviceId: "game:foreground",
-                        Source: ProviderSource,
-                        Value: Math.Round(metrics.AverageFrameTimeMs, 2),
-                        Unit: "ms",
-                        Quality: SampleQuality.Good,
-                        Availability: MetricAvailability.Available,
-                        Reason: null,
-                        MonotonicTimestampMs: monotonicTimestampMs),
-                    SensorMetricCatalog.GameFrameTimeP99Ms => new MetricSample(
-                        MetricId: SensorMetricCatalog.GameFrameTimeP99Ms,
-                        DeviceId: "game:foreground",
-                        Source: ProviderSource,
-                        Value: Math.Round(metrics.P99FrameTimeMs, 2),
-                        Unit: "ms",
-                        Quality: SampleQuality.Good,
-                        Availability: MetricAvailability.Available,
-                        Reason: null,
-                        MonotonicTimestampMs: monotonicTimestampMs),
-                    _ => new MetricSample(
-                        MetricId: metricId,
-                        DeviceId: "game:foreground",
-                        Source: ProviderSource,
-                        Value: null,
-                        Unit: null,
-                        Quality: SampleQuality.Missing,
-                        Availability: MetricAvailability.Unsupported,
-                        Reason: "UNSUPPORTED_METRIC",
-                        MonotonicTimestampMs: monotonicTimestampMs)
-                });
-            }
-
-            return new ProviderSampleSnapshot([anonGameDevice], samples);
+            return EtwSessionHelpers.BuildFpsSampleSnapshot(
+                requestedMetricIds,
+                metrics,
+                deviceVendor: "Windows.NativeETW",
+                providerSource: ProviderSource,
+                monotonicTimestampMs: monotonicTimestampMs);
         }
     }
 
@@ -1323,36 +1265,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
             return (false, 0u);
         }
 
-        int propsSize = sizeof(Win32PipeInterop.EventTraceProperties);
-        int nameBytes = (session.SessionName.Length + 2) * 2;
-        int totalSize = propsSize + nameBytes;
-        nint buf = Marshal.AllocHGlobal(totalSize);
-        try
-        {
-            new Span<byte>((void*)buf, totalSize).Clear();
-            Win32PipeInterop.EventTraceProperties props = new()
-            {
-                Wnode = new Win32PipeInterop.WnodeHeader
-                {
-                    BufferSize = (uint)totalSize,
-                    Flags = Win32PipeInterop.WnodeFlagTracedGuid
-                },
-                LoggerNameOffset = (uint)propsSize
-            };
-            Marshal.StructureToPtr(props, buf, fDeleteOld: false);
-            uint err = Win32PipeInterop.ControlTrace(session.SessionHandle, null, buf, Win32PipeInterop.EventTraceControlQuery);
-            if (err != Win32PipeInterop.ErrorSuccess)
-            {
-                return (false, 0u);
-            }
-
-            Win32PipeInterop.EventTraceProperties resultProps = Marshal.PtrToStructure<Win32PipeInterop.EventTraceProperties>(buf);
-            return (true, resultProps.EventsLost);
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buf);
-        }
+        return EtwSessionHelpers.QueryEventsLost(session.SessionHandle, session.SessionName);
     }
 
     private void EstablishEventsLostBaselineLocked(FpsTraceSessionContext session)
@@ -1426,25 +1339,13 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         IReadOnlyCollection<string> requestedMetricIds,
         long monotonicTimestampMs,
         MetricAvailability availability,
-        string reason)
-    {
-        List<MetricSample> samples = new(requestedMetricIds.Count);
-        foreach (string metricId in requestedMetricIds)
-        {
-            samples.Add(new MetricSample(
-                MetricId: metricId,
-                DeviceId: "game:foreground",
-                Source: ProviderSource,
-                Value: null,
-                Unit: metricId == SensorMetricCatalog.GameFps ? "fps" : "ms",
-                Quality: SampleQuality.Missing,
-                Availability: availability,
-                Reason: reason,
-                MonotonicTimestampMs: monotonicTimestampMs));
-        }
-
-        return new ProviderSampleSnapshot([], samples);
-    }
+        string reason) =>
+        EtwSessionHelpers.BuildUnavailableFpsSnapshot(
+            requestedMetricIds,
+            ProviderSource,
+            monotonicTimestampMs,
+            availability,
+            reason);
 
     public void Dispose()
     {
@@ -1499,146 +1400,5 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
         public uint CloseTrace(ulong consumerHandle) =>
             EtwSessionHelpers.CloseTrace(consumerHandle);
-    }
-
-    // Windows SDK x64 ETW structures (evntcons.h / evntrace.h / evntprov.h / timezoneapi.h)
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct EtwEventDescriptor
-    {
-        public ushort Id;
-        public byte Version;
-        public byte Channel;
-        public byte Level;
-        public byte Opcode;
-        public ushort Task;
-        public ulong Keyword;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct EtwEventHeader
-    {
-        public ushort Size;
-        public ushort HeaderType;
-        public ushort Flags;
-        public ushort EventProperty;
-        public uint ThreadId;
-        public uint ProcessId;
-        public long TimeStamp;
-        public Guid ProviderId;
-        public EtwEventDescriptor EventDescriptor;
-        public ulong ProcessorTime;
-        public Guid ActivityId;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct EtwBufferContext
-    {
-        public ushort ProcessorIndex;
-        public ushort LoggerId;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct EtwEventRecord
-    {
-        public EtwEventHeader EventHeader;
-        public EtwBufferContext BufferContext;
-        public ushort ExtendedDataCount;
-        public ushort UserDataLength;
-        public nint ExtendedData;
-        public nint UserData;
-        public nint UserContext;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct EtwSystemTime
-    {
-        public ushort Year;
-        public ushort Month;
-        public ushort DayOfWeek;
-        public ushort Day;
-        public ushort Hour;
-        public ushort Minute;
-        public ushort Second;
-        public ushort Milliseconds;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal unsafe struct EtwTimeZoneInformation
-    {
-        public int Bias;
-        public fixed char StandardName[32];
-        public EtwSystemTime StandardDate;
-        public int StandardBias;
-        public fixed char DaylightName[32];
-        public EtwSystemTime DaylightDate;
-        public int DaylightBias;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct EtwTraceLogfileHeader
-    {
-        public uint BufferSize;
-        public uint Version;
-        public uint ProviderVersion;
-        public uint NumberOfProcessors;
-        public long EndTime;
-        public uint TimerResolution;
-        public uint MaximumFileSize;
-        public uint LogFileMode;
-        public uint BuffersWritten;
-        public Guid LogInstanceGuid;
-        public nint LoggerName;
-        public nint LogFileName;
-        public EtwTimeZoneInformation TimeZone;
-        public long BootTime;
-        public long PerfFreq;
-        public long StartTime;
-        public uint ReservedFlags;
-        public uint BuffersLost;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct EtwEventTraceHeader
-    {
-        public ushort Size;
-        public ushort FieldTypeFlags;
-        public uint Version;
-        public uint ThreadId;
-        public uint ProcessId;
-        public long TimeStamp;
-        public Guid Guid;
-        public ulong ProcessorTime;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct EtwEventTrace
-    {
-        public EtwEventTraceHeader Header;
-        public uint InstanceId;
-        public uint ParentInstanceId;
-        public Guid ParentGuid;
-        public nint MofData;
-        public uint MofLength;
-        public EtwBufferContext BufferContext;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    internal struct EtwEventTraceLogfileW
-    {
-        public nint LogFileName;
-        public nint LoggerName;
-        public long CurrentTime;
-        public uint BuffersRead;
-        public uint ProcessTraceMode;
-        public EtwEventTrace CurrentEvent;
-        public EtwTraceLogfileHeader LogfileHeader;
-        public nint BufferCallback;
-        public uint BufferSize;
-        public uint Filled;
-        public uint EventsLost;
-        public nint EventRecordCallback;
-        public uint IsKernelTrace;
-        public nint Context;
     }
 }

@@ -13,17 +13,6 @@ public sealed record PresentMonFrameEvent(
     double FrameTimeMs,
     long MonotonicTimestampMs);
 
-public interface IEtwSessionController
-{
-    bool TryStopSession(string sessionName);
-    IReadOnlyList<string> CleanupOrphanSessions(string sessionPrefix, int currentProcessId);
-}
-
-public interface IInteractiveSessionFilter
-{
-    bool IsInteractiveUserProcess(uint processId, string? processName);
-}
-
 public interface IPresentMonProcessHandle : IDisposable
 {
     bool IsRunning { get; }
@@ -37,235 +26,6 @@ public interface IPresentMonProcessRunner
         string executablePath,
         string sessionName,
         Action<string> onStdoutLine);
-}
-
-public sealed unsafe class WindowsEtwSessionController : IEtwSessionController
-{
-    private const int MaxSessionNameChars = 128;
-
-    public bool TryStopSession(string sessionName)
-    {
-        if (string.IsNullOrWhiteSpace(sessionName))
-        {
-            return false;
-        }
-
-        int propsSize = Marshal.SizeOf<Win32PipeInterop.EventTraceProperties>();
-        int nameBytes = (MaxSessionNameChars + 1) * 2;
-        int totalSize = propsSize + nameBytes;
-        nint buffer = Marshal.AllocHGlobal(totalSize);
-
-        try
-        {
-            new Span<byte>((void*)buffer, totalSize).Clear();
-            Win32PipeInterop.EventTraceProperties props = new()
-            {
-                Wnode = new Win32PipeInterop.WnodeHeader
-                {
-                    BufferSize = (uint)totalSize,
-                    Flags = Win32PipeInterop.WnodeFlagTracedGuid
-                },
-                LoggerNameOffset = (uint)propsSize
-            };
-            Marshal.StructureToPtr(props, buffer, fDeleteOld: false);
-
-            uint err = Win32PipeInterop.ControlTrace(
-                0,
-                sessionName,
-                buffer,
-                Win32PipeInterop.EventTraceControlStop);
-
-            return err == Win32PipeInterop.ErrorSuccess;
-        }
-        finally
-        {
-            Marshal.FreeHGlobal(buffer);
-        }
-    }
-
-    public IReadOnlyList<string> CleanupOrphanSessions(string sessionPrefix, int currentProcessId)
-    {
-        List<string> stopped = [];
-
-        // Stop our own current session name first if left over from an earlier abnormal exit of same PID.
-        string ownName = $"{sessionPrefix}{currentProcessId}";
-        if (TryStopSession(ownName))
-        {
-            stopped.Add(ownName);
-        }
-
-        // Enumerate active ETW sessions via QueryAllTracesW (retrying up to 512 buffers on overflow).
-        int propsSize = Marshal.SizeOf<Win32PipeInterop.EventTraceProperties>();
-        int strBytes = 512 * 2;
-        int entrySize = propsSize + strBytes * 2;
-
-        for (int maxSessions = 64; maxSessions <= 512; maxSessions *= 2)
-        {
-            nint[] buffers = new nint[maxSessions];
-            try
-            {
-                for (int i = 0; i < maxSessions; i++)
-                {
-                    buffers[i] = Marshal.AllocHGlobal(entrySize);
-                    new Span<byte>((void*)buffers[i], entrySize).Clear();
-                    Win32PipeInterop.EventTraceProperties props = new()
-                    {
-                        Wnode = new Win32PipeInterop.WnodeHeader
-                        {
-                            BufferSize = (uint)entrySize,
-                            Flags = Win32PipeInterop.WnodeFlagTracedGuid
-                        },
-                        LoggerNameOffset = (uint)propsSize,
-                        LogFileNameOffset = (uint)(propsSize + strBytes)
-                    };
-                    Marshal.StructureToPtr(props, buffers[i], fDeleteOld: false);
-                }
-
-                fixed (nint* pArray = buffers)
-                {
-                    uint status = Win32PipeInterop.QueryAllTraces(pArray, (uint)maxSessions, out uint count);
-                    if ((status == Win32PipeInterop.ErrorMoreData ||
-                         status == Win32PipeInterop.ErrorInsufficientBuffer ||
-                         count > (uint)maxSessions) &&
-                        maxSessions < 512)
-                    {
-                        continue;
-                    }
-
-                    if (status != Win32PipeInterop.ErrorSuccess &&
-                        status != Win32PipeInterop.ErrorMoreData &&
-                        status != Win32PipeInterop.ErrorInsufficientBuffer)
-                    {
-                        return stopped;
-                    }
-
-                    uint inspectCount = Math.Min(count, (uint)maxSessions);
-                    for (uint i = 0; i < inspectCount; i++)
-                    {
-                        Win32PipeInterop.EventTraceProperties p =
-                            Marshal.PtrToStructure<Win32PipeInterop.EventTraceProperties>(buffers[i]);
-                        if (p.LoggerNameOffset == 0 || p.LoggerNameOffset >= (uint)entrySize)
-                        {
-                            continue;
-                        }
-
-                        string? name = Marshal.PtrToStringUni(buffers[i] + (nint)p.LoggerNameOffset);
-                        if (string.IsNullOrWhiteSpace(name) ||
-                            !name.StartsWith(sessionPrefix, StringComparison.OrdinalIgnoreCase))
-                        {
-                            continue;
-                        }
-
-                        string suffix = name[sessionPrefix.Length..];
-                        int underscoreIdx = suffix.IndexOf('_');
-                        ReadOnlySpan<char> pidPart = underscoreIdx >= 0 ? suffix.AsSpan(0, underscoreIdx) : suffix.AsSpan();
-                        if (int.TryParse(pidPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out int ownerPid) &&
-                            ownerPid != currentProcessId &&
-                            !IsProcessAlive(ownerPid))
-                        {
-                            if (TryStopSession(name))
-                            {
-                                stopped.Add(name);
-                            }
-                        }
-                    }
-
-                    return stopped;
-                }
-            }
-            finally
-            {
-                for (int i = 0; i < maxSessions; i++)
-                {
-                    if (buffers[i] != nint.Zero)
-                    {
-                        Marshal.FreeHGlobal(buffers[i]);
-                    }
-                }
-            }
-        }
-
-        return stopped;
-    }
-
-    private static bool IsProcessAlive(int pid)
-    {
-        try
-        {
-            using Process p = Process.GetProcessById(pid);
-            return !p.HasExited;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-}
-
-public sealed class WindowsInteractiveSessionFilter : IInteractiveSessionFilter
-{
-    private static readonly HashSet<string> ExcludedShellProcesses = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "dwm.exe",
-        "explorer.exe",
-        "ShellExperienceHost.exe",
-        "SearchHost.exe",
-        "StartMenuExperienceHost.exe",
-        "TextInputHost.exe",
-        "LockApp.exe",
-        "ApplicationFrameHost.exe",
-        "NeonCat.Desktop.exe",
-        "NeonCat.SensorHost.exe",
-        "PresentMon.exe"
-    };
-
-    private readonly Func<uint, (bool Ok, uint SessionId)> _pidToSessionResolver;
-    private readonly Func<uint> _activeInteractiveSessionResolver;
-
-    public WindowsInteractiveSessionFilter(
-        Func<uint, (bool Ok, uint SessionId)>? pidToSessionResolver = null,
-        Func<uint>? activeInteractiveSessionResolver = null)
-    {
-        _pidToSessionResolver = pidToSessionResolver ?? DefaultResolveSession;
-        _activeInteractiveSessionResolver = activeInteractiveSessionResolver ?? Win32PipeInterop.WTSGetActiveConsoleSessionId;
-    }
-
-    public bool IsInteractiveUserProcess(uint processId, string? processName)
-    {
-        if (processId == 0)
-        {
-            return false;
-        }
-
-        if (!string.IsNullOrWhiteSpace(processName))
-        {
-            string baseName = Path.GetFileName(processName);
-            if (ExcludedShellProcesses.Contains(baseName))
-            {
-                return false;
-            }
-        }
-
-        uint activeSession = _activeInteractiveSessionResolver();
-        if (activeSession == uint.MaxValue || activeSession == 0)
-        {
-            return false;
-        }
-
-        (bool ok, uint procSession) = _pidToSessionResolver(processId);
-        if (!ok || procSession == 0)
-        {
-            return false;
-        }
-
-        return procSession == activeSession;
-    }
-
-    private static (bool Ok, uint SessionId) DefaultResolveSession(uint pid)
-    {
-        bool ok = Win32PipeInterop.ProcessIdToSessionId(pid, out uint sessionId);
-        return (ok, sessionId);
-    }
 }
 
 public sealed unsafe partial class OfficialPresentMonProcessRunner : IPresentMonProcessRunner
@@ -959,7 +719,10 @@ public sealed class PresentMonFpsProvider : ISensorProvider
 
             if (!binaryAvailable)
             {
-                stopNativeFallback = StopCaptureLocked();
+                if (!_usingNativeFallback)
+                {
+                    stopNativeFallback = StopCaptureLocked();
+                }
                 _usingNativeFallback = true;
                 delegateToNativeFallback = true;
             }
@@ -1263,71 +1026,12 @@ public sealed class PresentMonFpsProvider : ISensorProvider
                 unavailableReason);
         }
 
-        // Anonymized device descriptor: never emits executable path, command line, or window title.
-        DeviceDescriptor anonGameDevice = new(
-            DeviceId: "game:foreground",
-            Kind: "game_session",
-            Name: "Interactive Foreground Render Session",
-            Vendor: "PresentMon.ETW",
-            VendorId: 0,
-            DeviceIdHex: 0,
-            AdapterLuid: null,
-            PciBus: null,
-            PciDevice: null,
-            PciFunction: null,
-            IsDiscrete: false,
-            DedicatedVramMiB: null,
-            PowerState: "Active");
-
-        List<MetricSample> samples = new(requestedMetricIds.Count);
-        foreach (string metricId in requestedMetricIds)
-        {
-            samples.Add(metricId switch
-            {
-                SensorMetricCatalog.GameFps => new MetricSample(
-                    MetricId: SensorMetricCatalog.GameFps,
-                    DeviceId: "game:foreground",
-                    Source: ProviderSource,
-                    Value: Math.Round(metrics!.Fps, 1),
-                    Unit: "fps",
-                    Quality: SampleQuality.Good,
-                    Availability: MetricAvailability.Available,
-                    Reason: null,
-                    MonotonicTimestampMs: monotonicTimestampMs),
-                SensorMetricCatalog.GameFrameTimeMs => new MetricSample(
-                    MetricId: SensorMetricCatalog.GameFrameTimeMs,
-                    DeviceId: "game:foreground",
-                    Source: ProviderSource,
-                    Value: Math.Round(metrics!.AverageFrameTimeMs, 2),
-                    Unit: "ms",
-                    Quality: SampleQuality.Good,
-                    Availability: MetricAvailability.Available,
-                    Reason: null,
-                    MonotonicTimestampMs: monotonicTimestampMs),
-                SensorMetricCatalog.GameFrameTimeP99Ms => new MetricSample(
-                    MetricId: SensorMetricCatalog.GameFrameTimeP99Ms,
-                    DeviceId: "game:foreground",
-                    Source: ProviderSource,
-                    Value: Math.Round(metrics!.P99FrameTimeMs, 2),
-                    Unit: "ms",
-                    Quality: SampleQuality.Good,
-                    Availability: MetricAvailability.Available,
-                    Reason: null,
-                    MonotonicTimestampMs: monotonicTimestampMs),
-                _ => new MetricSample(
-                    MetricId: metricId,
-                    DeviceId: "game:foreground",
-                    Source: ProviderSource,
-                    Value: null,
-                    Unit: null,
-                    Quality: SampleQuality.Missing,
-                    Availability: MetricAvailability.Unsupported,
-                    Reason: "UNSUPPORTED_METRIC",
-                    MonotonicTimestampMs: monotonicTimestampMs)
-            });
-        }
-
-        return new ProviderSampleSnapshot([anonGameDevice], samples);
+        return EtwSessionHelpers.BuildFpsSampleSnapshot(
+            requestedMetricIds,
+            metrics!,
+            deviceVendor: "PresentMon.ETW",
+            providerSource: ProviderSource,
+            monotonicTimestampMs: monotonicTimestampMs);
     }
 
     /// <summary>
@@ -1537,25 +1241,13 @@ public sealed class PresentMonFpsProvider : ISensorProvider
         IReadOnlyCollection<string> requestedMetricIds,
         long monotonicTimestampMs,
         MetricAvailability availability,
-        string reason)
-    {
-        List<MetricSample> samples = new(requestedMetricIds.Count);
-        foreach (string metricId in requestedMetricIds)
-        {
-            samples.Add(new MetricSample(
-                MetricId: metricId,
-                DeviceId: "game:foreground",
-                Source: ProviderSource,
-                Value: null,
-                Unit: metricId == SensorMetricCatalog.GameFps ? "fps" : "ms",
-                Quality: SampleQuality.Missing,
-                Availability: availability,
-                Reason: reason,
-                MonotonicTimestampMs: monotonicTimestampMs));
-        }
-
-        return new ProviderSampleSnapshot(Array.Empty<DeviceDescriptor>(), samples);
-    }
+        string reason) =>
+        EtwSessionHelpers.BuildUnavailableFpsSnapshot(
+            requestedMetricIds,
+            ProviderSource,
+            monotonicTimestampMs,
+            availability,
+            reason);
 
     public void Dispose()
     {

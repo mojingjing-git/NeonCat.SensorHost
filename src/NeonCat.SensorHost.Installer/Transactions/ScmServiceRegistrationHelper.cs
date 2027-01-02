@@ -531,6 +531,12 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
             nint svc = Win32InstallerInterop.OpenService(scm, serviceName, Win32InstallerInterop.ServiceAllAccess);
             if (svc == nint.Zero)
             {
+                int openErr = Marshal.GetLastPInvokeError();
+                if (openErr != Win32InstallerInterop.ErrorServiceDoesNotExist)
+                {
+                    throw new Win32Exception(openErr, $"OpenServiceW('{serviceName}') failed.");
+                }
+
                 svc = Win32InstallerInterop.CreateService(
                     scm,
                     serviceName,
@@ -685,13 +691,28 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
             throw new Win32Exception(Marshal.GetLastPInvokeError(), "OpenSCManagerW failed.");
         }
 
+        string? liveBinaryCmd = null;
+        bool serviceExisted = false;
         try
         {
-            nint svc = Win32InstallerInterop.OpenService(scm, serviceName, Win32InstallerInterop.ServiceChangeConfig);
-            if (svc != nint.Zero)
+            nint svc = Win32InstallerInterop.OpenService(
+                scm,
+                serviceName,
+                Win32InstallerInterop.ServiceChangeConfig | Win32InstallerInterop.ServiceQueryConfig);
+            if (svc == nint.Zero)
             {
+                int err = Marshal.GetLastPInvokeError();
+                if (err != Win32InstallerInterop.ErrorServiceDoesNotExist)
+                {
+                    throw new Win32Exception(err, $"OpenServiceW('{serviceName}') failed.");
+                }
+            }
+            else
+            {
+                serviceExisted = true;
                 try
                 {
+                    liveBinaryCmd = QueryServiceBinaryCommandLine(svc);
                     if (!Win32InstallerInterop.ChangeServiceConfig(
                             svc,
                             Win32InstallerInterop.ServiceNoChange,
@@ -714,18 +735,50 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
         }
 
         ServiceRegistrationRecord? existing = ReadRegistration();
-        ServiceRegistrationRecord updated = (existing ?? new ServiceRegistrationRecord(
-            serviceName, ScmServiceRegistrationHelper.DefaultDisplayName, "unknown", 0, string.Empty,
-            @"NT AUTHORITY\LocalService", Win32InstallerInterop.ServiceSidTypeRestricted, true,
-            SensorHostInstallLifecycleState.Disabled, "Stopped", DateTimeOffset.UtcNow.ToString("O"))) with
+        if (existing is not null)
         {
-            LifecycleState = SensorHostInstallLifecycleState.Disabled,
-            RuntimeState = "Stopped",
-            UpdatedAtUtc = DateTimeOffset.UtcNow.ToString("O")
-        };
+            ServiceRegistrationRecord updated = existing with
+            {
+                LifecycleState = SensorHostInstallLifecycleState.Disabled,
+                RuntimeState = "Stopped",
+                UpdatedAtUtc = DateTimeOffset.UtcNow.ToString("O")
+            };
+            SaveRecord(updated);
+            return updated;
+        }
 
-        SaveRecord(updated);
-        return updated;
+        if (serviceExisted && !string.IsNullOrWhiteSpace(liveBinaryCmd))
+        {
+            ServiceRegistrationRecord recovered = new(
+                serviceName,
+                ScmServiceRegistrationHelper.DefaultDisplayName,
+                "unknown",
+                0,
+                liveBinaryCmd,
+                @"NT AUTHORITY\LocalService",
+                Win32InstallerInterop.ServiceSidTypeRestricted,
+                true,
+                SensorHostInstallLifecycleState.Disabled,
+                "Stopped",
+                DateTimeOffset.UtcNow.ToString("O"));
+            SaveRecord(recovered);
+            return recovered;
+        }
+
+        // Never fabricate and persist a service-config.json with an empty QuotedBinaryCommandLine
+        // when no registration exists in either local state or live SCM.
+        return new ServiceRegistrationRecord(
+            serviceName,
+            ScmServiceRegistrationHelper.DefaultDisplayName,
+            "unknown",
+            0,
+            string.Empty,
+            @"NT AUTHORITY\LocalService",
+            Win32InstallerInterop.ServiceSidTypeRestricted,
+            false,
+            serviceExisted ? SensorHostInstallLifecycleState.Disabled : SensorHostInstallLifecycleState.Uninstalled,
+            serviceExisted ? "Stopped" : "NotInstalled",
+            DateTimeOffset.UtcNow.ToString("O"));
     }
 
     public void DeleteService(string serviceName)
@@ -740,13 +793,25 @@ public sealed unsafe class WindowsScmServiceAdapter : IServiceControllerAdapter
         try
         {
             nint svc = Win32InstallerInterop.OpenService(scm, serviceName, Win32InstallerInterop.Delete);
-            if (svc != nint.Zero)
+            if (svc == nint.Zero)
+            {
+                int err = Marshal.GetLastPInvokeError();
+                if (err != Win32InstallerInterop.ErrorServiceDoesNotExist)
+                {
+                    throw new Win32Exception(err, $"OpenServiceW('{serviceName}') failed.");
+                }
+            }
+            else
             {
                 try
                 {
                     if (!Win32InstallerInterop.DeleteService(svc))
                     {
-                        throw new Win32Exception(Marshal.GetLastPInvokeError(), $"DeleteService('{serviceName}') failed.");
+                        int delErr = Marshal.GetLastPInvokeError();
+                        if (delErr != Win32InstallerInterop.ErrorServiceDoesNotExist)
+                        {
+                            throw new Win32Exception(delErr, $"DeleteService('{serviceName}') failed.");
+                        }
                     }
                 }
                 finally
@@ -1019,10 +1084,24 @@ public sealed class FileBackedServiceAdapter : IServiceControllerAdapter
     {
         _activeSimulatedPid = 0;
         ServiceRegistrationRecord? existing = ReadRegistration();
-        ServiceRegistrationRecord updated = (existing ?? new ServiceRegistrationRecord(
-            serviceName, ScmServiceRegistrationHelper.DefaultDisplayName, "0.0.0", 0, string.Empty,
-            @"NT AUTHORITY\LocalService", Win32InstallerInterop.ServiceSidTypeRestricted, true,
-            SensorHostInstallLifecycleState.Disabled, "Stopped", DateTimeOffset.UtcNow.ToString("O"))) with
+        if (existing is null)
+        {
+            // Never persist a synthetic record with an empty QuotedBinaryCommandLine when not installed.
+            return new ServiceRegistrationRecord(
+                serviceName,
+                ScmServiceRegistrationHelper.DefaultDisplayName,
+                "0.0.0",
+                0,
+                string.Empty,
+                @"NT AUTHORITY\LocalService",
+                Win32InstallerInterop.ServiceSidTypeRestricted,
+                false,
+                SensorHostInstallLifecycleState.Uninstalled,
+                "NotInstalled",
+                DateTimeOffset.UtcNow.ToString("O"));
+        }
+
+        ServiceRegistrationRecord updated = existing with
         {
             LifecycleState = SensorHostInstallLifecycleState.Disabled,
             RuntimeState = "Stopped",
