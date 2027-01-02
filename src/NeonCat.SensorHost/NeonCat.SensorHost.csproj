@@ -11,8 +11,16 @@
 
   <ItemGroup>
     <PackageReference Include="LibreHardwareMonitorLib" Version="0.9.6" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(UseLocalOpenSpecProjects)' != 'true'">
     <PackageReference Include="NeonCat.Contracts" Version="[0.6.4]" />
     <PackageReference Include="NeonCat.Protocol" Version="[0.6.4]" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(UseLocalOpenSpecProjects)' == 'true'">
+    <ProjectReference Include="..\..\..\NeonCat.OpenSpec\src\NeonCat.Contracts\NeonCat.Contracts.csproj" />
+    <ProjectReference Include="..\..\..\NeonCat.OpenSpec\src\NeonCat.Protocol\NeonCat.Protocol.csproj" />
   </ItemGroup>
 
   <ItemGroup>

@@ -2,7 +2,17 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <TargetFramework>net10.0-windows</TargetFramework>
-    <RuntimeIdentifiers>win-x64</RuntimeIdentifiers>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <PublishAot>true</PublishAot>
+    <IsAotCompatible>true</IsAotCompatible>
+    <EnableTrimAnalyzer>true</EnableTrimAnalyzer>
+    <EnableAotAnalyzer>true</EnableAotAnalyzer>
+    <TrimmerSingleWarn>false</TrimmerSingleWarn>
+    <ILLinkTreatWarningsAsErrors>true</ILLinkTreatWarningsAsErrors>
+    <IlcTreatWarningsAsErrors>true</IlcTreatWarningsAsErrors>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <OptimizationPreference>Size</OptimizationPreference>
+    <StripSymbols>true</StripSymbols>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
     <AssemblyName>NeonCat.SensorHost.Installer</AssemblyName>
@@ -10,9 +20,14 @@
     <Description>ECDSA P-256 signed, TOCTOU-hardened transactional installer and service manager for NeonCat.SensorHost.</Description>
   </PropertyGroup>
 
-  <ItemGroup>
+  <ItemGroup Condition="'$(UseLocalOpenSpecProjects)' != 'true'">
     <PackageReference Include="NeonCat.Contracts" Version="[0.6.4]" />
     <PackageReference Include="NeonCat.Protocol" Version="[0.6.4]" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(UseLocalOpenSpecProjects)' == 'true'">
+    <ProjectReference Include="..\..\..\NeonCat.OpenSpec\src\NeonCat.Contracts\NeonCat.Contracts.csproj" />
+    <ProjectReference Include="..\..\..\NeonCat.OpenSpec\src\NeonCat.Protocol\NeonCat.Protocol.csproj" />
   </ItemGroup>
 
   <ItemGroup>

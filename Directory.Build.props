@@ -15,4 +15,20 @@
     <ContinuousIntegrationBuild Condition="'$(Configuration)' == 'Release'">true</ContinuousIntegrationBuild>
     <PathMap>$(MSBuildThisFileDirectory)=/_/</PathMap>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(UseLocalOpenSpecProjects)' == 'true'">
+    <DefaultItemExcludes>$(DefaultItemExcludes);bin/**;obj/**</DefaultItemExcludes>
+    <NuGetLockFilePath>$(MSBuildProjectDirectory)\obj\openspec-local\packages.lock.json</NuGetLockFilePath>
+    <BaseIntermediateOutputPath>$(MSBuildProjectDirectory)\obj\openspec-local\</BaseIntermediateOutputPath>
+    <OutputPath>$(MSBuildProjectDirectory)\bin\openspec-local-$(Configuration)\</OutputPath>
+  </PropertyGroup>
+  <Target Name="ValidateLocalOpenSpecRepo"
+          BeforeTargets="Restore;CollectPackageReferences;BeforeBuild"
+          Condition="'$(UseLocalOpenSpecProjects)' == 'true'">
+    <Error Condition="!Exists('$(MSBuildThisFileDirectory)..\NeonCat.OpenSpec\src\NeonCat.Contracts\NeonCat.Contracts.csproj')"
+           Text="UseLocalOpenSpecProjects=true requires sibling project ..\NeonCat.OpenSpec\src\NeonCat.Contracts\NeonCat.Contracts.csproj." />
+    <Error Condition="!Exists('$(MSBuildThisFileDirectory)..\NeonCat.OpenSpec\src\NeonCat.Protocol\NeonCat.Protocol.csproj')"
+           Text="UseLocalOpenSpecProjects=true requires sibling project ..\NeonCat.OpenSpec\src\NeonCat.Protocol\NeonCat.Protocol.csproj." />
+    <Error Condition="!Exists('$(MSBuildThisFileDirectory)..\NeonCat.OpenSpec\src\NeonCat.ThemeSchema\NeonCat.ThemeSchema.csproj')"
+           Text="UseLocalOpenSpecProjects=true requires sibling project ..\NeonCat.OpenSpec\src\NeonCat.ThemeSchema\NeonCat.ThemeSchema.csproj." />
+  </Target>
 </Project>
