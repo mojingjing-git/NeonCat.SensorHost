@@ -58,7 +58,11 @@ public sealed class InstallerTransactionTests
             using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             using ECDsa rogue = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             string installRoot = Path.Combine(workspace, "root");
-            InstallTransactionManager mgr = new(installRoot, trusted.ExportSubjectPublicKeyInfo());
+            InstallTransactionManager mgr = new(
+                installRoot,
+                new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")),
+                new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json")),
+                trusted.ExportSubjectPublicKeyInfo());
 
             // 1. Untrusted key rejected
             string srcRogue = Path.Combine(workspace, "src-rogue");
@@ -175,6 +179,7 @@ public sealed class InstallerTransactionTests
             string installRoot = Path.Combine(workspace, "root");
             string serviceConfigPath = Path.Combine(installRoot, "state", "service-config.json");
             FileBackedServiceAdapter adapter = new(serviceConfigPath);
+            FileBackedUninstallRegistryStore arpStore = new(Path.Combine(installRoot, "state", "add-remove-programs.json"));
 
             // Verify CLI --enable parses AccountMode as null (never downgrading persisted LocalSystem)
             Assert.True(InstallerProgram.TryParseCliArguments(["--enable"], out InstallerProgram.ParsedCliOptions? bareEnable, out string? parseErr));
@@ -186,8 +191,9 @@ public sealed class InstallerTransactionTests
             SignedManifestEnvelope envV1 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV1, "1.0.0", 100, trusted, "trusted");
             InstallTransactionManager installMgr = new(
                 installRoot: installRoot,
-                pinnedPublicKeySpki: spki,
                 serviceAdapter: adapter,
+                uninstallStore: arpStore,
+                pinnedPublicKeySpki: spki,
                 serviceAccountMode: ServiceAccountMode.LocalSystemWithServiceSid);
 
             InstallExecutionResult resV1 = installMgr.ExecuteSignedInstall(srcV1, envV1, _ => new HealthCheckOutcome(true, "ok"));
@@ -198,8 +204,9 @@ public sealed class InstallerTransactionTests
             // 2. Bare --enable (serviceAccountMode == null) preserves LocalSystem
             InstallTransactionManager bareEnableMgr = new(
                 installRoot: installRoot,
-                pinnedPublicKeySpki: spki,
                 serviceAdapter: adapter,
+                uninstallStore: arpStore,
+                pinnedPublicKeySpki: spki,
                 serviceAccountMode: null);
             LifecycleActionResult reenableRes = bareEnableMgr.ReenableSensorHost();
             Assert.True(reenableRes.Succeeded);
@@ -211,8 +218,9 @@ public sealed class InstallerTransactionTests
             SignedManifestEnvelope envV2 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV2, "2.0.0", 200, trusted, "trusted");
             InstallTransactionManager failingUpgrade = new(
                 installRoot: installRoot,
-                pinnedPublicKeySpki: spki,
                 serviceAdapter: adapter,
+                uninstallStore: arpStore,
+                pinnedPublicKeySpki: spki,
                 serviceAccountMode: ServiceAccountMode.RestrictedLocalService);
             InstallExecutionResult rbRes = failingUpgrade.ExecuteSignedInstall(srcV2, envV2, _ => new HealthCheckOutcome(false, "failed"));
             Assert.False(rbRes.Succeeded);
@@ -315,14 +323,16 @@ public sealed class InstallerTransactionTests
             string installRoot = Path.Combine(workspace, "root");
             string serviceConfigPath = Path.Combine(installRoot, "state", "service-config.json");
             RecordingServiceAdapter spyAdapter = new(new FileBackedServiceAdapter(serviceConfigPath));
+            FileBackedUninstallRegistryStore arpStore = new(Path.Combine(installRoot, "state", "add-remove-programs.json"));
 
             // 1. --install --enable-etw-fps persists EnableEtwFps = true
             string srcV1 = Path.Combine(workspace, "src-v1");
             SignedManifestEnvelope envV1 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV1, "1.0.0", 100, trusted, "trusted");
             InstallTransactionManager installWithEtw = new(
                 installRoot: installRoot,
-                pinnedPublicKeySpki: spki,
                 serviceAdapter: spyAdapter,
+                uninstallStore: arpStore,
+                pinnedPublicKeySpki: spki,
                 enableEtwFps: true);
 
             InstallExecutionResult resV1 = installWithEtw.ExecuteSignedInstall(srcV1, envV1, _ => new HealthCheckOutcome(true, "ok"));
@@ -334,8 +344,9 @@ public sealed class InstallerTransactionTests
             spyAdapter.RecordedCalls.Clear();
             InstallTransactionManager bareEnableMgr = new(
                 installRoot: installRoot,
-                pinnedPublicKeySpki: spki,
                 serviceAdapter: spyAdapter,
+                uninstallStore: arpStore,
+                pinnedPublicKeySpki: spki,
                 enableEtwFps: null);
 
             LifecycleActionResult bareEnableRes = bareEnableMgr.ReenableSensorHost();
@@ -349,8 +360,9 @@ public sealed class InstallerTransactionTests
             spyAdapter.RecordedCalls.Clear();
             InstallTransactionManager disableEtwMgr = new(
                 installRoot: installRoot,
-                pinnedPublicKeySpki: spki,
                 serviceAdapter: spyAdapter,
+                uninstallStore: arpStore,
+                pinnedPublicKeySpki: spki,
                 enableEtwFps: false);
 
             LifecycleActionResult disableEtwRes = disableEtwMgr.ReenableSensorHost();
@@ -364,8 +376,9 @@ public sealed class InstallerTransactionTests
             spyAdapter.RecordedCalls.Clear();
             InstallTransactionManager enableEtwMgr = new(
                 installRoot: installRoot,
-                pinnedPublicKeySpki: spki,
                 serviceAdapter: spyAdapter,
+                uninstallStore: arpStore,
+                pinnedPublicKeySpki: spki,
                 enableEtwFps: true);
             Assert.True(enableEtwMgr.ReenableSensorHost().Succeeded);
             Assert.True(enableEtwMgr.ReadCurrentRelease()!.EnableEtwFps);
@@ -376,8 +389,9 @@ public sealed class InstallerTransactionTests
             SignedManifestEnvelope envV2 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV2, "2.0.0", 200, trusted, "trusted");
             InstallTransactionManager failingUpgradeMgr = new(
                 installRoot: installRoot,
-                pinnedPublicKeySpki: spki,
                 serviceAdapter: spyAdapter,
+                uninstallStore: arpStore,
+                pinnedPublicKeySpki: spki,
                 enableEtwFps: false);
 
             InstallExecutionResult rbRes = failingUpgradeMgr.ExecuteSignedInstall(
@@ -440,6 +454,8 @@ public sealed class InstallerTransactionTests
 
             InstallTransactionManager nonInstallerMgr = new(
                 installRoot: installRootNonInstaller,
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRootNonInstaller, "state", "service-config.json")),
+                uninstallStore: new FileBackedUninstallRegistryStore(Path.Combine(installRootNonInstaller, "state", "add-remove-programs.json")),
                 pinnedPublicKeySpki: spki,
                 serviceAccountMode: null,
                 installerExecutablePath: fakeTestHostExe,
@@ -465,6 +481,8 @@ public sealed class InstallerTransactionTests
             string installRoot = Path.Combine(workspace, "Program Files", "NeonCat.SensorHost");
             InstallTransactionManager installMgr = new(
                 installRoot: installRoot,
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")),
+                uninstallStore: new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json")),
                 pinnedPublicKeySpki: spki,
                 serviceAccountMode: null,
                 installerExecutablePath: externalInstallerExe,
@@ -489,6 +507,8 @@ public sealed class InstallerTransactionTests
             List<string> delayedDeletePaths = [];
             InstallTransactionManager selfUninstallMgr = new(
                 installRoot: installRoot,
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")),
+                uninstallStore: new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json")),
                 pinnedPublicKeySpki: spki,
                 installerExecutablePath: persistedPath,
                 currentProcessPath: persistedPath,
@@ -512,6 +532,8 @@ public sealed class InstallerTransactionTests
             string installRootExternalUninstall = Path.Combine(workspace, "root-external-uninstall");
             InstallTransactionManager extMgr = new(
                 installRoot: installRootExternalUninstall,
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRootExternalUninstall, "state", "service-config.json")),
+                uninstallStore: new FileBackedUninstallRegistryStore(Path.Combine(installRootExternalUninstall, "state", "add-remove-programs.json")),
                 pinnedPublicKeySpki: spki,
                 installerExecutablePath: externalInstallerExe,
                 currentProcessPath: externalInstallerExe,
@@ -552,8 +574,9 @@ public sealed class InstallerTransactionTests
 
             InstallTransactionManager mgr = new(
                 installRoot: installRoot,
-                pinnedPublicKeySpki: spki,
-                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")));
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")),
+                uninstallStore: new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json")),
+                pinnedPublicKeySpki: spki);
 
             InstallExecutionResult res = mgr.ExecuteSignedInstall(srcDir, env, _ => new HealthCheckOutcome(true, "ok"));
             Assert.True(res.Succeeded);
@@ -606,10 +629,12 @@ public sealed class InstallerTransactionTests
             SignedManifestEnvelope envV2 = InstallerSelfTestRunner.CreateSignedReleasePayload(srcV2, "0.6.2", 20, trusted, "trusted");
 
             string serviceStatePath = Path.Combine(upgradeRoot, "state", "service-config.json");
+            string arpStatePath = Path.Combine(upgradeRoot, "state", "add-remove-programs.json");
             var etwEnabledMgr = new InstallTransactionManager(
                 installRoot: upgradeRoot,
-                pinnedPublicKeySpki: spki,
                 serviceAdapter: new RecordingServiceAdapter(new FileBackedServiceAdapter(serviceStatePath)),
+                uninstallStore: new FileBackedUninstallRegistryStore(arpStatePath),
+                pinnedPublicKeySpki: spki,
                 enableEtwFps: true);
 
             Assert.True(etwEnabledMgr.ExecuteSignedInstall(srcV1, envV1, _ => new HealthCheckOutcome(true, "ok")).Succeeded);
@@ -617,8 +642,9 @@ public sealed class InstallerTransactionTests
 
             var upgradeMgr = new InstallTransactionManager(
                 installRoot: upgradeRoot,
-                pinnedPublicKeySpki: spki,
                 serviceAdapter: new RecordingServiceAdapter(new FileBackedServiceAdapter(serviceStatePath)),
+                uninstallStore: new FileBackedUninstallRegistryStore(arpStatePath),
+                pinnedPublicKeySpki: spki,
                 enableEtwFps: null);
 
             Assert.True(upgradeMgr.ExecuteSignedInstall(srcV2, envV2, _ => new HealthCheckOutcome(true, "ok")).Succeeded);
@@ -651,8 +677,9 @@ public sealed class InstallerTransactionTests
             // Constructor should not eagerly create directories on disk before write operations.
             var mgr = new InstallTransactionManager(
                 installRoot: installRoot,
-                pinnedPublicKeySpki: spki,
-                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")));
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")),
+                uninstallStore: new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json")),
+                pinnedPublicKeySpki: spki);
             Assert.False(Directory.Exists(mgr.StateRoot));
 
             Directory.CreateDirectory(mgr.StateRoot);
@@ -761,6 +788,8 @@ public sealed class InstallerTransactionTests
             // Explicitly pointing at B with no ownership evidence never deletes B's independent files.
             InstallTransactionManager mgrBExplicit = new(
                 installRoot: rootB,
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(rootB, "state", "service-config.json")),
+                uninstallStore: new FileBackedUninstallRegistryStore(Path.Combine(rootB, "state", "add-remove-programs.json")),
                 pinnedPublicKeySpki: spki,
                 pawnIoChecker: new StubPawnIoChecker());
             LifecycleActionResult explicitRejected = mgrBExplicit.UninstallSensorHost();
@@ -1179,6 +1208,17 @@ public sealed class InstallerTransactionTests
                 Directory.Delete(workspace, recursive: true);
             }
         }
+    }
+
+    [Fact]
+    public void InstallTransactionManager_Constructor_RequiresNonNullAdapters()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.FailClosedCtor.{Guid.NewGuid():N}");
+        var svc = new FileBackedServiceAdapter(Path.Combine(root, "state", "service-config.json"));
+        var arp = new FileBackedUninstallRegistryStore(Path.Combine(root, "state", "add-remove-programs.json"));
+
+        Assert.Throws<ArgumentNullException>(() => new InstallTransactionManager(root, serviceAdapter: null!, uninstallStore: arp));
+        Assert.Throws<ArgumentNullException>(() => new InstallTransactionManager(root, serviceAdapter: svc, uninstallStore: null!));
     }
 
     private static InstallTransactionManager CreateFileBackedUninstallManager(string root) =>

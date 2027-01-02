@@ -13,18 +13,19 @@ public sealed partial class InstallTransactionManager
     public const string PersistedInstallerFileName = "NeonCat.SensorHost.Installer.exe";
     private const string TransactionLockFileName = "tx.lock";
 
-    public string InstallRoot { get; }
+    public string InstallRoot => _layout.InstallRoot;
     public string PersistedInstallerPath => Path.Combine(InstallRoot, PersistedInstallerFileName);
-    public string StagingRoot => Path.Combine(InstallRoot, "staging");
-    public string VersionsRoot => Path.Combine(InstallRoot, "versions");
-    public string StateRoot => Path.Combine(InstallRoot, "state");
-    public string LogsRoot => Path.Combine(StateRoot, "Logs");
+    public string StagingRoot => _layout.StagingRoot;
+    public string VersionsRoot => _layout.VersionsRoot;
+    public string StateRoot => _layout.StateRoot;
+    public string LogsRoot => _layout.LogsRoot;
     public string TransactionJournalPath => Path.Combine(StateRoot, "install-transaction.json");
     public string CurrentReleasePath => Path.Combine(StateRoot, "current-release.json");
     public string ServiceConfigPath => Path.Combine(StateRoot, "service-config.json");
 
-    private bool IsLiveScmMode => _serviceAdapter is WindowsScmServiceAdapter;
+    private bool IsLiveScmMode => _layout.IsRealScmAdapter;
 
+    private readonly InstallDirectoryLayout _layout;
     private readonly byte[] _pinnedPublicKeySpki;
     private readonly IServiceControllerAdapter _serviceAdapter;
     private readonly IUninstallRegistryStore _uninstallStore;
@@ -37,9 +38,9 @@ public sealed partial class InstallTransactionManager
 
     public InstallTransactionManager(
         string installRoot,
+        IServiceControllerAdapter serviceAdapter,
+        IUninstallRegistryStore uninstallStore,
         byte[]? pinnedPublicKeySpki = null,
-        IServiceControllerAdapter? serviceAdapter = null,
-        IUninstallRegistryStore? uninstallStore = null,
         IPawnIoPresenceChecker? pawnIoChecker = null,
         ServiceAccountMode? serviceAccountMode = null,
         string? installerExecutablePath = null,
@@ -47,8 +48,15 @@ public sealed partial class InstallTransactionManager
         string? currentProcessPath = null,
         Func<string, bool>? scheduleDeleteOnReboot = null)
     {
-        InstallRoot = Path.GetFullPath(installRoot);
+        ArgumentException.ThrowIfNullOrWhiteSpace(installRoot);
+        ArgumentNullException.ThrowIfNull(serviceAdapter);
+        ArgumentNullException.ThrowIfNull(uninstallStore);
+
+        _layout = InstallDirectoryLayout.FromInstallRoot(installRoot, serviceAdapter is WindowsScmServiceAdapter);
         _pinnedPublicKeySpki = (pinnedPublicKeySpki ?? EmbeddedReleaseTrustAnchor.GetDefaultPublicKeySpki()).ToArray();
+        _serviceAdapter = serviceAdapter;
+        _uninstallStore = uninstallStore;
+        _pawnIoChecker = pawnIoChecker ?? new WindowsPawnIoPresenceChecker();
         _serviceAccountMode = serviceAccountMode;
         _enableEtwFps = enableEtwFps;
         _installerExecutablePath = installerExecutablePath
@@ -57,10 +65,6 @@ public sealed partial class InstallTransactionManager
         _currentProcessPath = currentProcessPath ?? Environment.ProcessPath;
         _scheduleDeleteOnReboot = scheduleDeleteOnReboot
             ?? (static path => Win32InstallerInterop.MoveFileEx(path, null, Win32InstallerInterop.MoveFileDelayUntilReboot));
-
-        _serviceAdapter = serviceAdapter ?? new FileBackedServiceAdapter(ServiceConfigPath);
-        _uninstallStore = uninstallStore ?? new FileBackedUninstallRegistryStore(Path.Combine(StateRoot, "add-remove-programs.json"));
-        _pawnIoChecker = pawnIoChecker ?? new WindowsPawnIoPresenceChecker();
     }
 
     public CurrentReleaseRecord? ReadCurrentRelease()
@@ -101,11 +105,11 @@ public sealed partial class InstallTransactionManager
     {
         if (IsLiveScmMode)
         {
-            ValidateLiveScmInstallRoot();
+            InstallSecurityAndAclValidator.ValidateLiveScmInstallRoot(_layout);
         }
 
         using IDisposable txLock = AcquireTransactionLock();
-        EnsureWorkingDirectories();
+        InstallSecurityAndAclValidator.EnsureWorkingDirectories(_layout);
 
         InstallTransactionRecord? existingJournal = ReadTransactionJournal();
         if (existingJournal is not null &&
@@ -194,7 +198,7 @@ public sealed partial class InstallTransactionManager
         List<TransactionStateTransition> history = [];
         string baseTargetVersionDir = Path.Combine(VersionsRoot, $"{manifest.Version}-m{manifest.MonotonicVersion}");
         string targetVersionDir = baseTargetVersionDir;
-        if ((previousRelease is not null && ArePathsEqual(targetVersionDir, previousRelease.VersionDirectory)) ||
+        if ((previousRelease is not null && InstallSecurityAndAclValidator.ArePathsEqual(targetVersionDir, previousRelease.VersionDirectory)) ||
             Directory.Exists(targetVersionDir))
         {
             targetVersionDir = Path.Combine(VersionsRoot, $"{manifest.Version}-m{manifest.MonotonicVersion}-{txId[..8]}");
@@ -269,7 +273,7 @@ public sealed partial class InstallTransactionManager
                     destFile,
                     perFileHook);
 
-                AssertHashAndSize(entry, copiedBytes, copiedHash);
+                InstallSecurityAndAclValidator.AssertHashAndSize(entry, copiedBytes, copiedHash);
             }
 
             ReleaseLockedStreams(lockedFiles);
@@ -287,7 +291,7 @@ public sealed partial class InstallTransactionManager
 
             Directory.Move(stagingDir, targetVersionDir);
             record = record with { CandidateDirectoryPromoted = true };
-            VerifyDirectoryMatchesManifest(targetVersionDir, manifest.Files);
+            InstallSecurityAndAclValidator.VerifyDirectoryMatchesManifest(targetVersionDir, manifest.Files);
             PersistTransition(ref record, history, InstallTransactionState.Installed,
                 $"Promoted to '{targetVersionDir}'; previous version retained.",
                 onStatePersistedObserver);
@@ -400,7 +404,7 @@ public sealed partial class InstallTransactionManager
             try
             {
                 if (previousRelease is not null &&
-                    !ArePathsEqual(previousRelease.VersionDirectory, targetVersionDir) &&
+                    !InstallSecurityAndAclValidator.ArePathsEqual(previousRelease.VersionDirectory, targetVersionDir) &&
                     Directory.Exists(previousRelease.VersionDirectory))
                 {
                     Directory.Delete(previousRelease.VersionDirectory, recursive: true);
@@ -520,7 +524,7 @@ public sealed partial class InstallTransactionManager
         TryDeleteDirectoryBestEffort(stagingDir);
         if (record.CandidateDirectoryOwnedByTx &&
             !string.IsNullOrWhiteSpace(targetVersionDir) &&
-            (previousRelease is null || !ArePathsEqual(targetVersionDir, previousRelease.VersionDirectory)))
+            (previousRelease is null || !InstallSecurityAndAclValidator.ArePathsEqual(targetVersionDir, previousRelease.VersionDirectory)))
         {
             TryDeleteDirectoryBestEffort(targetVersionDir);
         }

@@ -7,37 +7,66 @@ using NeonCat.SensorHost.Installer.Security;
 
 namespace NeonCat.SensorHost.Installer.Transactions;
 
-public sealed partial class InstallTransactionManager
+/// <summary>
+/// Immutable directory layout derived from a normalized install root and whether live Windows SCM mode is active.
+/// </summary>
+internal sealed record InstallDirectoryLayout(
+    string InstallRoot,
+    string StagingRoot,
+    string VersionsRoot,
+    string StateRoot,
+    string LogsRoot,
+    bool IsRealScmAdapter)
 {
-    private void EnsureWorkingDirectories()
+    public static InstallDirectoryLayout FromInstallRoot(string installRoot, bool isRealScmAdapter)
     {
-        if (IsLiveScmMode)
+        string normalizedRoot = Path.GetFullPath(installRoot);
+        string stateRoot = Path.Combine(normalizedRoot, "state");
+        return new InstallDirectoryLayout(
+            InstallRoot: normalizedRoot,
+            StagingRoot: Path.Combine(normalizedRoot, "staging"),
+            VersionsRoot: Path.Combine(normalizedRoot, "versions"),
+            StateRoot: stateRoot,
+            LogsRoot: Path.Combine(stateRoot, "Logs"),
+            IsRealScmAdapter: isRealScmAdapter);
+    }
+}
+
+/// <summary>
+/// Stateless security, path-ownership, reparse-point, manifest-verification, and ACL validation helpers
+/// for <see cref="InstallTransactionManager"/>.
+/// </summary>
+internal static class InstallSecurityAndAclValidator
+{
+    internal static void EnsureWorkingDirectories(InstallDirectoryLayout layout)
+    {
+        if (layout.IsRealScmAdapter)
         {
-            ValidateLiveScmInstallRoot();
+            ValidateLiveScmInstallRoot(layout);
         }
 
-        Directory.CreateDirectory(InstallRoot);
-        if (IsLiveScmMode)
+        Directory.CreateDirectory(layout.InstallRoot);
+        if (layout.IsRealScmAdapter)
         {
-            ApplyProtectedInstallRootAcl(InstallRoot);
+            ApplyProtectedInstallRootAcl(layout.InstallRoot);
         }
 
-        Directory.CreateDirectory(StagingRoot);
-        Directory.CreateDirectory(VersionsRoot);
-        Directory.CreateDirectory(StateRoot);
+        Directory.CreateDirectory(layout.StagingRoot);
+        Directory.CreateDirectory(layout.VersionsRoot);
+        Directory.CreateDirectory(layout.StateRoot);
 
-        if (IsLiveScmMode)
+        if (layout.IsRealScmAdapter)
         {
-            Directory.CreateDirectory(LogsRoot);
-            ApplyProtectedServiceLogsAcl(LogsRoot);
+            Directory.CreateDirectory(layout.LogsRoot);
+            ApplyProtectedServiceLogsAcl(layout.LogsRoot);
         }
     }
 
-    private void ValidateLiveScmInstallRoot()
+    internal static void ValidateLiveScmInstallRoot(InstallDirectoryLayout layout)
     {
-        ValidateProgramFilesInstallRoot(InstallRoot);
-        ValidateExistingDirectoryAncestorsNoReparsePoint(InstallRoot);
-        foreach (string subDir in (string[])[StagingRoot, VersionsRoot, StateRoot, LogsRoot])
+        ValidateProgramFilesInstallRoot(layout.InstallRoot);
+        ValidateExistingDirectoryAncestorsNoReparsePoint(layout.InstallRoot);
+        foreach (string subDir in (string[])[layout.StagingRoot, layout.VersionsRoot, layout.StateRoot, layout.LogsRoot])
         {
             if (Directory.Exists(subDir))
             {
@@ -107,7 +136,7 @@ public sealed partial class InstallTransactionManager
         }
     }
 
-    private static void ApplyProtectedInstallRootAcl(string installRoot)
+    internal static void ApplyProtectedInstallRootAcl(string installRoot)
     {
         DirectorySecurity security = new();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
@@ -135,7 +164,7 @@ public sealed partial class InstallTransactionManager
         new DirectoryInfo(installRoot).SetAccessControl(security);
     }
 
-    private static void ApplyProtectedServiceLogsAcl(string logsRoot)
+    internal static void ApplyProtectedServiceLogsAcl(string logsRoot)
     {
         DirectorySecurity security = new();
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
@@ -188,12 +217,15 @@ public sealed partial class InstallTransactionManager
         }
     }
 
-    private bool TryValidateRecoveryJournalOwnership(InstallTransactionRecord journal, out string error)
+    internal static bool TryValidateRecoveryJournalOwnership(
+        InstallDirectoryLayout layout,
+        InstallTransactionRecord journal,
+        out string error)
     {
         error = string.Empty;
-        string normalizedRoot = TrimFullPath(InstallRoot);
-        string normalizedStagingRoot = TrimFullPath(StagingRoot);
-        string normalizedVersionsRoot = TrimFullPath(VersionsRoot);
+        string normalizedRoot = TrimFullPath(layout.InstallRoot);
+        string normalizedStagingRoot = TrimFullPath(layout.StagingRoot);
+        string normalizedVersionsRoot = TrimFullPath(layout.VersionsRoot);
         string? stagingCandidate;
         if (!string.IsNullOrWhiteSpace(journal.StagingDirectory))
         {
@@ -201,7 +233,7 @@ public sealed partial class InstallTransactionManager
         }
         else if (!string.IsNullOrWhiteSpace(journal.TransactionId))
         {
-            stagingCandidate = Path.Combine(StagingRoot, journal.TransactionId);
+            stagingCandidate = Path.Combine(layout.StagingRoot, journal.TransactionId);
         }
         else
         {
@@ -254,7 +286,8 @@ public sealed partial class InstallTransactionManager
             return;
         }
 
-        string expectedBackupPath = TrimFullPath(Path.Combine(normalizedInstallRoot, PersistedInstallerFileName + ".rollback.bak"));
+        string expectedBackupPath = TrimFullPath(
+            Path.Combine(normalizedInstallRoot, InstallTransactionManager.PersistedInstallerFileName + ".rollback.bak"));
         if (!string.Equals(fullCandidate, expectedBackupPath, StringComparison.OrdinalIgnoreCase))
         {
             problems.Add($"previous installer backup path '{fullCandidate}' does not match expected '{expectedBackupPath}'");
@@ -370,7 +403,7 @@ public sealed partial class InstallTransactionManager
         }
     }
 
-    private static void AssertHashAndSize(ManifestFileEntry entry, long actualSize, byte[] actualHash)
+    internal static void AssertHashAndSize(ManifestFileEntry entry, long actualSize, byte[] actualHash)
     {
         if (actualSize != entry.SizeBytes)
         {
@@ -441,10 +474,10 @@ public sealed partial class InstallTransactionManager
         return string.IsNullOrWhiteSpace(installRoot) ? null : Path.TrimEndingDirectorySeparator(installRoot);
     }
 
-    private static string TrimFullPath(string path) =>
+    internal static string TrimFullPath(string path) =>
         Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
 
-    private static bool ArePathsEqual(string? left, string? right)
+    internal static bool ArePathsEqual(string? left, string? right)
     {
         if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
         {
@@ -456,7 +489,7 @@ public sealed partial class InstallTransactionManager
         return string.Equals(normLeft, normRight, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool IsPathInsideDirectory(string? candidateFilePath, string directoryPath)
+    internal static bool IsPathInsideDirectory(string? candidateFilePath, string directoryPath)
     {
         if (string.IsNullOrWhiteSpace(candidateFilePath) || string.IsNullOrWhiteSpace(directoryPath))
         {

@@ -237,9 +237,9 @@ public static class Program
         WindowsUninstallRegistryStore arpStore = new();
         InstallTransactionManager manager = new(
             installRoot: installRoot,
-            pinnedPublicKeySpki: EmbeddedReleaseTrustAnchor.GetDefaultPublicKeySpki(),
             serviceAdapter: scmAdapter,
             uninstallStore: arpStore,
+            pinnedPublicKeySpki: EmbeddedReleaseTrustAnchor.GetDefaultPublicKeySpki(),
             serviceAccountMode: accountMode,
             enableEtwFps: enableEtwFps);
 

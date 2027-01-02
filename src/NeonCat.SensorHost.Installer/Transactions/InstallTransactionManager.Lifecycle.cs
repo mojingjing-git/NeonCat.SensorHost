@@ -10,7 +10,7 @@ public sealed partial class InstallTransactionManager
     {
         if (IsLiveScmMode)
         {
-            ValidateLiveScmInstallRoot();
+            InstallSecurityAndAclValidator.ValidateLiveScmInstallRoot(_layout);
         }
 
         using IDisposable txLock = AcquireTransactionLock();
@@ -34,7 +34,7 @@ public sealed partial class InstallTransactionManager
     {
         if (IsLiveScmMode)
         {
-            ValidateLiveScmInstallRoot();
+            InstallSecurityAndAclValidator.ValidateLiveScmInstallRoot(_layout);
         }
 
         using IDisposable txLock = AcquireTransactionLock();
@@ -49,12 +49,12 @@ public sealed partial class InstallTransactionManager
                 Detail: "No committed NeonCat.SensorHost release is installed to re-enable.");
         }
 
-        VerifyDirectoryMatchesManifest(current.VersionDirectory, current.Files);
+        InstallSecurityAndAclValidator.VerifyDirectoryMatchesManifest(current.VersionDirectory, current.Files);
         if (IsLiveScmMode)
         {
-            ApplyProtectedInstallRootAcl(InstallRoot);
+            InstallSecurityAndAclValidator.ApplyProtectedInstallRootAcl(InstallRoot);
             Directory.CreateDirectory(LogsRoot);
-            ApplyProtectedServiceLogsAcl(LogsRoot);
+            InstallSecurityAndAclValidator.ApplyProtectedServiceLogsAcl(LogsRoot);
         }
         bool effectiveEnableEtwFps = _enableEtwFps ?? current.EnableEtwFps;
         ServiceAccountMode effectiveAccountMode = _serviceAccountMode ?? current.AccountMode;
@@ -100,7 +100,7 @@ public sealed partial class InstallTransactionManager
     {
         if (IsLiveScmMode)
         {
-            ValidateLiveScmInstallRoot();
+            InstallSecurityAndAclValidator.ValidateLiveScmInstallRoot(_layout);
         }
 
         bool pawnIoPresent = _pawnIoChecker.IsPawnIoPresent();
@@ -163,7 +163,7 @@ public sealed partial class InstallTransactionManager
                 DeleteOwnedUninstallVersionDirectories(currentRelease, journal, persistedRegistration, liveStatus);
                 DeleteKnownUninstallRootTransients();
 
-                if (IsPathInsideDirectory(selfFullPath, InstallRoot))
+                if (InstallSecurityAndAclValidator.IsPathInsideDirectory(selfFullPath, InstallRoot))
                 {
                     if (File.Exists(persistedInstallerPath) &&
                         !string.Equals(selfFullPath, Path.GetFullPath(persistedInstallerPath), StringComparison.OrdinalIgnoreCase))
@@ -192,7 +192,7 @@ public sealed partial class InstallTransactionManager
         // Release tx.lock first so empty owned directories can be removed; foreign entries or a newly
         // started transaction creating tx.lock keep the directory intact atomically.
         TryDeleteDirectoryIfEmpty(StateRoot);
-        if (!IsPathInsideDirectory(string.IsNullOrWhiteSpace(_currentProcessPath) ? null : Path.GetFullPath(_currentProcessPath), InstallRoot))
+        if (!InstallSecurityAndAclValidator.IsPathInsideDirectory(string.IsNullOrWhiteSpace(_currentProcessPath) ? null : Path.GetFullPath(_currentProcessPath), InstallRoot))
         {
             TryDeleteDirectoryIfEmpty(InstallRoot);
         }
@@ -247,7 +247,7 @@ public sealed partial class InstallTransactionManager
     {
         reason = string.Empty;
         liveServiceExists = false;
-        string normalizedRoot = TrimFullPath(InstallRoot);
+        string normalizedRoot = InstallSecurityAndAclValidator.TrimFullPath(InstallRoot);
 
         LiveServiceStatus liveStatus;
         try
@@ -263,15 +263,15 @@ public sealed partial class InstallTransactionManager
         liveServiceExists = liveStatus.Exists;
         if (liveStatus.Exists)
         {
-            string? serviceExe = FileBackedServiceAdapter.ExtractQuotedExecutablePath(liveStatus.BinaryCommandLine);
-            string? liveRoot = TryDeriveInstallRootFromServiceExecutable(serviceExe);
+            string? serviceExe = ScmServiceRegistrationHelper.ExtractQuotedExecutablePath(liveStatus.BinaryCommandLine);
+            string? liveRoot = InstallSecurityAndAclValidator.TryDeriveInstallRootFromServiceExecutable(serviceExe);
             if (string.IsNullOrWhiteSpace(liveRoot))
             {
                 reason = $"live service binary path '{liveStatus.BinaryCommandLine ?? "(none)"}' does not identify an install root under 'versions'.";
                 return UninstallOwnershipDecision.IdentityUnverified;
             }
 
-            if (!ArePathsEqual(liveRoot, normalizedRoot))
+            if (!InstallSecurityAndAclValidator.ArePathsEqual(liveRoot, normalizedRoot))
             {
                 reason = $"live service is registered to install root '{liveRoot}', which does not match requested '{normalizedRoot}'.";
                 return UninstallOwnershipDecision.IdentityMismatch;
@@ -291,15 +291,15 @@ public sealed partial class InstallTransactionManager
 
         if (persistedReg is not null)
         {
-            string? regExe = FileBackedServiceAdapter.ExtractQuotedExecutablePath(persistedReg.QuotedBinaryCommandLine);
-            string? regRoot = TryDeriveInstallRootFromServiceExecutable(regExe);
+            string? regExe = ScmServiceRegistrationHelper.ExtractQuotedExecutablePath(persistedReg.QuotedBinaryCommandLine);
+            string? regRoot = InstallSecurityAndAclValidator.TryDeriveInstallRootFromServiceExecutable(regExe);
             if (string.IsNullOrWhiteSpace(regRoot))
             {
                 reason = $"service registration for '{persistedReg.ServiceName}' does not identify an install root under 'versions'.";
                 return UninstallOwnershipDecision.IdentityUnverified;
             }
 
-            if (!ArePathsEqual(regRoot, normalizedRoot))
+            if (!InstallSecurityAndAclValidator.ArePathsEqual(regRoot, normalizedRoot))
             {
                 reason = $"service registration for '{persistedReg.ServiceName}' points to install root '{regRoot}', which does not match requested '{normalizedRoot}'.";
                 return UninstallOwnershipDecision.IdentityMismatch;
@@ -319,7 +319,7 @@ public sealed partial class InstallTransactionManager
 
         if (arp is not null)
         {
-            if (string.IsNullOrWhiteSpace(arp.InstallLocation) || !ArePathsEqual(arp.InstallLocation, normalizedRoot))
+            if (string.IsNullOrWhiteSpace(arp.InstallLocation) || !InstallSecurityAndAclValidator.ArePathsEqual(arp.InstallLocation, normalizedRoot))
             {
                 reason = $"Add/Remove Programs registration belongs to install root '{arp.InstallLocation}', which does not match requested '{normalizedRoot}'.";
                 return UninstallOwnershipDecision.IdentityMismatch;
@@ -339,14 +339,14 @@ public sealed partial class InstallTransactionManager
 
         if (current is not null)
         {
-            string? releaseRoot = TryDeriveInstallRootFromVersionDirectory(current.VersionDirectory);
+            string? releaseRoot = InstallSecurityAndAclValidator.TryDeriveInstallRootFromVersionDirectory(current.VersionDirectory);
             if (string.IsNullOrWhiteSpace(releaseRoot))
             {
                 reason = $"current release directory '{current.VersionDirectory}' does not identify an install root under 'versions'.";
                 return UninstallOwnershipDecision.IdentityUnverified;
             }
 
-            if (!ArePathsEqual(releaseRoot, normalizedRoot))
+            if (!InstallSecurityAndAclValidator.ArePathsEqual(releaseRoot, normalizedRoot))
             {
                 reason = $"current release directory '{current.VersionDirectory}' belongs to install root '{releaseRoot}', which does not match requested '{normalizedRoot}'.";
                 return UninstallOwnershipDecision.IdentityMismatch;
@@ -366,14 +366,14 @@ public sealed partial class InstallTransactionManager
 
         if (journal is not null && !string.IsNullOrWhiteSpace(journal.TargetVersionDirectory))
         {
-            string? journalRoot = TryDeriveInstallRootFromVersionDirectory(journal.TargetVersionDirectory);
+            string? journalRoot = InstallSecurityAndAclValidator.TryDeriveInstallRootFromVersionDirectory(journal.TargetVersionDirectory);
             if (string.IsNullOrWhiteSpace(journalRoot))
             {
                 reason = $"transaction journal target '{journal.TargetVersionDirectory}' does not identify an install root under 'versions'.";
                 return UninstallOwnershipDecision.IdentityUnverified;
             }
 
-            if (!ArePathsEqual(journalRoot, normalizedRoot))
+            if (!InstallSecurityAndAclValidator.ArePathsEqual(journalRoot, normalizedRoot))
             {
                 reason = $"transaction journal target '{journal.TargetVersionDirectory}' belongs to install root '{journalRoot}', which does not match requested '{normalizedRoot}'.";
                 return UninstallOwnershipDecision.IdentityMismatch;
@@ -621,8 +621,11 @@ public sealed partial class InstallTransactionManager
 
         if (persistedRegistration is not null)
         {
-            string? regExe = FileBackedServiceAdapter.ExtractQuotedExecutablePath(persistedRegistration.QuotedBinaryCommandLine);
-            if (regExe is not null && ArePathsEqual(TryDeriveInstallRootFromServiceExecutable(regExe), TrimFullPath(InstallRoot)))
+            string? regExe = ScmServiceRegistrationHelper.ExtractQuotedExecutablePath(persistedRegistration.QuotedBinaryCommandLine);
+            if (regExe is not null &&
+                InstallSecurityAndAclValidator.ArePathsEqual(
+                    InstallSecurityAndAclValidator.TryDeriveInstallRootFromServiceExecutable(regExe),
+                    InstallSecurityAndAclValidator.TrimFullPath(InstallRoot)))
             {
                 candidates.Add(Path.GetDirectoryName(Path.GetFullPath(regExe)));
             }
@@ -630,8 +633,11 @@ public sealed partial class InstallTransactionManager
 
         if (liveStatus is not null)
         {
-            string? liveExe = FileBackedServiceAdapter.ExtractQuotedExecutablePath(liveStatus.BinaryCommandLine);
-            if (liveExe is not null && ArePathsEqual(TryDeriveInstallRootFromServiceExecutable(liveExe), TrimFullPath(InstallRoot)))
+            string? liveExe = ScmServiceRegistrationHelper.ExtractQuotedExecutablePath(liveStatus.BinaryCommandLine);
+            if (liveExe is not null &&
+                InstallSecurityAndAclValidator.ArePathsEqual(
+                    InstallSecurityAndAclValidator.TryDeriveInstallRootFromServiceExecutable(liveExe),
+                    InstallSecurityAndAclValidator.TrimFullPath(InstallRoot)))
             {
                 candidates.Add(Path.GetDirectoryName(Path.GetFullPath(liveExe)));
             }
@@ -666,8 +672,8 @@ public sealed partial class InstallTransactionManager
         string root;
         try
         {
-            fullCandidate = TrimFullPath(candidatePath);
-            root = TrimFullPath(expectedRoot);
+            fullCandidate = InstallSecurityAndAclValidator.TrimFullPath(candidatePath);
+            root = InstallSecurityAndAclValidator.TrimFullPath(expectedRoot);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {

@@ -52,6 +52,8 @@ public static class InstallerSelfTestRunner
             StubPawnIoChecker pawnIoChecker = new(present: true);
             InstallTransactionManager manager = new(
                 installRoot: installRoot,
+                serviceAdapter: new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")),
+                uninstallStore: new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json")),
                 pinnedPublicKeySpki: pinnedPublicKeySpki,
                 pawnIoChecker: pawnIoChecker,
                 serviceAccountMode: ServiceAccountMode.RestrictedLocalService);

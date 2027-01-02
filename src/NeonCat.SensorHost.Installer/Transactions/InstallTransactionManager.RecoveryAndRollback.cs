@@ -15,7 +15,7 @@ public sealed partial class InstallTransactionManager
             return new HealthCheckOutcome(false, $"Service '{registered.ServiceName}' reported Running with PID 0.");
         }
 
-        string? expectedExe = FileBackedServiceAdapter.ExtractQuotedExecutablePath(registered.QuotedBinaryCommandLine);
+        string? expectedExe = ScmServiceRegistrationHelper.ExtractQuotedExecutablePath(registered.QuotedBinaryCommandLine);
         if (!string.IsNullOrWhiteSpace(expectedExe))
         {
             if (!string.IsNullOrWhiteSpace(live.BinaryCommandLine) &&
@@ -25,7 +25,7 @@ public sealed partial class InstallTransactionManager
             }
 
             if (!string.IsNullOrWhiteSpace(live.ProcessImagePath) &&
-                !ArePathsEqual(live.ProcessImagePath, expectedExe))
+                !InstallSecurityAndAclValidator.ArePathsEqual(live.ProcessImagePath, expectedExe))
             {
                 return new HealthCheckOutcome(false, $"Running process image '{live.ProcessImagePath}' does not match '{expectedExe}'.");
             }
@@ -42,7 +42,7 @@ public sealed partial class InstallTransactionManager
     {
         if (IsLiveScmMode)
         {
-            ValidateLiveScmInstallRoot();
+            InstallSecurityAndAclValidator.ValidateLiveScmInstallRoot(_layout);
         }
 
         using IDisposable txLock = AcquireTransactionLock();
@@ -55,7 +55,7 @@ public sealed partial class InstallTransactionManager
         if (journal is null ||
             journal.CurrentState is InstallTransactionState.Committed or InstallTransactionState.RolledBack or InstallTransactionState.Failed)
         {
-            EnsureWorkingDirectories();
+            InstallSecurityAndAclValidator.EnsureWorkingDirectories(_layout);
             return new InstallExecutionResult(
                 Succeeded: true,
                 RolledBack: false,
@@ -64,7 +64,7 @@ public sealed partial class InstallTransactionManager
                 TransactionRecord: journal);
         }
 
-        if (!TryValidateRecoveryJournalOwnership(journal, out string ownershipError))
+        if (!InstallSecurityAndAclValidator.TryValidateRecoveryJournalOwnership(_layout, journal, out string ownershipError))
         {
             return new InstallExecutionResult(
                 Succeeded: false,
@@ -74,7 +74,7 @@ public sealed partial class InstallTransactionManager
                 TransactionRecord: journal);
         }
 
-        EnsureWorkingDirectories();
+        InstallSecurityAndAclValidator.EnsureWorkingDirectories(_layout);
 
         List<TransactionStateTransition> history = journal.TransitionHistory.ToList();
         CurrentReleaseRecord? previousRelease;
@@ -106,7 +106,7 @@ public sealed partial class InstallTransactionManager
             bool candidateRemoved = true;
             if ((journal.CandidateDirectoryOwnedByTx || journal.CandidateDirectoryPromoted) &&
                 !string.IsNullOrWhiteSpace(candidateDir) &&
-                (previousRelease is null || !ArePathsEqual(candidateDir, previousRelease.VersionDirectory)))
+                (previousRelease is null || !InstallSecurityAndAclValidator.ArePathsEqual(candidateDir, previousRelease.VersionDirectory)))
             {
                 candidateRemoved = TryDeleteDirectoryChecked(candidateDir);
             }
@@ -195,7 +195,7 @@ public sealed partial class InstallTransactionManager
         }
 
         if (!string.IsNullOrWhiteSpace(live.ProcessImagePath) &&
-            !ArePathsEqual(live.ProcessImagePath, expectedExe))
+            !InstallSecurityAndAclValidator.ArePathsEqual(live.ProcessImagePath, expectedExe))
         {
             return new HealthCheckOutcome(
                 false,
@@ -224,7 +224,7 @@ public sealed partial class InstallTransactionManager
         // SCM configuration has not been altered yet; never issue a second StopService on the active service.
         if (record.CandidateDirectoryOwnedByTx &&
             !string.IsNullOrWhiteSpace(candidateVersionDir) &&
-            (previousRelease is null || !ArePathsEqual(candidateVersionDir, previousRelease.VersionDirectory)))
+            (previousRelease is null || !InstallSecurityAndAclValidator.ArePathsEqual(candidateVersionDir, previousRelease.VersionDirectory)))
         {
             TryDeleteDirectoryBestEffort(candidateVersionDir);
         }
@@ -350,7 +350,7 @@ public sealed partial class InstallTransactionManager
 
         try
         {
-            VerifyDirectoryMatchesManifest(previousRelease.VersionDirectory, previousRelease.Files);
+            InstallSecurityAndAclValidator.VerifyDirectoryMatchesManifest(previousRelease.VersionDirectory, previousRelease.Files);
 
             _serviceAdapter.StopService(ScmServiceRegistrationHelper.DefaultServiceName);
             _serviceAdapter.RegisterOrSwitchService(
@@ -378,7 +378,7 @@ public sealed partial class InstallTransactionManager
             bool candidateClean = true;
             if ((record.CandidateDirectoryOwnedByTx || !record.HasCapturedPreviousReleaseSnapshot) &&
                 !string.IsNullOrWhiteSpace(failedVersionDir) &&
-                !ArePathsEqual(failedVersionDir, previousRelease.VersionDirectory))
+                !InstallSecurityAndAclValidator.ArePathsEqual(failedVersionDir, previousRelease.VersionDirectory))
             {
                 candidateClean = TryDeleteDirectoryChecked(failedVersionDir);
             }

@@ -17,7 +17,11 @@ public sealed class FirstInstallRollbackCleanupTests
         {
             using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             string installRoot = Path.Combine(workspace, "root");
-            var mgr = new InstallTransactionManager(installRoot, trusted.ExportSubjectPublicKeyInfo());
+            var mgr = new InstallTransactionManager(
+                installRoot,
+                new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")),
+                new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json")),
+                trusted.ExportSubjectPublicKeyInfo());
 
             string src = Path.Combine(workspace, "src-v1");
             SignedManifestEnvelope env = InstallerSelfTestRunner.CreateSignedReleasePayload(src, "1.0.0", 100, trusted, "v1");
@@ -51,7 +55,11 @@ public sealed class FirstInstallRollbackCleanupTests
         {
             using ECDsa trusted = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             string installRoot = Path.Combine(workspace, "root");
-            var mgr = new InstallTransactionManager(installRoot, trusted.ExportSubjectPublicKeyInfo());
+            var mgr = new InstallTransactionManager(
+                installRoot,
+                new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")),
+                new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json")),
+                trusted.ExportSubjectPublicKeyInfo());
 
             string src = Path.Combine(workspace, "src-v1");
             SignedManifestEnvelope env = InstallerSelfTestRunner.CreateSignedReleasePayload(src, "1.0.0", 100, trusted, "v1");

@@ -488,7 +488,11 @@ public sealed class SensorHostContractAndRecoveryTests
         {
             using ECDsa key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
             string installRoot = Path.Combine(workspace, "install");
-            var mgr = new InstallTransactionManager(installRoot, key.ExportSubjectPublicKeyInfo());
+            var mgr = new InstallTransactionManager(
+                installRoot,
+                new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json")),
+                new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json")),
+                key.ExportSubjectPublicKeyInfo());
 
             // 1. Extra unsigned file inside source directory rejected (opened manifest excluded when saved inside source dir)
             string srcExtra = Path.Combine(workspace, "src-extra");

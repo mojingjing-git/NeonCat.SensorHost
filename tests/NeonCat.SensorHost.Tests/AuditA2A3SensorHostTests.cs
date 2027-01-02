@@ -131,7 +131,8 @@ public sealed class AuditA2A3SensorHostTests
             string installRoot = Path.Combine(root, "install");
             var innerAdapter = new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json"));
             var faultAdapter = new FaultInjectingServiceAdapter(innerAdapter);
-            var mgr = new InstallTransactionManager(installRoot, pubSpki, serviceAdapter: faultAdapter);
+            var uninstallStore = new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json"));
+            var mgr = new InstallTransactionManager(installRoot, faultAdapter, uninstallStore, pinnedPublicKeySpki: pubSpki);
 
             SignedManifestEnvelope env1 = BuildSignedEnvelope(ecdsa, src1, "1.0.0", 1);
             InstallExecutionResult r1 = mgr.ExecuteSignedInstall(src1, env1, svc => mgr.VerifyLiveServiceHealth(svc));
@@ -170,7 +171,8 @@ public sealed class AuditA2A3SensorHostTests
             string installRoot = Path.Combine(root, "install");
             var innerAdapter = new FileBackedServiceAdapter(Path.Combine(installRoot, "state", "service-config.json"));
             var faultAdapter = new FaultInjectingServiceAdapter(innerAdapter);
-            var mgr = new InstallTransactionManager(installRoot, pubSpki, serviceAdapter: faultAdapter);
+            var uninstallStore = new FileBackedUninstallRegistryStore(Path.Combine(installRoot, "state", "add-remove-programs.json"));
+            var mgr = new InstallTransactionManager(installRoot, faultAdapter, uninstallStore, pinnedPublicKeySpki: pubSpki);
 
             SignedManifestEnvelope env1 = BuildSignedEnvelope(ecdsa, src1, "1.0.0", 1, allowRollback: true);
             InstallExecutionResult r1 = mgr.ExecuteSignedInstall(src1, env1, svc => mgr.VerifyLiveServiceHealth(svc));

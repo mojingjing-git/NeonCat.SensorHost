@@ -172,12 +172,12 @@ public sealed partial class HardeningAndRelease061Tests
             // 1. Live SCM --install-root validation requires strictly under %ProgramFiles%
             string programFiles = @"C:\Program Files";
             Assert.Throws<SecurityRejectionException>(() =>
-                InstallTransactionManager.ValidateProgramFilesInstallRoot(@"C:\Temp\NeonCat.SensorHost", programFiles));
+                InstallSecurityAndAclValidator.ValidateProgramFilesInstallRoot(@"C:\Temp\NeonCat.SensorHost", programFiles));
             Assert.Throws<SecurityRejectionException>(() =>
-                InstallTransactionManager.ValidateProgramFilesInstallRoot(@"C:\Program Files", programFiles));
+                InstallSecurityAndAclValidator.ValidateProgramFilesInstallRoot(@"C:\Program Files", programFiles));
             Assert.Throws<SecurityRejectionException>(() =>
-                InstallTransactionManager.ValidateProgramFilesInstallRoot(@"C:\Program Files (Evil)\NeonCat.SensorHost", programFiles));
-            InstallTransactionManager.ValidateProgramFilesInstallRoot(@"C:\Program Files\NeonCat.SensorHost", programFiles);
+                InstallSecurityAndAclValidator.ValidateProgramFilesInstallRoot(@"C:\Program Files (Evil)\NeonCat.SensorHost", programFiles));
+            InstallSecurityAndAclValidator.ValidateProgramFilesInstallRoot(@"C:\Program Files\NeonCat.SensorHost", programFiles);
 
             // 2. VerifyDirectoryMatchesManifest rejects extra unmanifested files & directory junctions
             string verDir = Path.Combine(workspace, "versions", "0.6.1-m1");
@@ -186,12 +186,12 @@ public sealed partial class HardeningAndRelease061Tests
             File.WriteAllText(exePath, "valid-exe");
             ManifestFileEntry[] manifestFiles = [InstallerSelfTestRunner.BuildEntry(verDir, "NeonCat.SensorHost.exe")];
 
-            InstallTransactionManager.VerifyDirectoryMatchesManifest(verDir, manifestFiles);
+            InstallSecurityAndAclValidator.VerifyDirectoryMatchesManifest(verDir, manifestFiles);
 
             string extraFile = Path.Combine(verDir, "rogue.dll");
             File.WriteAllText(extraFile, "extra-unsigned");
             SecurityRejectionException extraEx = Assert.Throws<SecurityRejectionException>(() =>
-                InstallTransactionManager.VerifyDirectoryMatchesManifest(verDir, manifestFiles));
+                InstallSecurityAndAclValidator.VerifyDirectoryMatchesManifest(verDir, manifestFiles));
             Assert.Equal("EXTRA_UNSIGNED_FILE", extraEx.ErrorCode);
             File.Delete(extraFile);
 
@@ -199,7 +199,7 @@ public sealed partial class HardeningAndRelease061Tests
             Directory.CreateDirectory(outsideDir);
             HandleLockedFileAccess.CreateNtfsJunction(Path.Combine(verDir, "evil-link"), outsideDir);
             SecurityRejectionException junctionEx = Assert.Throws<SecurityRejectionException>(() =>
-                InstallTransactionManager.VerifyDirectoryMatchesManifest(verDir, manifestFiles));
+                InstallSecurityAndAclValidator.VerifyDirectoryMatchesManifest(verDir, manifestFiles));
             Assert.Equal("REPARSE_POINT_REJECTED", junctionEx.ErrorCode);
 
             // 3. --status remains strictly read-only and does not create missing installRoot
