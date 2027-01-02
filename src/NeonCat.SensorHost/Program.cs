@@ -9,6 +9,7 @@ using NeonCat.Protocol;
 using NeonCat.SensorHost.Hosting;
 using NeonCat.SensorHost.Providers;
 using NeonCat.SensorHost.Security;
+using NeonCat.SensorHost.SelfTest;
 using NeonCat.SensorHost.Server;
 
 namespace NeonCat.SensorHost;
@@ -26,6 +27,7 @@ public sealed record DryRunProbeReport(
     WriteIndented = true,
     UseStringEnumConverter = true)]
 [JsonSerializable(typeof(DryRunProbeReport))]
+[JsonSerializable(typeof(SensorHostSelfTestReport))]
 internal sealed partial class SensorHostCliJsonContext : JsonSerializerContext
 {
 }
@@ -66,11 +68,15 @@ public static class Program
         bool isService = false;
         bool isConsole = false;
         bool isDryRunProbe = false;
+        bool isSelfTest = false;
         bool jsonOutput = false;
         bool enableEtwFps = false;
         bool disableAdvancedSensors = false;
         bool disableNetworkEtw = false;
         string? customPipeName = null;
+        string? selfTestReportPath = null;
+        string? runId = null;
+        string? buildId = null;
         long idleSleepSeconds = 15;
 
         for (int i = 0; i < args.Length; i++)
@@ -86,8 +92,36 @@ public static class Program
                 case "--dry-run-probe":
                     isDryRunProbe = true;
                     break;
+                case "--self-test":
+                    isSelfTest = true;
+                    break;
                 case "--json":
                     jsonOutput = true;
+                    break;
+                case "--report":
+                case "--self-test-report":
+                    if (i + 1 >= args.Length)
+                    {
+                        Console.Error.WriteLine($"Missing report path after {args[i]}.");
+                        return 2;
+                    }
+                    selfTestReportPath = args[++i];
+                    break;
+                case "--run-id":
+                    if (i + 1 >= args.Length)
+                    {
+                        Console.Error.WriteLine("Missing value after --run-id.");
+                        return 2;
+                    }
+                    runId = args[++i];
+                    break;
+                case "--build-id":
+                    if (i + 1 >= args.Length)
+                    {
+                        Console.Error.WriteLine("Missing value after --build-id.");
+                        return 2;
+                    }
+                    buildId = args[++i];
                     break;
                 case "--enable-etw-fps":
                     enableEtwFps = true;
@@ -120,6 +154,16 @@ public static class Program
                     PrintUsage();
                     return 2;
             }
+        }
+
+        if (isSelfTest)
+        {
+            return await SensorHostSelfTestRunner.RunCliAsync(
+                jsonOutput: jsonOutput,
+                reportPath: selfTestReportPath,
+                runId: runId,
+                buildId: buildId,
+                hostVersion: HostVersion).ConfigureAwait(false);
         }
 
         if (isDryRunProbe)
@@ -348,5 +392,6 @@ public static class Program
         Console.WriteLine("  NeonCat.SensorHost --service [--pipe <name>] [--enable-etw-fps] [--disable-network-etw]");
         Console.WriteLine("  NeonCat.SensorHost --console [--pipe <custom>] [--enable-etw-fps] [--disable-advanced-sensors] [--disable-network-etw] [--idle-sleep-seconds <N>]");
         Console.WriteLine("  NeonCat.SensorHost --dry-run-probe [--json]");
+        Console.WriteLine("  NeonCat.SensorHost --self-test [--json] [--report <path>] [--run-id <id>] [--build-id <id>]");
     }
 }

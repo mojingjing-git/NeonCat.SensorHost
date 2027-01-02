@@ -441,6 +441,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
     public int HistoryDisabledSensorCount => Volatile.Read(ref _historyDisabledSensorCount);
     public int GpuWarmupCount => Volatile.Read(ref _gpuWarmupCount);
     public int ConsecutiveUpdateFailureCount => Volatile.Read(ref _consecutiveUpdateFailureCount);
+    internal Action<string, Exception>? OnRawPollException { get; set; }
 
     public LibreHardwareMonitorReader(
         Func<ILhmComputerSession>? sessionFactory = null,
@@ -713,15 +714,11 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
                 _lastAutoRebuildMs = monotonicTimestampMs;
                 try
                 {
-                    Rebuild(
-                        context.EnableControllers,
-                        context.PolicyAllowsGpu,
-                        context.AllowWakeDiscreteGpu,
-                        context.EnableStorage,
-                        monotonicTimestampMs);
+                    Rebuild(context.EnableControllers, context.PolicyAllowsGpu, context.AllowWakeDiscreteGpu, context.EnableStorage, monotonicTimestampMs);
                 }
-                catch
+                catch (Exception ex)
                 {
+                    OnRawPollException?.Invoke("rebuild", ex);
                     _consecutiveUpdateFailureCount = 0;
                 }
             }
@@ -1075,8 +1072,9 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         {
             hardware.Update();
         }
-        catch
+        catch (Exception ex)
         {
+            OnRawPollException?.Invoke(hwId, ex);
             failedUpdates++;
             return;
         }
@@ -1165,8 +1163,9 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
             {
                 hardware.Update();
             }
-            catch
+            catch (Exception ex)
             {
+                OnRawPollException?.Invoke(hwId, ex);
                 failedUpdates++;
                 return;
             }

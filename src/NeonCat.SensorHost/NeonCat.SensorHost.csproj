@@ -7,6 +7,7 @@
     <AssemblyName>NeonCat.SensorHost</AssemblyName>
     <RootNamespace>NeonCat.SensorHost</RootNamespace>
     <Description>Independent open-source Windows hardware sensor and optional ETW FPS host implementing NeonCat.OpenSensors.v1.</Description>
+    <JsonSerializerIsReflectionEnabledByDefault>false</JsonSerializerIsReflectionEnabledByDefault>
   </PropertyGroup>
 
   <ItemGroup>
@@ -27,10 +28,11 @@
     <InternalsVisibleTo Include="NeonCat.SensorHost.Tests" />
   </ItemGroup>
 
-  <Target Name="ExcludeUnusedDiaSymReaderFromRuntimePack" AfterTargets="ResolveRuntimePackAssets">
+  <!-- Strip unused diagnostic and QUIC native binaries from self-contained / runtime-pack output -->
+  <Target Name="ExcludeUnusedRuntimePackNativeAssets" AfterTargets="ResolveRuntimePackAssets">
     <ItemGroup>
-      <RuntimePackAsset Remove="@(RuntimePackAsset)" Condition="'%(Filename)%(Extension)' == 'Microsoft.DiaSymReader.Native.amd64.dll'" />
-      <ReferenceCopyLocalPaths Remove="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)%(Extension)' == 'Microsoft.DiaSymReader.Native.amd64.dll'" />
+      <RuntimePackAsset Remove="@(RuntimePackAsset)" Condition="'%(Filename)%(Extension)' == 'Microsoft.DiaSymReader.Native.amd64.dll' Or '%(Filename)%(Extension)' == 'mscordaccore.dll' Or $([System.String]::Copy('%(Filename)').StartsWith('mscordaccore_amd64_amd64_')) Or '%(Filename)%(Extension)' == 'mscordbi.dll' Or '%(Filename)%(Extension)' == 'createdump.exe' Or '%(Filename)%(Extension)' == 'clretwrc.dll' Or '%(Filename)%(Extension)' == 'msquic.dll'" />
+      <ReferenceCopyLocalPaths Remove="@(ReferenceCopyLocalPaths)" Condition="'%(Filename)%(Extension)' == 'Microsoft.DiaSymReader.Native.amd64.dll' Or '%(Filename)%(Extension)' == 'mscordaccore.dll' Or $([System.String]::Copy('%(Filename)').StartsWith('mscordaccore_amd64_amd64_')) Or '%(Filename)%(Extension)' == 'mscordbi.dll' Or '%(Filename)%(Extension)' == 'createdump.exe' Or '%(Filename)%(Extension)' == 'clretwrc.dll' Or '%(Filename)%(Extension)' == 'msquic.dll'" />
     </ItemGroup>
   </Target>
 </Project>
