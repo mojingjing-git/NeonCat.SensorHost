@@ -145,15 +145,19 @@ public sealed class PipeSecurityAndProtocolTests
                 56.5f)
         ]);
         FakeEtwController fakeEtw = new();
-        FakePresentMonRunner fakeRunner = new(binaryAvailable: true);
+        FakeNativeEtwTraceApi fakeTraceApi = new();
 
         LhmSensorProvider lhmProvider = new(new PawnIoDetector(fakePawn), fakeLhm);
-        PresentMonFpsProvider fpsProvider = new(
+        NativeEtwFpsProvider fpsProvider = new(
             etwFpsAuthorized: false,
-            presentMonExecutablePath: @"C:\fake\PresentMon.exe",
             etwController: fakeEtw,
             sessionFilter: new FakeInteractiveFilter(true),
-            processRunner: fakeRunner);
+            monotonicClockMs: null,
+            processInfoResolver: null,
+            foregroundPidResolver: null,
+            hostProcessId: null,
+            qpcFrequencyOverride: null,
+            traceApi: fakeTraceApi);
 
         SensorHostConfiguration config = new()
         {
@@ -205,7 +209,7 @@ public sealed class PipeSecurityAndProtocolTests
             Assert.Equal("CAPABILITY_NOT_AUTHORIZED", fpsDenied.ErrorCode);
             Assert.Null(fpsDenied.Batch);
             Assert.Equal(0, server.EtwActivationCount);
-            Assert.Equal(0, fakeRunner.StartCalls);
+            Assert.Equal(0, fakeTraceApi.StartTraceCalls);
 
             // Mixed authorized + unauthorized Subscribe MUST reject atomically with ETW == 0
             SensorPipeResponse mixedDenied = await SendRequestAsync(client, new SensorPipeRequest(
@@ -513,29 +517,101 @@ internal sealed class FakeInteractiveFilter(bool allowAll) : IInteractiveSession
     public bool IsInteractiveUserProcess(uint processId, string? processName) => allowAll;
 }
 
-internal sealed class FakePresentMonRunner(bool binaryAvailable) : IPresentMonProcessRunner
+internal sealed unsafe class FakeNativeEtwTraceApi : INativeFpsTraceApi
 {
-    public int StartCalls { get; private set; }
+    private readonly object _gate = new();
+    private readonly Dictionary<ulong, ManualResetEventSlim> _consumers = [];
+    private ulong _nextHandle = 100;
+    private int _startTraceCalls;
+    private int _closeTraceCalls;
+    private nint _eventCallback;
+    private nint _context;
+
+    public int StartTraceCalls => Volatile.Read(ref _startTraceCalls);
+    public int CloseTraceCalls => Volatile.Read(ref _closeTraceCalls);
     public string? LastSessionName { get; private set; }
-    public Action<string>? LastLineCallback { get; private set; }
-    public FakePresentMonHandle? LastHandle { get; private set; }
 
-    public bool IsBinaryAvailable(string executablePath) => binaryAvailable;
-
-    public IPresentMonProcessHandle StartCapture(string executablePath, string sessionName, Action<string> onStdoutLine)
+    public uint StartTrace(out ulong traceHandle, string instanceName, nint properties)
     {
-        StartCalls++;
-        LastSessionName = sessionName;
-        LastLineCallback = onStdoutLine;
-        LastHandle = new FakePresentMonHandle();
-        return LastHandle;
+        Interlocked.Increment(ref _startTraceCalls);
+        lock (_gate)
+        {
+            LastSessionName = instanceName;
+            traceHandle = ++_nextHandle;
+            return Win32PipeInterop.ErrorSuccess;
+        }
     }
-}
 
-internal sealed class FakePresentMonHandle : IPresentMonProcessHandle
-{
-    public bool IsRunning { get; private set; } = true;
-    public bool Terminated { get; private set; }
-    public void TerminateImmediately() { IsRunning = false; Terminated = true; }
-    public void Dispose() => TerminateImmediately();
+    public uint EnableProvider(ulong traceHandle, in Guid providerId, uint controlCode, byte level, ulong matchAnyKeyword) =>
+        Win32PipeInterop.ErrorSuccess;
+
+    public ulong OpenTrace(ref EtwEventTraceLogfileW logfile, out int lastWin32Error)
+    {
+        lastWin32Error = 0;
+        lock (_gate)
+        {
+            ulong consumer = ++_nextHandle;
+            _consumers[consumer] = new ManualResetEventSlim(false);
+            _eventCallback = logfile.EventRecordCallback;
+            _context = logfile.Context;
+            return consumer;
+        }
+    }
+
+    public uint ProcessTrace(ulong consumerHandle)
+    {
+        ManualResetEventSlim? signal;
+        lock (_gate)
+        {
+            _consumers.TryGetValue(consumerHandle, out signal);
+        }
+
+        signal?.Wait(TimeSpan.FromSeconds(5));
+        lock (_gate)
+        {
+            if (_consumers.Remove(consumerHandle, out ManualResetEventSlim? removed))
+            {
+                removed.Dispose();
+            }
+        }
+        return Win32PipeInterop.ErrorSuccess;
+    }
+
+    public uint CloseTrace(ulong consumerHandle)
+    {
+        Interlocked.Increment(ref _closeTraceCalls);
+        lock (_gate)
+        {
+            if (_consumers.TryGetValue(consumerHandle, out ManualResetEventSlim? signal))
+            {
+                signal.Set();
+            }
+        }
+        return Win32PipeInterop.ErrorSuccess;
+    }
+
+    public void EmitDxgiPresent(uint processId, long qpcTimestamp)
+    {
+        nint cb;
+        nint ctx;
+        lock (_gate)
+        {
+            cb = _eventCallback;
+            ctx = _context;
+        }
+
+        if (cb == nint.Zero || ctx == nint.Zero)
+        {
+            return;
+        }
+
+        EtwEventRecord rec = default;
+        rec.EventHeader.ProcessId = processId;
+        rec.EventHeader.TimeStamp = qpcTimestamp;
+        rec.EventHeader.ProviderId = NativeEtwFpsProvider.MicrosoftWindowsDxgiProviderGuid;
+        rec.EventHeader.EventDescriptor.Id = NativeEtwFpsProvider.DxgiPresentStartEventId;
+        rec.UserContext = ctx;
+
+        ((delegate* unmanaged[Stdcall]<EtwEventRecord*, void>)cb)(&rec);
+    }
 }

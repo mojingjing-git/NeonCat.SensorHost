@@ -18,7 +18,6 @@ public sealed record DryRunProbeReport(
     bool IsElevatedProcess,
     PawnIoDetectionResult PawnIo,
     bool EtwFpsAuthorizedDefault,
-    bool PresentMonSidecarFound,
     string EtwSessionName,
     IReadOnlyList<MetricSample> ProbedHardwareSamples);
 
@@ -185,7 +184,7 @@ public static class Program
         PawnIoDetectionResult pawnIo = detector.Detect();
 
         using LhmSensorProvider lhm = new(detector);
-        using PresentMonFpsProvider fps = new(etwFpsAuthorized: false);
+        using NativeEtwFpsProvider fps = new(etwFpsAuthorized: false);
 
         string[] probeMetrics =
         [
@@ -201,14 +200,12 @@ public static class Program
         ];
 
         ProviderSampleSnapshot snapshot = lhm.ReadSamples(probeMetrics, Environment.TickCount64);
-        string presentMonPath = Path.Combine(AppContext.BaseDirectory, "PresentMon.exe");
 
         DryRunProbeReport report = new(
             HostVersion: HostVersion,
             IsElevatedProcess: isElevated,
             PawnIo: pawnIo,
             EtwFpsAuthorizedDefault: fps.EtwFpsAuthorized,
-            PresentMonSidecarFound: File.Exists(presentMonPath),
             EtwSessionName: fps.EtwSessionName,
             ProbedHardwareSamples: snapshot.Samples);
 
@@ -226,7 +223,7 @@ public static class Program
         Console.WriteLine($"  PawnIO Guidance Action    : {pawnIo.Guidance.RecommendedActionCode}");
         Console.WriteLine($"  PawnIO Official CLI       : {pawnIo.Guidance.WingetCommand}");
         Console.WriteLine($"  PawnIO Official URL       : {pawnIo.Guidance.OfficialDownloadUrl}");
-        Console.WriteLine($"  ETW FPS Authorized Default: {report.EtwFpsAuthorizedDefault} (Session={report.EtwSessionName}, SidecarPresent={report.PresentMonSidecarFound})");
+        Console.WriteLine($"  ETW FPS Authorized Default: {report.EtwFpsAuthorizedDefault} (Session={report.EtwSessionName})");
         Console.WriteLine("  Hardware Sensor Samples   :");
         foreach (MetricSample s in snapshot.Samples)
         {

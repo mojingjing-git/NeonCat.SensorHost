@@ -525,7 +525,9 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
 
     private volatile FpsTraceSessionContext? _activeSession;
     private Thread? _drainingThread;
-    private bool _starting;
+    private long _lifecycleGeneration;
+    private TaskCompletionSource<bool>? _inFlightStartTcs;
+    private long _inFlightStartGen;
     private volatile bool _etwFpsAuthorized;
     private volatile bool _instantlyDisabled;
     private volatile bool _systemSuspended;
@@ -659,175 +661,286 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
 
-        Thread? threadToJoin;
-        lock (_sync)
+        Thread? lastJoinedDrainingThread = null;
+        TaskCompletionSource<bool> ownedTcs;
+        long startGen;
+
+        while (true)
         {
-            if (!_etwFpsAuthorized || _instantlyDisabled || _systemSuspended || Volatile.Read(ref _disposed) != 0)
+            Task<bool>? taskToWait = null;
+            bool returnSharedResult = false;
+            Thread? threadToJoin = null;
+
+            lock (_sync)
             {
-                return false;
-            }
-
-            if (_captureActive && _activeSession?.ProcessingThread is { IsAlive: true })
-            {
-                return true;
-            }
-
-            if (_starting)
-            {
-                return false;
-            }
-
-            threadToJoin = DetachActiveSessionLocked() ?? _drainingThread;
-        }
-
-        JoinThreadOutsideLock(threadToJoin);
-
-        lock (_sync)
-        {
-            if (!_etwFpsAuthorized || _instantlyDisabled || _systemSuspended || Volatile.Read(ref _disposed) != 0)
-            {
-                return false;
-            }
-
-            if (_captureActive && _activeSession?.ProcessingThread is { IsAlive: true })
-            {
-                return true;
-            }
-
-            if (_drainingThread is not null)
-            {
-                if (_drainingThread.IsAlive)
+                if (!_etwFpsAuthorized || _instantlyDisabled || _systemSuspended || Volatile.Read(ref _disposed) != 0)
                 {
-                    _lastStartError = "NATIVE_ETW_SESSION_DRAINING";
                     return false;
                 }
 
-                _drainingThread = null;
+                if (_captureActive && _activeSession?.ProcessingThread is { IsAlive: true })
+                {
+                    return true;
+                }
+
+                if (_inFlightStartTcs is not null)
+                {
+                    taskToWait = _inFlightStartTcs.Task;
+                    returnSharedResult = _inFlightStartGen == _lifecycleGeneration;
+                }
+                else if (_activeSession is not null)
+                {
+                    threadToJoin = DetachActiveSessionLocked();
+                }
+                else if (_drainingThread is not null)
+                {
+                    if (!_drainingThread.IsAlive)
+                    {
+                        _drainingThread = null;
+                    }
+                    else if (!ReferenceEquals(lastJoinedDrainingThread, _drainingThread))
+                    {
+                        lastJoinedDrainingThread = _drainingThread;
+                        threadToJoin = _drainingThread;
+                    }
+                    else
+                    {
+                        _lastStartError = "NATIVE_ETW_SESSION_DRAINING";
+                        return false;
+                    }
+                }
+
+                if (taskToWait is null && threadToJoin is null && _activeSession is null && _drainingThread is null)
+                {
+                    startGen = ++_lifecycleGeneration;
+                    ownedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    _inFlightStartTcs = ownedTcs;
+                    _inFlightStartGen = startGen;
+                    break;
+                }
             }
 
-            if (_starting)
+            if (taskToWait is not null)
             {
-                return false;
+                bool sharedResult = taskToWait.GetAwaiter().GetResult();
+                if (returnSharedResult)
+                {
+                    return sharedResult;
+                }
+
+                continue;
             }
 
-            _starting = true;
+            if (threadToJoin is not null)
+            {
+                JoinThreadOutsideLock(threadToJoin);
+            }
+        }
+
+        bool started = false;
+        try
+        {
+            nint propsBuf = nint.Zero;
+            FpsTraceSessionContext? sessionCtx = null;
+            nint loggerNamePtr = nint.Zero;
+            GCHandle ctxHandle = default;
+            bool handedToThread = false;
+
             try
             {
                 _etwController.CleanupOrphanSessions(SessionNamePrefix, ExtractPidFromSessionName());
 
+                lock (_sync)
+                {
+                    if (IsStartupCancelledLocked(startGen))
+                    {
+                        return false;
+                    }
+                }
+
                 int propsSize = sizeof(Win32PipeInterop.EventTraceProperties);
                 int nameBytes = (EtwSessionName.Length + 2) * 2;
                 int totalSize = propsSize + nameBytes;
-                nint propsBuf = Marshal.AllocHGlobal(totalSize);
+                propsBuf = Marshal.AllocHGlobal(totalSize);
 
-                try
+                new Span<byte>((void*)propsBuf, totalSize).Clear();
+                Win32PipeInterop.EventTraceProperties props = new()
                 {
-                    new Span<byte>((void*)propsBuf, totalSize).Clear();
-                    Win32PipeInterop.EventTraceProperties props = new()
+                    Wnode = new Win32PipeInterop.WnodeHeader
                     {
-                        Wnode = new Win32PipeInterop.WnodeHeader
-                        {
-                            BufferSize = (uint)totalSize,
-                            ClientContext = 1, // QPC timestamps
-                            Flags = Win32PipeInterop.WnodeFlagTracedGuid
-                        },
-                        BufferSize = 64,
-                        MinimumBuffers = 4,
-                        MaximumBuffers = 16,
-                        LogFileMode = EventTraceRealTimeMode,
-                        FlushTimer = 1,
-                        LoggerNameOffset = (uint)propsSize
-                    };
-                    Marshal.StructureToPtr(props, propsBuf, fDeleteOld: false);
+                        BufferSize = (uint)totalSize,
+                        ClientContext = 1, // QPC timestamps
+                        Flags = Win32PipeInterop.WnodeFlagTracedGuid
+                    },
+                    BufferSize = 64,
+                    MinimumBuffers = 4,
+                    MaximumBuffers = 16,
+                    LogFileMode = EventTraceRealTimeMode,
+                    FlushTimer = 1,
+                    LoggerNameOffset = (uint)propsSize
+                };
+                Marshal.StructureToPtr(props, propsBuf, fDeleteOld: false);
 
-                    uint startStatus = _traceApi.StartTrace(out ulong sessionHandle, EtwSessionName, propsBuf);
-                    if (startStatus == ErrorAlreadyExists)
+                uint startStatus = _traceApi.StartTrace(out ulong sessionHandle, EtwSessionName, propsBuf);
+                if (startStatus == ErrorAlreadyExists)
+                {
+                    lock (_sync)
                     {
-                        _etwController.TryStopSession(EtwSessionName);
-                        new Span<byte>((void*)propsBuf, totalSize).Clear();
-                        Marshal.StructureToPtr(props, propsBuf, fDeleteOld: false);
-                        startStatus = _traceApi.StartTrace(out sessionHandle, EtwSessionName, propsBuf);
+                        if (IsStartupCancelledLocked(startGen))
+                        {
+                            return false;
+                        }
                     }
 
-                    if (startStatus != Win32PipeInterop.ErrorSuccess)
+                    _etwController.TryStopSession(EtwSessionName);
+
+                    lock (_sync)
                     {
-                        _lastStartError = startStatus == Win32PipeInterop.ErrorAccessDenied
-                            ? "NATIVE_ETW_PRIVILEGE_REQUIRED"
-                            : $"NATIVE_ETW_START_FAILED_{startStatus}";
+                        if (IsStartupCancelledLocked(startGen))
+                        {
+                            return false;
+                        }
+                    }
+
+                    new Span<byte>((void*)propsBuf, totalSize).Clear();
+                    Marshal.StructureToPtr(props, propsBuf, fDeleteOld: false);
+                    startStatus = _traceApi.StartTrace(out sessionHandle, EtwSessionName, propsBuf);
+                }
+
+                if (startStatus != Win32PipeInterop.ErrorSuccess)
+                {
+                    lock (_sync)
+                    {
+                        if (!IsStartupCancelledLocked(startGen))
+                        {
+                            _lastStartError = startStatus == Win32PipeInterop.ErrorAccessDenied
+                                ? "NATIVE_ETW_PRIVILEGE_REQUIRED"
+                                : $"NATIVE_ETW_START_FAILED_{startStatus}";
+                        }
+                    }
+                    return false;
+                }
+
+                sessionCtx = new FpsTraceSessionContext(this, EtwSessionName)
+                {
+                    SessionHandle = sessionHandle
+                };
+
+                lock (_sync)
+                {
+                    if (IsStartupCancelledLocked(startGen))
+                    {
                         return false;
                     }
+                }
 
-                    uint dxgiErr = _traceApi.EnableProvider(
-                        sessionHandle,
-                        in MicrosoftWindowsDxgiProviderGuid,
-                        EventControlCodeEnableProvider,
-                        TraceLevelInformation,
-                        ulong.MaxValue);
+                uint dxgiErr = _traceApi.EnableProvider(
+                    sessionHandle,
+                    in MicrosoftWindowsDxgiProviderGuid,
+                    EventControlCodeEnableProvider,
+                    TraceLevelInformation,
+                    ulong.MaxValue);
 
-                    uint d3d9Err = _traceApi.EnableProvider(
-                        sessionHandle,
-                        in MicrosoftWindowsD3D9ProviderGuid,
-                        EventControlCodeEnableProvider,
-                        TraceLevelInformation,
-                        ulong.MaxValue);
+                lock (_sync)
+                {
+                    if (IsStartupCancelledLocked(startGen))
+                    {
+                        return false;
+                    }
+                }
+
+                uint d3d9Err = _traceApi.EnableProvider(
+                    sessionHandle,
+                    in MicrosoftWindowsD3D9ProviderGuid,
+                    EventControlCodeEnableProvider,
+                    TraceLevelInformation,
+                    ulong.MaxValue);
+
+                lock (_sync)
+                {
+                    if (IsStartupCancelledLocked(startGen))
+                    {
+                        return false;
+                    }
 
                     if (dxgiErr != Win32PipeInterop.ErrorSuccess && d3d9Err != Win32PipeInterop.ErrorSuccess)
                     {
-                        _etwController.TryStopSession(EtwSessionName);
                         _lastStartError = $"NATIVE_ETW_ENABLE_FAILED_{dxgiErr}";
                         return false;
                     }
+                }
 
-                    FpsTraceSessionContext sessionCtx = new(this, EtwSessionName)
+                loggerNamePtr = Marshal.StringToHGlobalUni(EtwSessionName);
+                ctxHandle = GCHandle.Alloc(sessionCtx, GCHandleType.Normal);
+
+                EtwEventTraceLogfileW logfile = default;
+                logfile.LoggerName = loggerNamePtr;
+                logfile.ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord | ProcessTraceModeRawTimestamp;
+                logfile.BufferCallback = (nint)(delegate* unmanaged[Stdcall]<EtwEventTraceLogfileW*, uint>)&OnNativeBufferCallback;
+                logfile.EventRecordCallback = (nint)(delegate* unmanaged[Stdcall]<EtwEventRecord*, void>)&OnNativeEventRecord;
+                logfile.Context = GCHandle.ToIntPtr(ctxHandle);
+
+                ulong consumerHandle = _traceApi.OpenTrace(ref logfile, out int openErr);
+                if (consumerHandle == InvalidProcessTraceHandle)
+                {
+                    lock (_sync)
                     {
-                        SessionHandle = sessionHandle
-                    };
-                    nint loggerNamePtr = Marshal.StringToHGlobalUni(EtwSessionName);
-                    GCHandle ctxHandle = GCHandle.Alloc(sessionCtx, GCHandleType.Normal);
-                    bool handedToThread = false;
-
-                    try
-                    {
-                        EtwEventTraceLogfileW logfile = default;
-                        logfile.LoggerName = loggerNamePtr;
-                        logfile.ProcessTraceMode = ProcessTraceModeRealTime | ProcessTraceModeEventRecord | ProcessTraceModeRawTimestamp;
-                        logfile.BufferCallback = (nint)(delegate* unmanaged[Stdcall]<EtwEventTraceLogfileW*, uint>)&OnNativeBufferCallback;
-                        logfile.EventRecordCallback = (nint)(delegate* unmanaged[Stdcall]<EtwEventRecord*, void>)&OnNativeEventRecord;
-                        logfile.Context = GCHandle.ToIntPtr(ctxHandle);
-
-                        ulong consumerHandle = _traceApi.OpenTrace(ref logfile, out int openErr);
-                        if (consumerHandle == InvalidProcessTraceHandle)
+                        if (!IsStartupCancelledLocked(startGen))
                         {
-                            _etwController.TryStopSession(EtwSessionName);
                             _lastStartError = $"NATIVE_ETW_OPEN_FAILED_{openErr}";
-                            return false;
                         }
-
-                        sessionCtx.ConsumerHandle = consumerHandle;
-                        _activeSession = sessionCtx;
-                        lock (_aggregationSync)
-                        {
-                            EstablishEventsLostBaselineLocked(sessionCtx);
-                        }
-                        _lastStartError = null;
-                        _captureActive = true;
-
-                        ulong localConsumer = consumerHandle;
-                        nint localLoggerPtr = loggerNamePtr;
-                        Thread thread = new(() => RunProcessTraceLoop(sessionCtx, localConsumer, ctxHandle, localLoggerPtr))
-                        {
-                            IsBackground = true,
-                            Name = "NeonCat.NativeEtwFps"
-                        };
-                        sessionCtx.ProcessingThread = thread;
-                        thread.Start();
-                        handedToThread = true;
-                        Interlocked.Increment(ref _activationCount);
-                        return true;
                     }
-                    finally
+                    return false;
+                }
+
+                sessionCtx.ConsumerHandle = consumerHandle;
+
+                lock (_sync)
+                {
+                    if (IsStartupCancelledLocked(startGen))
                     {
-                        if (!handedToThread)
+                        return false;
+                    }
+
+                    _activeSession = sessionCtx;
+                    lock (_aggregationSync)
+                    {
+                        EstablishEventsLostBaselineLocked(sessionCtx);
+                    }
+                    _lastStartError = null;
+                    _captureActive = true;
+
+                    ulong localConsumer = consumerHandle;
+                    nint localLoggerPtr = loggerNamePtr;
+                    GCHandle localCtxHandle = ctxHandle;
+                    FpsTraceSessionContext localSessionCtx = sessionCtx;
+                    Thread thread = new(() => RunProcessTraceLoop(localSessionCtx, localConsumer, localCtxHandle, localLoggerPtr))
+                    {
+                        IsBackground = true,
+                        Name = "NeonCat.NativeEtwFps"
+                    };
+                    sessionCtx.ProcessingThread = thread;
+                    thread.Start();
+                    handedToThread = true;
+                    Interlocked.Increment(ref _activationCount);
+                    started = true;
+                }
+
+                return true;
+            }
+            finally
+            {
+                if (propsBuf != nint.Zero)
+                {
+                    Marshal.FreeHGlobal(propsBuf);
+                    propsBuf = nint.Zero;
+                }
+
+                if (!handedToThread)
+                {
+                    if (sessionCtx is not null)
+                    {
+                        lock (_sync)
                         {
                             if (ReferenceEquals(_activeSession, sessionCtx))
                             {
@@ -835,31 +948,47 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
                                 _captureActive = false;
                             }
                             sessionCtx.ProcessingThread = null;
-                            Volatile.Write(ref sessionCtx.StopRequested, 1);
-                            CloseConsumerOnce(sessionCtx);
-                            StopControllerSessionOnce(sessionCtx, isCurrentSession: true);
-                            if (ctxHandle.IsAllocated)
-                            {
-                                ctxHandle.Free();
-                            }
-                            if (loggerNamePtr != nint.Zero)
-                            {
-                                Marshal.FreeHGlobal(loggerNamePtr);
-                            }
                         }
+
+                        Volatile.Write(ref sessionCtx.StopRequested, 1);
+                        CloseConsumerOnce(sessionCtx);
+                        StopControllerSessionOnce(sessionCtx, isCurrentSession: true);
+                    }
+
+                    if (ctxHandle.IsAllocated)
+                    {
+                        ctxHandle.Free();
+                    }
+
+                    if (loggerNamePtr != nint.Zero)
+                    {
+                        Marshal.FreeHGlobal(loggerNamePtr);
+                        loggerNamePtr = nint.Zero;
                     }
                 }
-                finally
-                {
-                    Marshal.FreeHGlobal(propsBuf);
-                }
-            }
-            finally
-            {
-                _starting = false;
             }
         }
+        finally
+        {
+            lock (_sync)
+            {
+                if (ReferenceEquals(_inFlightStartTcs, ownedTcs))
+                {
+                    _inFlightStartTcs = null;
+                    _inFlightStartGen = 0;
+                }
+            }
+
+            ownedTcs.TrySetResult(started);
+        }
     }
+
+    private bool IsStartupCancelledLocked(long startGen) =>
+        _lifecycleGeneration != startGen ||
+        !_etwFpsAuthorized ||
+        _instantlyDisabled ||
+        _systemSuspended ||
+        Volatile.Read(ref _disposed) != 0;
 
     public void DisableImmediately()
     {
@@ -868,6 +997,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         {
             _instantlyDisabled = true;
             _etwFpsAuthorized = false;
+            _lifecycleGeneration++;
             threadToJoin = DetachActiveSessionLocked();
         }
 
@@ -879,6 +1009,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
         Thread? threadToJoin;
         lock (_sync)
         {
+            _lifecycleGeneration++;
             threadToJoin = DetachActiveSessionLocked();
         }
 
@@ -893,6 +1024,7 @@ public sealed unsafe partial class NativeEtwFpsProvider : INativeEtwFpsBackend
             _systemSuspended = suspended;
             if (suspended)
             {
+                _lifecycleGeneration++;
                 threadToJoin = DetachActiveSessionLocked();
             }
         }

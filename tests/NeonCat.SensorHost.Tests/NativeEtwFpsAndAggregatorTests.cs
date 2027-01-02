@@ -186,79 +186,80 @@ public sealed class NativeEtwFpsAndAggregatorTests
     }
 
     [Fact]
-    public void PresentMonFpsProvider_RestartsCrashedHelperAfter30sBackoff_AndFallsBackToNativeEtwWhenBinaryMissing()
+    public void NativeEtwFpsProvider_EnforcesAuthorizationGate_AndSupportsCleanStopAndRestart()
     {
         long clockMs = 10_000;
         FakeEtwController etw = new();
-        FakePresentMonRunner runner = new(binaryAvailable: true);
 
-        using (PresentMonFpsProvider fps = new(
-            etwFpsAuthorized: true,
-            presentMonExecutablePath: @"C:\fake\PresentMon.exe",
+        // 1. Unauthorized NativeEtwFpsProvider never starts ETW session and returns PermissionDenied
+        FakeNativeEtwTraceApi unauthApi = new();
+        using (NativeEtwFpsProvider unauthFps = new(
+            etwFpsAuthorized: false,
             etwController: etw,
             sessionFilter: new FakeInteractiveFilter(true),
-            processRunner: runner,
             monotonicClockMs: () => clockMs,
-            hostProcessId: 9001))
+            processInfoResolver: _ => (111UL, "Game.exe"),
+            foregroundPidResolver: () => 777u,
+            hostProcessId: 9001,
+            qpcFrequencyOverride: 10_000_000L,
+            traceApi: unauthApi,
+            stopJoinTimeoutMs: 500))
         {
-            Assert.True(fps.TryEnsureCaptureStarted());
-            Assert.Equal(1, runner.StartCalls);
-
-            // Simulate helper crash 2 seconds after start
-            clockMs += 2_000;
-            runner.LastHandle!.TerminateImmediately();
-            Assert.False(fps.IsCaptureActive);
-
-            // ReadSamples within 30s backoff must NOT spam restarts
-            ProviderSampleSnapshot duringBackoff = fps.ReadSamples([SensorMetricCatalog.GameFps], clockMs);
-            Assert.Equal(1, runner.StartCalls);
-            Assert.Equal("PRESENTMON_CRASH_RESTART_BACKOFF", duringBackoff.Samples[0].Reason);
-
-            // Advance past 30s backoff -> ReadSamples automatically restarts helper
-            clockMs += PresentMonFpsProvider.CrashRestartBackoffMs;
-            ProviderSampleSnapshot afterBackoff = fps.ReadSamples([SensorMetricCatalog.GameFps], clockMs);
-            Assert.Equal(2, runner.StartCalls);
-            Assert.Equal(1, fps.CrashRestartCount);
-            Assert.True(fps.IsCaptureActive);
-            Assert.Equal("NO_ACTIVE_INTERACTIVE_GAME_PRESENT", afterBackoff.Samples[0].Reason);
+            Assert.False(unauthFps.IsAvailable);
+            Assert.False(unauthFps.TryEnsureCaptureStarted());
+            Assert.Equal(0, unauthApi.StartTraceCalls);
+            ProviderSampleSnapshot denied = unauthFps.ReadSamples([SensorMetricCatalog.GameFps], clockMs);
+            Assert.Equal(MetricAvailability.PermissionDenied, denied.Samples[0].Availability);
+            Assert.Equal("ETW_FPS_NOT_AUTHORIZED", denied.Samples[0].Reason);
         }
 
-        // Missing PresentMon.exe -> seamless fallback to native ETW backend
-        FakeNativeEtwBackend fakeNative = new();
-        FakePresentMonRunner missingRunner = new(binaryAvailable: false);
-        using (PresentMonFpsProvider fallbackFps = new(
+        // 2. Authorized NativeEtwFpsProvider starts, stops cleanly, restarts immediately, and honors DisableImmediately
+        FakeNativeEtwTraceApi authApi = new();
+        using (NativeEtwFpsProvider fps = new(
             etwFpsAuthorized: true,
-            presentMonExecutablePath: @"C:\missing\PresentMon.exe",
             etwController: etw,
             sessionFilter: new FakeInteractiveFilter(true),
-            processRunner: missingRunner,
             monotonicClockMs: () => clockMs,
+            processInfoResolver: _ => (222UL, "Game.exe"),
+            foregroundPidResolver: () => 777u,
             hostProcessId: 9002,
-            nativeEtwFallback: fakeNative))
+            qpcFrequencyOverride: 10_000_000L,
+            traceApi: authApi,
+            stopJoinTimeoutMs: 500))
         {
-            Assert.True(fallbackFps.IsAvailable);
-            ProviderSampleSnapshot snap = fallbackFps.ReadSamples([SensorMetricCatalog.GameFps], clockMs);
-            Assert.True(fallbackFps.UsingNativeFallback);
-            Assert.Equal(1, fakeNative.StartCalls);
-            Assert.Equal(144.0, snap.Samples[0].Value);
-            Assert.Equal(0, missingRunner.StartCalls);
+            Assert.True(fps.IsAvailable);
+            Assert.True(fps.TryEnsureCaptureStarted());
+            Assert.Equal(1, authApi.StartTraceCalls);
+            Assert.Equal(1, fps.ActivationCount);
+            Assert.True(fps.IsCaptureActive);
 
-            fallbackFps.DisableImmediately();
-            Assert.True(fakeNative.Disabled);
-            Assert.False(fallbackFps.IsCaptureActive);
+            // Stop capture clears active session; immediate restart succeeds cleanly
+            clockMs += 500;
+            fps.StopCapture();
+            Assert.False(fps.IsCaptureActive);
+
+            clockMs += 500;
+            Assert.True(fps.TryEnsureCaptureStarted());
+            Assert.Equal(2, authApi.StartTraceCalls);
+            Assert.Equal(2, fps.ActivationCount);
+            Assert.True(fps.IsCaptureActive);
+
+            // DisableImmediately revokes authorization and blocks further restarts
+            fps.DisableImmediately();
+            Assert.False(fps.EtwFpsAuthorized);
+            Assert.False(fps.IsAvailable);
+            Assert.False(fps.IsCaptureActive);
+            Assert.False(fps.TryEnsureCaptureStarted());
+            Assert.Equal(2, authApi.StartTraceCalls);
+            ProviderSampleSnapshot disabledSnap = fps.ReadSamples([SensorMetricCatalog.GameFps], clockMs + 100);
+            Assert.Equal(MetricAvailability.PermissionDenied, disabledSnap.Samples[0].Availability);
+            Assert.Equal("ETW_FPS_DISABLED_FOR_ANTICHEAT", disabledSnap.Samples[0].Reason);
         }
     }
 
     [Fact]
-    public void Win32JobObject_AndCrashLogWriter_OperateCleanly()
+    public void CrashLogWriter_OperatesCleanly()
     {
-        using Win32JobObject? job = Win32JobObject.TryCreateKillOnClose(out int win32Err);
-        Assert.NotNull(job);
-        Assert.Equal(0, win32Err);
-        Assert.True(job!.IsValid);
-        job.Dispose();
-        Assert.False(job.IsValid);
-
         string tempLogDir = Path.Combine(Path.GetTempPath(), $"NeonCat.Tests.CrashLog.{Guid.NewGuid():N}");
         try
         {
@@ -469,48 +470,6 @@ public sealed class NativeEtwFpsAndAggregatorTests
 
             var fn = (delegate* unmanaged[Stdcall]<EtwEventRecord*, void>)cb;
             fn(&rec);
-        }
-    }
-
-    private sealed class FakeNativeEtwBackend : INativeEtwFpsBackend
-    {
-        public int StartCalls { get; private set; }
-        public bool Disabled { get; private set; }
-        public bool EtwFpsAuthorized => !Disabled;
-        public bool IsCaptureActive { get; private set; }
-        public int ActivationCount => StartCalls;
-        public SensorCapabilityKind CapabilityKind => SensorCapabilityKind.GameFpsEtw;
-        public IReadOnlyList<string> SupportedMetricIds => [SensorMetricCatalog.GameFps];
-        public bool IsAvailable => !Disabled;
-        public string StatusCode => Disabled ? "ETW_FPS_DISABLED_FOR_ANTICHEAT" : (IsCaptureActive ? "OK_NATIVE_ETW" : "STANDBY_NATIVE_ETW");
-
-        public bool TryEnsureCaptureStarted()
-        {
-            if (Disabled) return false;
-            StartCalls++;
-            IsCaptureActive = true;
-            return true;
-        }
-
-        public void StopCapture() => IsCaptureActive = false;
-        public void DisableImmediately() { Disabled = true; IsCaptureActive = false; }
-        public void EnterIdleSleep() => StopCapture();
-        public void WakeFromIdle() { }
-        public void Dispose() => StopCapture();
-
-        public ProviderSampleSnapshot ReadSamples(IReadOnlyCollection<string> requestedMetricIds, long monotonicTimestampMs)
-        {
-            List<MetricSample> samples = requestedMetricIds.Select(id => new MetricSample(
-                MetricId: id,
-                DeviceId: "game:foreground",
-                Source: "NeonCat.SensorHost.NativeEtw",
-                Value: id == SensorMetricCatalog.GameFps ? 144.0 : 6.94,
-                Unit: id == SensorMetricCatalog.GameFps ? "fps" : "ms",
-                Quality: SampleQuality.Good,
-                Availability: MetricAvailability.Available,
-                Reason: null,
-                MonotonicTimestampMs: monotonicTimestampMs)).ToList();
-            return new ProviderSampleSnapshot([], samples);
         }
     }
 }

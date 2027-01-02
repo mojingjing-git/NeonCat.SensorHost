@@ -367,15 +367,9 @@ public sealed class SensorHostWave2OptimizationTests
         var reader = new CountingAdvancedLhmReader();
         using var lhmProvider = new LhmSensorProvider(new PawnIoDetector(new FakePawnIoBackend()), reader, () => true);
         var traceApi = new FakeFpsTraceApi();
-        using var fpsProvider = new PresentMonFpsProvider(
-            etwFpsAuthorized: true,
-            presentMonExecutablePath: @"C:\nonexistent\PresentMon.exe",
-            etwController: new FakeEtwController(),
-            sessionFilter: new FakeInteractiveFilter(),
-            monotonicClockMs: () => clockMs,
-            nativeEtwFallback: new NativeEtwFpsProvider(
-                true, new FakeEtwController(), new FakeInteractiveFilter(), () => clockMs,
-                _ => (1UL, "Game.exe"), () => 777u, 9101, 10_000_000L, traceApi));
+        using var fpsProvider = new NativeEtwFpsProvider(
+            true, new FakeEtwController(), new FakeInteractiveFilter(), () => clockMs,
+            _ => (1UL, "Game.exe"), () => 777u, 9101, 10_000_000L, traceApi);
 
         var config = new SensorHostConfiguration
         {

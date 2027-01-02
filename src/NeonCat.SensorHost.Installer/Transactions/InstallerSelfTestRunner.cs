@@ -60,10 +60,10 @@ public static class InstallerSelfTestRunner
             {
                 string srcDir = Path.Combine(workspaceRoot, "src-v1.0.0-tampered");
                 SignedManifestEnvelope env = CreateSignedReleasePayload(srcDir, "1.0.0", 100, trustedKey, "release-key-1");
-                string presentMonPath = Path.Combine(srcDir, "PresentMon.exe");
-                byte[] bytes = File.ReadAllBytes(presentMonPath);
+                string helperPath = Path.Combine(srcDir, "SensorHelper.dll");
+                byte[] bytes = File.ReadAllBytes(helperPath);
                 bytes[0] ^= 0xFF;
-                File.WriteAllBytes(presentMonPath, bytes);
+                File.WriteAllBytes(helperPath, bytes);
 
                 InstallExecutionResult res = manager.ExecuteSignedInstall(srcDir, env, _ => new HealthCheckOutcome(true, "ok"));
                 Assert(!res.Succeeded && res.ErrorCode == "PAYLOAD_HASH_MISMATCH",
@@ -72,7 +72,7 @@ public static class InstallerSelfTestRunner
                     "Staging directory must remain empty on tampered payload.");
                 Assert(manager.ReadTransactionJournal() is null,
                     "Journal must not advance on tampered payload.");
-                RecordPass("TamperedPayloadRejected", "1. Tampered payload (PresentMon.exe) rejected BEFORE staging.");
+                RecordPass("TamperedPayloadRejected", "1. Tampered payload (SensorHelper.dll) rejected BEFORE staging.");
             }
 
             // 2. Untrusted ECDSA P-256 key & mutated manifest rejected
@@ -189,7 +189,7 @@ public static class InstallerSelfTestRunner
                 string outsideTarget = Path.Combine(workspaceRoot, "outside-target");
                 Directory.CreateDirectory(srcJunction);
                 Directory.CreateDirectory(outsideTarget);
-                File.WriteAllText(Path.Combine(outsideTarget, "PresentMon.exe"), "outside-bytes");
+                File.WriteAllText(Path.Combine(outsideTarget, "SensorHelper.dll"), "outside-bytes");
                 HandleLockedFileAccess.CreateNtfsJunction(Path.Combine(srcJunction, "linked"), outsideTarget);
                 File.WriteAllText(Path.Combine(srcJunction, "NeonCat.SensorHost.exe"), "exe-1.1.1");
 
@@ -199,7 +199,7 @@ public static class InstallerSelfTestRunner
                     Version: "1.1.1",
                     MonotonicVersion: 111,
                     RollbackPolicy: new RollbackPolicy(true, 100),
-                    Files: [BuildEntry(srcJunction, "NeonCat.SensorHost.exe"), BuildEntry(srcJunction, @"linked\PresentMon.exe")],
+                    Files: [BuildEntry(srcJunction, "NeonCat.SensorHost.exe"), BuildEntry(srcJunction, @"linked\SensorHelper.dll")],
                     SignedAtUtc: DateTimeOffset.UtcNow.ToString("O"));
                 SignedManifestEnvelope jEnv = SignedManifestCrypto.SignManifest(jManifest, trustedKey, "release-key-1");
                 InstallExecutionResult jRes = manager.ExecuteSignedInstall(srcJunction, jEnv, _ => new HealthCheckOutcome(true, "ok"));
@@ -362,7 +362,7 @@ public static class InstallerSelfTestRunner
             ("NeonCat.SensorHost.dll", $"MZ-NEONCAT-SENSORHOST-DLL-V{version}-M{monotonicVersion}-" + new string('B', 8192)),
             ("NeonCat.SensorHost.deps.json", $$"""{"runtimeTarget":{"name":".NETCoreApp,Version=v10.0"},"version":"{{version}}"}"""),
             ("NeonCat.SensorHost.runtimeconfig.json", """{"runtimeOptions":{"tfm":"net10.0","framework":{"name":"Microsoft.NETCore.App","version":"10.0.0"}}}"""),
-            ("PresentMon.exe", $"MZ-PRESENTMON-SIDECAR-V{version}-M{monotonicVersion}-" + new string('P', 4096))
+            ("SensorHelper.dll", $"MZ-SENSOR-HELPER-DLL-V{version}-M{monotonicVersion}-" + new string('P', 4096))
         ];
 
         List<ManifestFileEntry> entries = new(files.Length);

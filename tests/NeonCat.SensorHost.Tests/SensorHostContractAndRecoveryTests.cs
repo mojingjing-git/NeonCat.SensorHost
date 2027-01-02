@@ -424,7 +424,7 @@ public sealed class SensorHostContractAndRecoveryTests
     }
 
     [Fact]
-    public void NetworkProvider_MappedIpv6Cidr_NonOwnerEmptyRulesClear_AndPresentMonCleanStopSentinel()
+    public void NetworkProvider_MappedIpv6Cidr_NonOwnerEmptyRulesClear_AndNativeEtwCleanStopRestart()
     {
         HostIpExclusionRuleSet rules = HostIpExclusionRuleSet.Compile(["::ffff:192.0.2.0/120", "2001:db8::/64"]);
         Assert.Equal(2, rules.ActiveRuleCount);
@@ -454,23 +454,28 @@ public sealed class SensorHostContractAndRecoveryTests
         Assert.True(net.IsCaptureActive);
         _ = ownerRes;
 
-        // PresentMon clean StopCapture resets backoff sentinel so immediate restart does not stall 30s
+        // NativeEtwFpsProvider clean StopCapture allows immediate restart without stall
         long clock = 50_000;
-        var pmRunner = new TestPresentMonRunner();
-        using var pm = new PresentMonFpsProvider(
+        var fpsApi = new FakeFpsTraceApi();
+        using var fps = new NativeEtwFpsProvider(
             etwFpsAuthorized: true,
-            presentMonExecutablePath: @"C:\fake\PresentMon.exe",
             etwController: new TestEtwController(),
             sessionFilter: new TestInteractiveFilter(),
-            processRunner: pmRunner,
             monotonicClockMs: () => clock,
-            hostProcessId: 9108);
-        Assert.True(pm.TryEnsureCaptureStarted());
+            processInfoResolver: null,
+            foregroundPidResolver: null,
+            hostProcessId: 9108,
+            qpcFrequencyOverride: null,
+            traceApi: fpsApi,
+            stopJoinTimeoutMs: 500);
+        Assert.True(fps.TryEnsureCaptureStarted());
         clock += 500;
-        pm.StopCapture();
+        fps.StopCapture();
+        Assert.False(fps.IsCaptureActive);
         clock += 500;
-        Assert.True(pm.TryEnsureCaptureStarted());
-        Assert.Equal(2, pmRunner.StartCalls);
+        Assert.True(fps.TryEnsureCaptureStarted());
+        Assert.True(fps.IsCaptureActive);
+        Assert.Equal(2, fps.ActivationCount);
     }
 
     [Fact]
@@ -587,35 +592,6 @@ public sealed class SensorHostContractAndRecoveryTests
     }
 
     [Fact]
-    public void OfficialPresentMonProcessRunner_RejectsOutsideBaseDirAndUnsignedPath()
-    {
-        var runner = new OfficialPresentMonProcessRunner();
-        string outsideTempExe = Path.Combine(Path.GetTempPath(), $"fake-presentmon-{Guid.NewGuid():N}.exe");
-        File.WriteAllBytes(outsideTempExe, [0x4D, 0x5A, 0x90, 0x00]);
-        try
-        {
-            Assert.False(runner.IsBinaryAvailable(outsideTempExe));
-            Assert.False(runner.IsBinaryAvailable(@"\\server\share\PresentMon.exe"));
-            Assert.False(runner.IsBinaryAvailable("relative\\PresentMon.exe"));
-
-            string insideFake = Path.Combine(AppContext.BaseDirectory, $"unsigned-presentmon-{Guid.NewGuid():N}.exe");
-            File.WriteAllBytes(insideFake, [0x4D, 0x5A, 0x90, 0x00]);
-            try
-            {
-                Assert.False(runner.IsBinaryAvailable(insideFake));
-            }
-            finally
-            {
-                if (File.Exists(insideFake)) File.Delete(insideFake);
-            }
-        }
-        finally
-        {
-            if (File.Exists(outsideTempExe)) File.Delete(outsideTempExe);
-        }
-    }
-
-    [Fact]
     public void InstallerCli_RejectsInvalidAccountArgument()
     {
         Assert.False(global::NeonCat.SensorHost.Installer.Program.TryParseCliArguments(
@@ -713,24 +689,6 @@ public sealed class SensorHostContractAndRecoveryTests
     private sealed class TestInteractiveFilter : IInteractiveSessionFilter
     {
         public bool IsInteractiveUserProcess(uint processId, string? processName) => true;
-    }
-
-    private sealed class TestPresentMonHandle : IPresentMonProcessHandle
-    {
-        public bool IsRunning { get; private set; } = true;
-        public void TerminateImmediately() => IsRunning = false;
-        public void Dispose() => IsRunning = false;
-    }
-
-    private sealed class TestPresentMonRunner : IPresentMonProcessRunner
-    {
-        public int StartCalls { get; private set; }
-        public bool IsBinaryAvailable(string executablePath) => true;
-        public IPresentMonProcessHandle StartCapture(string executablePath, string sessionName, Action<string> onStdoutLine)
-        {
-            StartCalls++;
-            return new TestPresentMonHandle();
-        }
     }
 
     private sealed class FakeNetTraceApi : INativeNetTraceApi

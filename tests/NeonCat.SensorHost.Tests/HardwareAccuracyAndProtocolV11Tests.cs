@@ -729,12 +729,10 @@ public sealed class HardwareAccuracyAndProtocolV11Tests
             new PawnIoDetector(new FakePawnIoBackend(installed: true, version: "2.1.5.0")),
             reader,
             hasElevatedDriverPrivilege: () => true);
-        using PresentMonFpsProvider fpsProvider = new(
+        using NativeEtwFpsProvider fpsProvider = new(
             etwFpsAuthorized: false,
-            presentMonExecutablePath: @"C:\fake\PresentMon.exe",
             etwController: new FakeEtwController(),
             sessionFilter: new FakeInteractiveFilter(true),
-            processRunner: new FakePresentMonRunner(binaryAvailable: false),
             monotonicClockMs: () => clockMs);
 
         SensorHostConfiguration config = new()

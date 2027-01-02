@@ -134,11 +134,11 @@ public sealed class ProviderAndIdleSleepTests
     }
 
     [Fact]
-    public void PresentMonFpsProvider_IsIndependentFromPawnIo_FiltersInteractiveSession_LeaksZeroPaths_AndSupportsInstantDisable()
+    public void NativeEtwFpsProvider_IsIndependentFromPawnIo_FiltersInteractiveSession_LeaksZeroPaths_AndSupportsInstantDisable()
     {
         long nowMs = 10_000;
         FakeEtwController etw = new();
-        FakePresentMonRunner runner = new(binaryAvailable: true);
+        FakeNativeEtwTraceApi traceApi = new();
         WindowsInteractiveSessionFilter sessionFilter = new(
             pidToSessionResolver: pid => pid switch
             {
@@ -149,28 +149,42 @@ public sealed class ProviderAndIdleSleepTests
             },
             activeInteractiveSessionResolver: () => 1u);
 
-        // Notice: zero PawnIO dependency anywhere in PresentMonFpsProvider!
-        using PresentMonFpsProvider fps = new(
+        // Notice: zero PawnIO dependency anywhere in NativeEtwFpsProvider!
+        using NativeEtwFpsProvider fps = new(
             etwFpsAuthorized: true,
-            presentMonExecutablePath: @"C:\fake\PresentMon.exe",
             etwController: etw,
             sessionFilter: sessionFilter,
-            processRunner: runner,
             monotonicClockMs: () => nowMs,
-            hostProcessId: 4242);
+            processInfoResolver: pid => pid switch
+            {
+                400 => (100UL, @"C:\Windows\System32\svchost.exe"),
+                500 => (200UL, "dwm.exe"),
+                777 => (300UL, @"D:\SecretUserFolder\TopSecretGame.exe --token=abc123"),
+                _ => (0UL, null)
+            },
+            foregroundPidResolver: () => 777u,
+            hostProcessId: 4242,
+            qpcFrequencyOverride: 10_000_000L,
+            traceApi: traceApi,
+            stopJoinTimeoutMs: 500);
 
-        Assert.Equal("NeonCatFps_4242", fps.EtwSessionName);
+        Assert.Equal("NeonCatNativeFps_4242", fps.EtwSessionName);
         Assert.True(fps.TryEnsureCaptureStarted());
         Assert.Equal(1, fps.ActivationCount);
         Assert.Single(etw.OrphanCleanupCalls);
-        Assert.Equal("NeonCatFps_4242", runner.LastSessionName);
+        Assert.Equal("NeonCatNativeFps_4242", traceApi.LastSessionName);
 
-        // Feed PresentMon CSV header + Session 0 process + dwm.exe + interactive game with sensitive path
-        runner.LastLineCallback!("Application,ProcessID,SwapChainAddress,Runtime,SyncInterval,PresentFlags,AllowsTearing,PresentMode,Dropped,MsBetweenPresents");
-        runner.LastLineCallback!(@"C:\Windows\System32\svchost.exe,400,0x1,DXGI,0,0,1,Hardware: Independent Flip,0,16.66");
-        runner.LastLineCallback!("dwm.exe,500,0x2,DXGI,1,0,0,Composed: Flip,0,16.66");
-        runner.LastLineCallback!(@"D:\SecretUserFolder\TopSecretGame.exe --token=abc123,777,0x3,DXGI,0,0,1,Hardware: Independent Flip,0,8.0");
-        runner.LastLineCallback!(@"D:\SecretUserFolder\TopSecretGame.exe --token=abc123,777,0x3,DXGI,0,0,1,Hardware: Independent Flip,0,8.0");
+        // Feed Session 0 process + dwm.exe + interactive game with sensitive path at 8.0ms/frame (125 FPS)
+        traceApi.EmitDxgiPresent(processId: 400u, qpcTimestamp: 100_000L);
+        traceApi.EmitDxgiPresent(processId: 400u, qpcTimestamp: 266_600L);
+        traceApi.EmitDxgiPresent(processId: 500u, qpcTimestamp: 100_000L);
+        traceApi.EmitDxgiPresent(processId: 500u, qpcTimestamp: 266_600L);
+
+        traceApi.EmitDxgiPresent(processId: 777u, qpcTimestamp: 1_000_000L);
+        nowMs += 8;
+        traceApi.EmitDxgiPresent(processId: 777u, qpcTimestamp: 1_080_000L);
+        nowMs += 8;
+        traceApi.EmitDxgiPresent(processId: 777u, qpcTimestamp: 1_160_000L);
 
         ProviderSampleSnapshot snap = fps.ReadSamples(
             [SensorMetricCatalog.GameFps, SensorMetricCatalog.GameFrameTimeMs, SensorMetricCatalog.GameFrameTimeP99Ms],
@@ -196,8 +210,8 @@ public sealed class ProviderAndIdleSleepTests
         fps.DisableImmediately();
         Assert.False(fps.EtwFpsAuthorized);
         Assert.False(fps.IsCaptureActive);
-        Assert.True(runner.LastHandle!.Terminated);
-        Assert.Contains("NeonCatFps_4242", etw.StoppedSessions);
+        Assert.True(traceApi.CloseTraceCalls >= 1);
+        Assert.Contains("NeonCatNativeFps_4242", etw.StoppedSessions);
 
         // Subsequent start attempt after instant disable must fail
         Assert.False(fps.TryEnsureCaptureStarted());
