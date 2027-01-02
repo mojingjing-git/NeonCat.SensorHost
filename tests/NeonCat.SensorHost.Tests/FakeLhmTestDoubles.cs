@@ -117,7 +117,7 @@ internal sealed class FakeLhmSession : ILhmComputerSession
     public IReadOnlyList<IHardware> Hardware => !_respectSubsystemFlags
         ? _hardware
         : _hardware.Where(hw =>
-            (!LhmSensorProvider.IsGpuHardwareType(hw.HardwareType) || IsGpuEnabled) &&
+            (!LhmSensorClassifier.IsGpuHardwareType(hw.HardwareType) || IsGpuEnabled) &&
             (hw.HardwareType != HardwareType.Storage || IsStorageEnabled) &&
             (hw.HardwareType != HardwareType.Cooler || IsControllerEnabled) &&
             (hw.HardwareType != HardwareType.Cpu || IsCpuEnabled) &&

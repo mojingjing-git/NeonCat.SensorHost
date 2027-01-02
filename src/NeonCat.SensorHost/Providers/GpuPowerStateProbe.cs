@@ -563,13 +563,28 @@ public static partial class GpuPowerStateProbe
         };
     }
 
+    public static string NormalizePowerState(string? powerState)
+    {
+        if (string.IsNullOrWhiteSpace(powerState))
+        {
+            return PowerStateUnknown;
+        }
+
+        return powerState.Trim().ToUpperInvariant() switch
+        {
+            PowerStateD0 => PowerStateD0,
+            PowerStateD1 => PowerStateD1,
+            PowerStateD2 => PowerStateD2,
+            PowerStateD3 => PowerStateD3,
+            _ => PowerStateUnknown
+        };
+    }
+
     public static bool IsSleepingPowerState(string? powerState) =>
-        string.Equals(powerState, PowerStateD3, StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(powerState, PowerStateD2, StringComparison.OrdinalIgnoreCase) ||
-        string.Equals(powerState, PowerStateD1, StringComparison.OrdinalIgnoreCase);
+        NormalizePowerState(powerState) is PowerStateD1 or PowerStateD2 or PowerStateD3;
 
     public static bool IsAwakePowerState(string? powerState) =>
-        string.Equals(powerState, PowerStateD0, StringComparison.OrdinalIgnoreCase);
+        NormalizePowerState(powerState) == PowerStateD0;
 
     /// <summary>
     /// Determines whether hardware polling must be skipped for a GPU to avoid waking a sleeping discrete GPU.
@@ -585,20 +600,18 @@ public static partial class GpuPowerStateProbe
             return false;
         }
 
-        if (IsSleepingPowerState(powerState))
+        string normalized = NormalizePowerState(powerState);
+        if (IsSleepingPowerState(normalized))
         {
             return true;
         }
 
-        if (hasOtherIntegratedGpu &&
-            (string.IsNullOrWhiteSpace(powerState) ||
-             string.Equals(powerState, PowerStateUnknown, StringComparison.OrdinalIgnoreCase) ||
-             string.Equals(powerState, "Unspecified", StringComparison.OrdinalIgnoreCase)))
+        if (normalized == PowerStateD0)
         {
-            return true;
+            return false;
         }
 
-        return false;
+        return hasOtherIntegratedGpu;
     }
 
     public static string? NormalizePnpInstanceId(string? rawDeviceId)

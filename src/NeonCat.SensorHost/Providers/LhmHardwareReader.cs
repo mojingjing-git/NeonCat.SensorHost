@@ -220,7 +220,7 @@ public static class GpuWarmup
             return false;
         }
 
-        if (LhmSensorProvider.InferIsDiscreteGpu(hardware.HardwareType, hardware.Name))
+        if (LhmSensorClassifier.InferIsDiscreteGpu(hardware.HardwareType, hardware.Name))
         {
             return false;
         }
@@ -629,7 +629,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
                 continue;
             }
 
-            if (LhmSensorProvider.IsGpuHardwareType(hardware.HardwareType))
+            if (LhmSensorClassifier.IsGpuHardwareType(hardware.HardwareType))
             {
                 CollectGpuHardware(
                     hardware,
@@ -799,11 +799,11 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
             }
 
             bool redactValuesForSleepingGpu = false;
-            if (LhmSensorProvider.IsGpuHardwareType(hardware.HardwareType))
+            if (LhmSensorClassifier.IsGpuHardwareType(hardware.HardwareType))
             {
                 GpuHardwareMetadata meta = ResolveGpuMetadata(hardware, hwId);
                 string powerState = QueryGpuPowerState(meta, presentGpus);
-                bool isDiscrete = LhmSensorProvider.InferIsDiscreteGpu(hardware.HardwareType, hwName);
+                bool isDiscrete = LhmSensorClassifier.InferIsDiscreteGpu(hardware.HardwareType, hwName);
                 redactValuesForSleepingGpu = GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(
                     context.AllowWakeDiscreteGpu,
                     isDiscrete,
@@ -1036,7 +1036,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
     {
         GpuHardwareMetadata gpuMeta = ResolveGpuMetadata(hardware, hwId);
         coveredGpus.Add(gpuMeta);
-        bool isDiscrete = LhmSensorProvider.InferIsDiscreteGpu(hardware.HardwareType, hwName);
+        bool isDiscrete = LhmSensorClassifier.InferIsDiscreteGpu(hardware.HardwareType, hwName);
         string powerState = QueryGpuPowerState(gpuMeta, presentGpus);
 
         if (GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(
@@ -1289,8 +1289,8 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         foreach (IHardware hw in rootHardware)
         {
             if (hw is not null &&
-                LhmSensorProvider.IsGpuHardwareType(hw.HardwareType) &&
-                !LhmSensorProvider.InferIsDiscreteGpu(hw.HardwareType, hw.Name))
+                LhmSensorClassifier.IsGpuHardwareType(hw.HardwareType) &&
+                !LhmSensorClassifier.InferIsDiscreteGpu(hw.HardwareType, hw.Name))
             {
                 return true;
             }
@@ -1402,7 +1402,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
 
     private GpuHardwareMetadata ResolveGpuMetadata(IHardware hardware, string hwId)
     {
-        if (!LhmSensorProvider.IsGpuHardwareType(hardware.HardwareType))
+        if (!LhmSensorClassifier.IsGpuHardwareType(hardware.HardwareType))
         {
             return default;
         }
@@ -1417,7 +1417,7 @@ public sealed class LibreHardwareMonitorReader : IAdvancedLhmHardwareReader
         (uint ven, uint dev) = GpuPowerStateProbe.ParsePciVenDev(normalizedPnp ?? rawDeviceId ?? string.Empty);
         if (ven == 0)
         {
-            ven = LhmSensorProvider.InferVendorId(hardware.HardwareType);
+            ven = LhmSensorClassifier.InferVendorId(hardware.HardwareType);
         }
 
         int? pciBus = null;

@@ -1,17 +1,54 @@
-using System.Security.Principal;
-using DiskInfoToolkit.Enums.Interop;
 using LibreHardwareMonitor.Hardware;
-using LibreHardwareMonitor.Hardware.Gpu;
-using LibreHardwareMonitor.Hardware.Storage;
 using NeonCat.Contracts;
 using NeonCat.Protocol;
-using NeonCat.SensorHost.Server;
 
 namespace NeonCat.SensorHost.Providers;
 
-public sealed partial class LhmSensorProvider
+internal sealed record FanResolution(
+    RawHardwareSensorReading? CpuFan,
+    RawHardwareSensorReading? PumpFan,
+    RawHardwareSensorReading? CaseFan,
+    string? CpuFanMissingReason,
+    string? PumpFanMissingReason,
+    string? CaseFanMissingReason);
+
+internal sealed class LhmGpuGroup(
+    string DeviceId,
+    HardwareType HardwareType,
+    string HardwareName,
+    string Vendor,
+    uint VendorId,
+    uint DeviceIdHex,
+    string? AdapterLuid,
+    int? PciBus,
+    int? PciDevice,
+    int? PciFunction,
+    bool IsDiscrete,
+    string PowerState,
+    bool SkippedForSleep)
 {
-    public static bool ShouldEnableStorage(SensorProbePolicyDto? policy)
+    public string DeviceId { get; set; } = DeviceId;
+    public HardwareType HardwareType { get; } = HardwareType;
+    public string HardwareName { get; } = HardwareName;
+    public string Vendor { get; } = Vendor;
+    public uint VendorId { get; set; } = VendorId;
+    public uint DeviceIdHex { get; set; } = DeviceIdHex;
+    public string? AdapterLuid { get; set; } = AdapterLuid;
+    public int? PciBus { get; set; } = PciBus;
+    public int? PciDevice { get; set; } = PciDevice;
+    public int? PciFunction { get; set; } = PciFunction;
+    public bool IsDiscrete { get; } = IsDiscrete;
+    public string PowerState { get; set; } = PowerState;
+    public bool SkippedForSleep { get; set; } = SkippedForSleep;
+    public List<RawHardwareSensorReading> Readings { get; } = [];
+}
+
+/// <summary>
+/// Stateless hardware classification, subsystem resolution, GPU grouping, and sample-mapping helpers for LHM readings.
+/// </summary>
+internal static class LhmSensorClassifier
+{
+    internal static bool ShouldEnableStorage(SensorProbePolicyDto? policy)
     {
         if (policy is null ||
             !string.Equals(policy.DiskProbeMode?.Trim(), "SmartAllowed", StringComparison.OrdinalIgnoreCase))
@@ -28,7 +65,7 @@ public sealed partial class LhmSensorProvider
         return (parsed & LhmHardwareSubsystems.Storage) != 0;
     }
 
-    public static bool ResolvePolicyAllowsGpu(IReadOnlyList<string>? activeSubsystems)
+    internal static bool ResolvePolicyAllowsGpu(IReadOnlyList<string>? activeSubsystems)
     {
         if (activeSubsystems is null || activeSubsystems.Count == 0)
         {
@@ -39,10 +76,10 @@ public sealed partial class LhmSensorProvider
         return (parsed & LhmHardwareSubsystems.Gpu) != 0;
     }
 
-    private static string NormalizeDiskProbeMode(string? raw) =>
+    internal static string NormalizeDiskProbeMode(string? raw) =>
         string.IsNullOrWhiteSpace(raw) ? "CountersOnly" : raw.Trim();
 
-    private static LhmHardwareSubsystems ResolveEffectiveSubsystems(
+    internal static LhmHardwareSubsystems ResolveEffectiveSubsystems(
         IReadOnlyCollection<string> requestedMetricIds,
         IReadOnlyList<string>? explicitSubsystems,
         bool pullUpMotherboardForVoltage,
@@ -61,7 +98,7 @@ public sealed partial class LhmSensorProvider
         {
             foreach (KeyValuePair<string, string> kv in preferredSensors)
             {
-                if (!IsExplicitPreferredSensor(kv.Value))
+                if (!LhmSensorProvider.IsExplicitPreferredSensor(kv.Value))
                 {
                     continue;
                 }
@@ -168,7 +205,7 @@ public sealed partial class LhmSensorProvider
         return subsystems;
     }
 
-    private static bool RequestsFanOrCoolerMetrics(IReadOnlyCollection<string> metricIds)
+    internal static bool RequestsFanOrCoolerMetrics(IReadOnlyCollection<string> metricIds)
     {
         foreach (string id in metricIds)
         {
@@ -182,7 +219,7 @@ public sealed partial class LhmSensorProvider
         return false;
     }
 
-    private static bool RequestsFanMetrics(IReadOnlyCollection<string> metricIds)
+    internal static bool RequestsFanMetrics(IReadOnlyCollection<string> metricIds)
     {
         foreach (string id in metricIds)
         {
@@ -195,7 +232,7 @@ public sealed partial class LhmSensorProvider
         return false;
     }
 
-    private static IReadOnlyList<SensorCatalogEntry> ConvertReadingsToCatalog(IReadOnlyList<RawHardwareSensorReading> readings)
+    internal static IReadOnlyList<SensorCatalogEntry> ConvertReadingsToCatalog(IReadOnlyList<RawHardwareSensorReading> readings)
     {
         List<SensorCatalogEntry> entries = new(readings.Count);
         foreach (RawHardwareSensorReading r in readings)
@@ -225,7 +262,7 @@ public sealed partial class LhmSensorProvider
         return entries;
     }
 
-    private static RawHardwareSensorReading? FindBestSensor(
+    internal static RawHardwareSensorReading? FindBestSensor(
         IReadOnlyList<RawHardwareSensorReading> readings,
         Func<RawHardwareSensorReading, bool> predicate,
         string[] preferredNames,
@@ -269,13 +306,13 @@ public sealed partial class LhmSensorProvider
         return requirePreferredMatch ? null : candidates[0];
     }
 
-    private static bool IsValidReadingValue(float? value, bool requirePositiveValue) =>
+    internal static bool IsValidReadingValue(float? value, bool requirePositiveValue) =>
         value.HasValue &&
         !float.IsNaN(value.Value) &&
         !float.IsInfinity(value.Value) &&
         (!requirePositiveValue || value.Value > 0.0f);
 
-    private static MetricSample MapReading(
+    internal static MetricSample MapReading(
         string metricId,
         string deviceId,
         string unit,
@@ -299,7 +336,7 @@ public sealed partial class LhmSensorProvider
         return new MetricSample(
             MetricId: metricId,
             DeviceId: deviceId,
-            Source: ProviderSource,
+            Source: LhmSensorProvider.ProviderSource,
             Value: Math.Round((double)reading.Value!.Value, 2),
             Unit: unit,
             Quality: SampleQuality.Good,
@@ -308,7 +345,7 @@ public sealed partial class LhmSensorProvider
             MonotonicTimestampMs: monotonicTimestampMs);
     }
 
-    private static MetricSample CreateUnavailableSample(
+    internal static MetricSample CreateUnavailableSample(
         string metricId,
         long monotonicTimestampMs,
         string reason,
@@ -319,7 +356,7 @@ public sealed partial class LhmSensorProvider
         return new MetricSample(
             MetricId: metricId,
             DeviceId: deviceId ?? InferDeviceId(metricId),
-            Source: ProviderSource,
+            Source: LhmSensorProvider.ProviderSource,
             Value: null,
             Unit: unit ?? InferUnit(metricId),
             Quality: SampleQuality.Missing,
@@ -339,7 +376,7 @@ public sealed partial class LhmSensorProvider
         _ => 0
     };
 
-    private static List<LhmGpuGroup> GroupGpuReadings(
+    internal static List<LhmGpuGroup> GroupGpuReadings(
         IReadOnlyList<RawHardwareSensorReading> rawReadings,
         bool allowWakeDiscreteGpu)
     {
@@ -453,7 +490,7 @@ public sealed partial class LhmSensorProvider
         return groups;
     }
 
-    private static List<DeviceDescriptor> BuildDeviceDescriptors(
+    internal static List<DeviceDescriptor> BuildDeviceDescriptors(
         IReadOnlyList<RawHardwareSensorReading> rawReadings,
         IReadOnlyList<LhmGpuGroup> gpuGroups)
     {
@@ -534,45 +571,6 @@ public sealed partial class LhmSensorProvider
         };
 
         return GpuPowerStateProbe.InferVendorAndDiscrete(vendorId, name).IsDiscrete;
-    }
-
-    internal sealed record FanResolution(
-        RawHardwareSensorReading? CpuFan,
-        RawHardwareSensorReading? PumpFan,
-        RawHardwareSensorReading? CaseFan,
-        string? CpuFanMissingReason,
-        string? PumpFanMissingReason,
-        string? CaseFanMissingReason);
-
-    private sealed class LhmGpuGroup(
-        string DeviceId,
-        HardwareType HardwareType,
-        string HardwareName,
-        string Vendor,
-        uint VendorId,
-        uint DeviceIdHex,
-        string? AdapterLuid,
-        int? PciBus,
-        int? PciDevice,
-        int? PciFunction,
-        bool IsDiscrete,
-        string PowerState,
-        bool SkippedForSleep)
-    {
-        public string DeviceId { get; set; } = DeviceId;
-        public HardwareType HardwareType { get; } = HardwareType;
-        public string HardwareName { get; } = HardwareName;
-        public string Vendor { get; } = Vendor;
-        public uint VendorId { get; set; } = VendorId;
-        public uint DeviceIdHex { get; set; } = DeviceIdHex;
-        public string? AdapterLuid { get; set; } = AdapterLuid;
-        public int? PciBus { get; set; } = PciBus;
-        public int? PciDevice { get; set; } = PciDevice;
-        public int? PciFunction { get; set; } = PciFunction;
-        public bool IsDiscrete { get; } = IsDiscrete;
-        public string PowerState { get; set; } = PowerState;
-        public bool SkippedForSleep { get; set; } = SkippedForSleep;
-        public List<RawHardwareSensorReading> Readings { get; } = [];
     }
 
     private static string SanitizeDeviceName(string? name, string fallback) =>

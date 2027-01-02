@@ -16,7 +16,7 @@ namespace NeonCat.SensorHost.Providers;
 /// </summary>
 public sealed partial class LhmSensorProvider : ISensorProvider
 {
-    private const string ProviderSource = "NeonCat.SensorHost.Lhm";
+    internal const string ProviderSource = "NeonCat.SensorHost.Lhm";
     public const float AutoMotherboardSafeMinC = 15.0f;
     public const float AutoMotherboardSafeMaxC = 68.0f;
     public const float AutoMotherboardHardMaxC = 95.0f;
@@ -324,8 +324,8 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 activeSubsystemsChanged = !SetEqualsOrdinalIgnoreCase(_probePolicy.ActiveSubsystems, policy.ActiveSubsystems);
                 allowWakeChanged = _probePolicy.AllowWakeDiscreteGpu != policy.AllowWakeDiscreteGpu;
                 diskModeChanged = !string.Equals(
-                    NormalizeDiskProbeMode(_probePolicy.DiskProbeMode),
-                    NormalizeDiskProbeMode(policy.DiskProbeMode),
+                    LhmSensorClassifier.NormalizeDiskProbeMode(_probePolicy.DiskProbeMode),
+                    LhmSensorClassifier.NormalizeDiskProbeMode(policy.DiskProbeMode),
                     StringComparison.OrdinalIgnoreCase);
                 excludeUsbChanged = _probePolicy.ExcludeUsbStorage != policy.ExcludeUsbStorage;
                 exclusionsChanged = !SetEqualsOrdinalIgnoreCase(_probePolicy.ControllerExclusions, policy.ControllerExclusions);
@@ -360,7 +360,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
 
                 if (policy.ActiveSubsystems is not null)
                 {
-                    LhmHardwareSubsystems explicitSubsystems = ParseActiveSubsystems(policy.ActiveSubsystems);
+                    LhmHardwareSubsystems explicitSubsystems = LhmSensorClassifier.ParseActiveSubsystems(policy.ActiveSubsystems);
                     _controllerRequestedInAuto = (explicitSubsystems & LhmHardwareSubsystems.Cooler) != 0;
                 }
 
@@ -378,9 +378,9 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 if (rebuildRelevantChange)
                 {
                     targetControllers = ControllerProbePolicy.ShouldEnableControllers(_controllerProbeMode, _controllerRequestedInAuto);
-                    targetPolicyAllowsGpu = ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
+                    targetPolicyAllowsGpu = LhmSensorClassifier.ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
                     targetAllowWakeDiscreteGpu = _probePolicy.AllowWakeDiscreteGpu;
-                    targetStorage = ShouldEnableStorage(_probePolicy);
+                    targetStorage = LhmSensorClassifier.ShouldEnableStorage(_probePolicy);
                 }
             }
 
@@ -434,8 +434,8 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                !SetEqualsOrdinalIgnoreCase(_probePolicy.ActiveSubsystems, policy.ActiveSubsystems) ||
                _probePolicy.AllowWakeDiscreteGpu != policy.AllowWakeDiscreteGpu ||
                !string.Equals(
-                   NormalizeDiskProbeMode(_probePolicy.DiskProbeMode),
-                   NormalizeDiskProbeMode(policy.DiskProbeMode),
+                   LhmSensorClassifier.NormalizeDiskProbeMode(_probePolicy.DiskProbeMode),
+                   LhmSensorClassifier.NormalizeDiskProbeMode(policy.DiskProbeMode),
                    StringComparison.OrdinalIgnoreCase) ||
                _probePolicy.ExcludeUsbStorage != policy.ExcludeUsbStorage ||
                !SetEqualsOrdinalIgnoreCase(_probePolicy.ControllerExclusions, policy.ControllerExclusions) ||
@@ -521,9 +521,9 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 if (shouldRebuildNow)
                 {
                     enableControllers = ControllerProbePolicy.ShouldEnableControllers(_controllerProbeMode, _controllerRequestedInAuto);
-                    policyAllowsGpu = ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
+                    policyAllowsGpu = LhmSensorClassifier.ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
                     allowWakeDiscreteGpu = _probePolicy.AllowWakeDiscreteGpu;
-                    enableStorage = ShouldEnableStorage(_probePolicy);
+                    enableStorage = LhmSensorClassifier.ShouldEnableStorage(_probePolicy);
                 }
             }
 
@@ -659,8 +659,8 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                     if (_reader is IAdvancedLhmHardwareReader)
                     {
                         bool enableControllers = ControllerProbePolicy.ShouldEnableControllers(_controllerProbeMode, _controllerRequestedInAuto);
-                        bool policyAllowsGpu = ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
-                        bool enableStorage = ShouldEnableStorage(_probePolicy);
+                        bool policyAllowsGpu = LhmSensorClassifier.ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
+                        bool enableStorage = LhmSensorClassifier.ShouldEnableStorage(_probePolicy);
                         context = new LhmPollContext(
                             ActiveSubsystems: LhmHardwareSubsystems.All,
                             AllowWakeDiscreteGpu: _probePolicy.AllowWakeDiscreteGpu,
@@ -679,7 +679,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 else
                 {
                     IReadOnlyList<RawHardwareSensorReading> readings = _reader.UpdateAndReadAll();
-                    entries = ConvertReadingsToCatalog(readings);
+                    entries = LhmSensorClassifier.ConvertReadingsToCatalog(readings);
                 }
             }
             finally
@@ -788,9 +788,9 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 if (shouldRebuildNow)
                 {
                     enableControllers = ControllerProbePolicy.ShouldEnableControllers(_controllerProbeMode, _controllerRequestedInAuto);
-                    policyAllowsGpu = ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
+                    policyAllowsGpu = LhmSensorClassifier.ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
                     allowWakeDiscreteGpu = _probePolicy.AllowWakeDiscreteGpu;
-                    enableStorage = ShouldEnableStorage(_probePolicy);
+                    enableStorage = LhmSensorClassifier.ShouldEnableStorage(_probePolicy);
                 }
             }
 
@@ -884,7 +884,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                     missingDriverSamples = new List<MetricSample>(requestedMetricIds.Count);
                     foreach (string metricId in requestedMetricIds)
                     {
-                        missingDriverSamples.Add(CreateUnavailableSample(
+                        missingDriverSamples.Add(LhmSensorClassifier.CreateUnavailableSample(
                             metricId,
                             monotonicTimestampMs,
                             PawnIoDetector.StatusCodeNotInstalled));
@@ -901,7 +901,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                         _idleSleeping = false;
                     }
 
-                    metricNeedsFanOrCooler = RequestsFanOrCoolerMetrics(requestedMetricIds);
+                    metricNeedsFanOrCooler = LhmSensorClassifier.RequestsFanOrCoolerMetrics(requestedMetricIds);
                     if (_probePolicy.ActiveSubsystems is null && metricNeedsFanOrCooler)
                     {
                         _controllerRequestedInAuto = true;
@@ -915,14 +915,14 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                         _cpuVoltageNeedsMotherboardSlowScan = true;
                     }
 
-                    activeSubsystems = ResolveEffectiveSubsystems(
+                    activeSubsystems = LhmSensorClassifier.ResolveEffectiveSubsystems(
                         requestedMetricIds,
                         _probePolicy.ActiveSubsystems,
                         voltageRequested && _cpuVoltageNeedsMotherboardSlowScan,
                         _probePolicy.PreferredSensors);
 
-                    policyAllowsGpu = ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
-                    enableStorage = ShouldEnableStorage(_probePolicy);
+                    policyAllowsGpu = LhmSensorClassifier.ResolvePolicyAllowsGpu(_probePolicy.ActiveSubsystems);
+                    enableStorage = LhmSensorClassifier.ShouldEnableStorage(_probePolicy);
                     if (enableStorage)
                     {
                         activeSubsystems |= LhmHardwareSubsystems.Storage;
@@ -992,7 +992,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 else
                 {
                     rawReadings = _reader.UpdateAndReadAll();
-                    RedactedSensorCatalog redacted = RedactedSensorCatalog.FromRaw(ConvertReadingsToCatalog(rawReadings));
+                    RedactedSensorCatalog redacted = RedactedSensorCatalog.FromRaw(LhmSensorClassifier.ConvertReadingsToCatalog(rawReadings));
                     lock (_sync)
                     {
                         _cachedCatalog = redacted;
@@ -1060,13 +1060,13 @@ public sealed partial class LhmSensorProvider : ISensorProvider
                 UpdateSampleAgeStats(rawReadings, monotonicTimestampMs);
 
                 ReadingBucketIndex bucketIndex = ReadingBucketIndex.Build(rawReadings);
-                List<LhmGpuGroup> gpuGroups = GroupGpuReadings(rawReadings, allowWakeDiscreteGpu);
-                List<DeviceDescriptor> devices = BuildDeviceDescriptors(rawReadings, gpuGroups);
+                List<LhmGpuGroup> gpuGroups = LhmSensorClassifier.GroupGpuReadings(rawReadings, allowWakeDiscreteGpu);
+                List<DeviceDescriptor> devices = LhmSensorClassifier.BuildDeviceDescriptors(rawReadings, gpuGroups);
                 List<MetricSample> samples = new(requestedMetricIds.Count + Math.Max(0, gpuGroups.Count - 1));
                 bool hasPrivilege = _hasElevatedDriverPrivilege();
 
                 FanResolution? resolvedFans = null;
-                if (RequestsFanMetrics(requestedMetricIds))
+                if (LhmSensorClassifier.RequestsFanMetrics(requestedMetricIds))
                 {
                     resolvedFans = ResolveFans(
                         bucketIndex.GetBySensorType(SensorType.Fan),
@@ -1155,7 +1155,7 @@ public sealed partial class LhmSensorProvider : ISensorProvider
         List<MetricSample> samples = new(requestedMetricIds.Count);
         foreach (string metricId in requestedMetricIds)
         {
-            samples.Add(CreateUnavailableSample(metricId, monotonicTimestampMs, reason));
+            samples.Add(LhmSensorClassifier.CreateUnavailableSample(metricId, monotonicTimestampMs, reason));
         }
 
         return new ProviderSampleSnapshot(Array.Empty<DeviceDescriptor>(), samples);

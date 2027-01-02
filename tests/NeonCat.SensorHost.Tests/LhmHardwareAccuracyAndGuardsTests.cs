@@ -371,7 +371,7 @@ public sealed class LhmHardwareAccuracyAndGuardsTests
             new(HardwareType.SuperIO, "Nuvoton", "/lpc/0", SensorType.Fan, "Fan #6", 750.0f, SensorIdentifier: "/lpc/0/fan/5")
         ];
 
-        LhmSensorProvider.FanResolution autoRes = LhmSensorProvider.ResolveFans(readings, preferredSensors: null);
+        FanResolution autoRes = LhmSensorProvider.ResolveFans(readings, preferredSensors: null);
         Assert.Equal(1320.0f, autoRes.CpuFan?.Value);
         Assert.Equal(3450.0f, autoRes.PumpFan?.Value);
         Assert.Equal(980.0f, autoRes.CaseFan?.Value); // Rear prioritized over lowest leftover
@@ -383,7 +383,7 @@ public sealed class LhmHardwareAccuracyAndGuardsTests
             ["fan.pump.rpm"] = "/lpc/0/fan/2",
             ["fan.case.rpm"] = "/lpc/0/fan/5"
         };
-        LhmSensorProvider.FanResolution manualRes = LhmSensorProvider.ResolveFans(readings, preferred);
+        FanResolution manualRes = LhmSensorProvider.ResolveFans(readings, preferred);
         Assert.Equal(980.0f, manualRes.CpuFan?.Value);
         Assert.Equal(1320.0f, manualRes.PumpFan?.Value);
         Assert.Equal(750.0f, manualRes.CaseFan?.Value);
@@ -395,7 +395,7 @@ public sealed class LhmHardwareAccuracyAndGuardsTests
             new(HardwareType.SuperIO, "Nuvoton", "/lpc/0", SensorType.Fan, "Fan #2", 1100.0f),
             new(HardwareType.SuperIO, "Nuvoton", "/lpc/0", SensorType.Fan, "Fan #3", 780.0f)
         ];
-        LhmSensorProvider.FanResolution fallbackRes = LhmSensorProvider.ResolveFans(unnamedFans, null);
+        FanResolution fallbackRes = LhmSensorProvider.ResolveFans(unnamedFans, null);
         Assert.Equal(1400.0f, fallbackRes.CpuFan?.Value);
         Assert.Null(fallbackRes.PumpFan);
         Assert.Equal(780.0f, fallbackRes.CaseFan?.Value);
@@ -633,7 +633,7 @@ public sealed class LhmHardwareAccuracyAndGuardsTests
             new(HardwareType.EmbeddedController, "NZXT Kraken Elite", "/ec/0", SensorType.Fan, "Radiator Fan", 1500.0f),
             new(HardwareType.EmbeddedController, "NZXT Kraken Elite", "/ec/0", SensorType.Fan, "Pump Speed", 2500.0f)
         ];
-        LhmSensorProvider.FanResolution fanRes = LhmSensorProvider.ResolveFans(coolerByName, null);
+        FanResolution fanRes = LhmSensorProvider.ResolveFans(coolerByName, null);
         Assert.Equal(1500.0f, fanRes.CpuFan?.Value);
         Assert.Equal(2500.0f, fanRes.PumpFan?.Value);
         Assert.Equal(1100.0f, fanRes.CaseFan?.Value);
@@ -905,12 +905,65 @@ public sealed class LhmHardwareAccuracyAndGuardsTests
     }
 
     [Fact]
-    public void LhmSensorProvider_InferIsDiscreteGpu_HandlesIntelArcDiscreteVsIntegrated()
+    public void LhmSensorClassifier_InferIsDiscreteGpu_HandlesIntelArcDiscreteVsIntegrated()
     {
-        Assert.True(LhmSensorProvider.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) A770 Graphics"));
-        Assert.True(LhmSensorProvider.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) B580 Graphics"));
-        Assert.True(LhmSensorProvider.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) Pro A60"));
-        Assert.False(LhmSensorProvider.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) Graphics"));
-        Assert.False(LhmSensorProvider.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) UHD Graphics 770"));
+        Assert.True(LhmSensorClassifier.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) A770 Graphics"));
+        Assert.True(LhmSensorClassifier.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) B580 Graphics"));
+        Assert.True(LhmSensorClassifier.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) Pro A60"));
+        Assert.False(LhmSensorClassifier.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) Arc(TM) Graphics"));
+        Assert.False(LhmSensorClassifier.InferIsDiscreteGpu(LibreHardwareMonitor.Hardware.HardwareType.GpuIntel, "Intel(R) UHD Graphics 770"));
+    }
+
+    [Theory]
+    [InlineData("D0", "D0")]
+    [InlineData("d0", "D0")]
+    [InlineData(" d1 ", "D1")]
+    [InlineData("D2", "D2")]
+    [InlineData("d3", "D3")]
+    [InlineData(null, "Unknown")]
+    [InlineData("", "Unknown")]
+    [InlineData("   ", "Unknown")]
+    [InlineData("Unknown", "Unknown")]
+    [InlineData("Unspecified", "Unknown")]
+    [InlineData("State_99", "Unknown")]
+    [InlineData("D4", "Unknown")]
+    public void GpuPowerStateProbe_NormalizePowerState_CanonicalizesDStatesAndMapsUnrecognizedToUnknown(
+        string? raw,
+        string expected)
+    {
+        Assert.Equal(expected, GpuPowerStateProbe.NormalizePowerState(raw));
+    }
+
+    [Fact]
+    public void GpuPowerStateProbe_ShouldSkipDiscreteGpuUpdate_RespectsHybridVsStandaloneUnknownAndAllSleepStates()
+    {
+        // Hybrid system (hasOtherIntegratedGpu = true): skip D1/D2/D3 and any Unknown/unrecognized state; allow D0.
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "D0", hasOtherIntegratedGpu: true));
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "d0", hasOtherIntegratedGpu: true));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "D1", hasOtherIntegratedGpu: true));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "D2", hasOtherIntegratedGpu: true));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "D3", hasOtherIntegratedGpu: true));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "Unknown", hasOtherIntegratedGpu: true));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "", hasOtherIntegratedGpu: true));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, null, hasOtherIntegratedGpu: true));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "Unspecified", hasOtherIntegratedGpu: true));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "State_99", hasOtherIntegratedGpu: true));
+
+        // Standalone discrete GPU (hasOtherIntegratedGpu = false): allow D0 and Unknown/unrecognized; skip D1/D2/D3.
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "D0", hasOtherIntegratedGpu: false));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "D1", hasOtherIntegratedGpu: false));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "D2", hasOtherIntegratedGpu: false));
+        Assert.True(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "D3", hasOtherIntegratedGpu: false));
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "Unknown", hasOtherIntegratedGpu: false));
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "", hasOtherIntegratedGpu: false));
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, null, hasOtherIntegratedGpu: false));
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "Unspecified", hasOtherIntegratedGpu: false));
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: true, "State_99", hasOtherIntegratedGpu: false));
+
+        // AllowWakeDiscreteGpu = true or integrated GPU (!isDiscrete) always allows updates.
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(true, isDiscrete: true, "D3", hasOtherIntegratedGpu: true));
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(true, isDiscrete: true, "Unknown", hasOtherIntegratedGpu: true));
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: false, "D3", hasOtherIntegratedGpu: true));
+        Assert.False(GpuPowerStateProbe.ShouldSkipDiscreteGpuUpdate(false, isDiscrete: false, "Unknown", hasOtherIntegratedGpu: true));
     }
 }

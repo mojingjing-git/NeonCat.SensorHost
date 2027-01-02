@@ -87,7 +87,7 @@ public sealed partial class LhmSensorProvider
     {
         if (gpuGroups.Count == 0)
         {
-            output.Add(MapReading(
+            output.Add(LhmSensorClassifier.MapReading(
                 metricId, "lhm-gpu:0", "C", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
                 reading: null));
             return;
@@ -99,7 +99,7 @@ public sealed partial class LhmSensorProvider
         {
             if (gpu.SkippedForSleep)
             {
-                output.Add(CreateUnavailableSample(
+                output.Add(LhmSensorClassifier.CreateUnavailableSample(
                     metricId,
                     monotonicTimestampMs,
                     reason: "SKIPPED_SLEEPING_DISCRETE_GPU",
@@ -116,20 +116,20 @@ public sealed partial class LhmSensorProvider
                     .Where(static r => r.SensorType == SensorType.Temperature && !r.SkippedForSleep)
                     .ToList();
                 RawHardwareSensorReading? manual = FindByPreferredIdentifier(gpuTemps, preferredId);
-                if (manual is not null && IsValidReadingValue(manual.Value, requirePositiveValue: true))
+                if (manual is not null && LhmSensorClassifier.IsValidReadingValue(manual.Value, requirePositiveValue: true))
                 {
                     reading = manual;
                 }
             }
 
-            reading ??= FindBestSensor(
+            reading ??= LhmSensorClassifier.FindBestSensor(
                 gpu.Readings,
                 static r => r.SensorType == SensorType.Temperature && !r.SkippedForSleep,
                 preferredNames: preferredNames,
                 requirePreferredMatch: requirePreferredMatch,
                 requirePositiveValue: true);
 
-            output.Add(MapReading(
+            output.Add(LhmSensorClassifier.MapReading(
                 metricId,
                 gpu.DeviceId,
                 "C",
@@ -159,13 +159,13 @@ public sealed partial class LhmSensorProvider
                     .Where(static r => r.SensorType == SensorType.Fan && !r.SkippedForSleep)
                     .ToList();
                 RawHardwareSensorReading? chosen = FindByPreferredIdentifier(allFans, preferredId);
-                if (chosen is not null && IsValidReadingValue(chosen.Value, requirePositiveValue: false) && chosen.Value!.Value >= 0.0f)
+                if (chosen is not null && LhmSensorClassifier.IsValidReadingValue(chosen.Value, requirePositiveValue: false) && chosen.Value!.Value >= 0.0f)
                 {
                     fallbackPreferred = chosen;
                 }
             }
 
-            output.Add(MapReading(
+            output.Add(LhmSensorClassifier.MapReading(
                 metricId, "lhm-gpu:0", "RPM", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: false,
                 reading: fallbackPreferred));
             return;
@@ -175,7 +175,7 @@ public sealed partial class LhmSensorProvider
         {
             if (gpu.SkippedForSleep)
             {
-                output.Add(CreateUnavailableSample(
+                output.Add(LhmSensorClassifier.CreateUnavailableSample(
                     metricId,
                     monotonicTimestampMs,
                     reason: "SKIPPED_SLEEPING_DISCRETE_GPU",
@@ -200,20 +200,20 @@ public sealed partial class LhmSensorProvider
                     manual = FindByPreferredIdentifier(allFans, preferredId);
                 }
 
-                if (manual is not null && IsValidReadingValue(manual.Value, requirePositiveValue: false) && manual.Value!.Value >= 0.0f)
+                if (manual is not null && LhmSensorClassifier.IsValidReadingValue(manual.Value, requirePositiveValue: false) && manual.Value!.Value >= 0.0f)
                 {
                     reading = manual;
                 }
             }
 
-            reading ??= FindBestSensor(
+            reading ??= LhmSensorClassifier.FindBestSensor(
                 gpu.Readings,
                 static r => r.SensorType == SensorType.Fan && !r.SkippedForSleep && (!r.Value.HasValue || r.Value.Value >= 0.0f),
                 preferredNames: ["GPU Fan 1", "GPU Fan", "Fan 1", "Fan"],
                 requirePreferredMatch: false,
                 requirePositiveValue: false);
 
-            output.Add(MapReading(
+            output.Add(LhmSensorClassifier.MapReading(
                 metricId,
                 gpu.DeviceId,
                 "RPM",
@@ -248,14 +248,14 @@ public sealed partial class LhmSensorProvider
 
             RawHardwareSensorReading? chosen = FindByPreferredIdentifier(candidates, preferredId);
             if (chosen is not null &&
-                IsValidReadingValue(chosen.Value, requirePositiveValue) &&
+                LhmSensorClassifier.IsValidReadingValue(chosen.Value, requirePositiveValue) &&
                 chosen.Value!.Value >= 0.0f)
             {
                 return chosen;
             }
         }
 
-        return FindBestSensor(
+        return LhmSensorClassifier.FindBestSensor(
             readings,
             autoPredicate,
             preferredNames: preferredNames,
@@ -314,7 +314,7 @@ public sealed partial class LhmSensorProvider
     {
         return metricId switch
         {
-            SensorMetricCatalog.CpuTemperaturePackage => MapReading(
+            SensorMetricCatalog.CpuTemperaturePackage => LhmSensorClassifier.MapReading(
                 metricId, "cpu:0", "C", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
                 FindPreferredOrBestSensor(
                     GetPreferredSensorId(_probePolicy.PreferredSensors, SensorMetricCatalog.CpuTemperaturePackage, "cpu.temp") is not null
@@ -326,7 +326,7 @@ public sealed partial class LhmSensorProvider
                     preferredNames: ["CPU Package", "Core (Tctl/Tdie)", "Tctl/Tdie", "Package", "Core Average"],
                     requirePositiveValue: true)),
 
-            SensorMetricCatalog.CpuPowerPackage => MapReading(
+            SensorMetricCatalog.CpuPowerPackage => LhmSensorClassifier.MapReading(
                 metricId, "cpu:0", "W", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
                 FindPreferredOrBestSensor(
                     GetPreferredSensorId(_probePolicy.PreferredSensors, SensorMetricCatalog.CpuPowerPackage, "cpu.power") is not null
@@ -347,7 +347,7 @@ public sealed partial class LhmSensorProvider
             SensorMetricCatalog.MotherboardTemperaturePrimary => ResolveMotherboardPrimaryTemperature(
                 buckets.GetBySensorType(SensorType.Temperature), _probePolicy.PreferredSensors, monotonicTimestampMs, hasElevatedPrivilege),
 
-            SensorMetricCatalog.MotherboardTemperatureVrm => MapReading(
+            SensorMetricCatalog.MotherboardTemperatureVrm => LhmSensorClassifier.MapReading(
                 metricId, "motherboard:0", "C", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
                 FindPreferredOrBestSensor(
                     buckets.GetBySensorType(SensorType.Temperature),
@@ -360,7 +360,7 @@ public sealed partial class LhmSensorProvider
                     requirePreferredMatch: true,
                     requirePositiveValue: true)),
 
-            SensorMetricCatalog.MotherboardTemperatureChipset => MapReading(
+            SensorMetricCatalog.MotherboardTemperatureChipset => LhmSensorClassifier.MapReading(
                 metricId, "motherboard:0", "C", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
                 FindPreferredOrBestSensor(
                     buckets.GetBySensorType(SensorType.Temperature),
@@ -385,7 +385,7 @@ public sealed partial class LhmSensorProvider
                 metricId, "cooler:aio", monotonicTimestampMs, hasElevatedPrivilege,
                 resolvedFans?.PumpFan, resolvedFans?.PumpFanMissingReason),
 
-            SensorMetricCatalog.LiquidTemperatureCoolant => MapReading(
+            SensorMetricCatalog.LiquidTemperatureCoolant => LhmSensorClassifier.MapReading(
                 metricId, "cooler:liquid", "C", monotonicTimestampMs, hasElevatedPrivilege, requirePositiveValue: true,
                 FindPreferredOrBestSensor(
                     buckets.GetBySensorType(SensorType.Temperature),
@@ -404,7 +404,7 @@ public sealed partial class LhmSensorProvider
             SensorMetricCatalog.DiskTemperature => ResolveDiskTemperature(
                 buckets.GetByPair(HardwareType.Storage, SensorType.Temperature), monotonicTimestampMs, hasElevatedPrivilege),
 
-            _ => CreateUnavailableSample(metricId, monotonicTimestampMs, "UNSUPPORTED_METRIC")
+            _ => LhmSensorClassifier.CreateUnavailableSample(metricId, monotonicTimestampMs, "UNSUPPORTED_METRIC")
         };
     }
 
@@ -428,7 +428,7 @@ public sealed partial class LhmSensorProvider
             reading = null;
         }
 
-        return MapReading(
+        return LhmSensorClassifier.MapReading(
             SensorMetricCatalog.LiquidFlowRate,
             "cooler:liquid",
             "L/h",
@@ -443,9 +443,9 @@ public sealed partial class LhmSensorProvider
         long monotonicTimestampMs,
         bool hasElevatedPrivilege)
     {
-        if (!ShouldEnableStorage(_probePolicy))
+        if (!LhmSensorClassifier.ShouldEnableStorage(_probePolicy))
         {
-            return CreateUnavailableSample(
+            return LhmSensorClassifier.CreateUnavailableSample(
                 SensorMetricCatalog.DiskTemperature,
                 monotonicTimestampMs,
                 "STORAGE_PROBE_DISABLED_COUNTERS_ONLY",
@@ -463,7 +463,7 @@ public sealed partial class LhmSensorProvider
             requirePreferredMatch: false,
             requirePositiveValue: true);
 
-        return MapReading(
+        return LhmSensorClassifier.MapReading(
             SensorMetricCatalog.DiskTemperature,
             "storage:0",
             "C",
@@ -557,7 +557,7 @@ public sealed partial class LhmSensorProvider
         {
             MetricAvailability avail = hasElevatedPrivilege ? MetricAvailability.Unavailable : MetricAvailability.PermissionDenied;
             string reason = hasElevatedPrivilege ? "SENSOR_NOT_FOUND" : "ELEVATION_REQUIRED_FOR_PAWNIO_SENSORS";
-            return CreateUnavailableSample(SensorMetricCatalog.CpuClockLhm, monotonicTimestampMs, reason, "cpu:0", "MHz", avail);
+            return LhmSensorClassifier.CreateUnavailableSample(SensorMetricCatalog.CpuClockLhm, monotonicTimestampMs, reason, "cpu:0", "MHz", avail);
         }
 
         double sum = 0.0;
@@ -584,7 +584,7 @@ public sealed partial class LhmSensorProvider
         {
             if (!sawAnyPositive && !hasElevatedPrivilege)
             {
-                return CreateUnavailableSample(
+                return LhmSensorClassifier.CreateUnavailableSample(
                     SensorMetricCatalog.CpuClockLhm,
                     monotonicTimestampMs,
                     "ELEVATION_REQUIRED_FOR_PAWNIO_SENSORS",
@@ -593,7 +593,7 @@ public sealed partial class LhmSensorProvider
                     MetricAvailability.PermissionDenied);
             }
 
-            return CreateUnavailableSample(
+            return LhmSensorClassifier.CreateUnavailableSample(
                 SensorMetricCatalog.CpuClockLhm,
                 monotonicTimestampMs,
                 "NO_ACTIVE_CPU_CORE_CLOCK",
@@ -688,7 +688,7 @@ public sealed partial class LhmSensorProvider
         {
             if (candidates.Count == 0 && !hasElevatedPrivilege)
             {
-                return CreateUnavailableSample(
+                return LhmSensorClassifier.CreateUnavailableSample(
                     SensorMetricCatalog.CpuVoltage,
                     monotonicTimestampMs,
                     "ELEVATION_REQUIRED_FOR_PAWNIO_SENSORS",
@@ -697,7 +697,7 @@ public sealed partial class LhmSensorProvider
                     MetricAvailability.PermissionDenied);
             }
 
-            return CreateUnavailableSample(
+            return LhmSensorClassifier.CreateUnavailableSample(
                 SensorMetricCatalog.CpuVoltage,
                 monotonicTimestampMs,
                 resolution.MissingReason ?? "SENSOR_NOT_FOUND",
@@ -769,7 +769,7 @@ public sealed partial class LhmSensorProvider
             RawHardwareSensorReading? manual = FindByPreferredIdentifier(moboTemps, preferredId);
             if (manual is null)
             {
-                return CreateUnavailableSample(
+                return LhmSensorClassifier.CreateUnavailableSample(
                     SensorMetricCatalog.MotherboardTemperaturePrimary,
                     monotonicTimestampMs,
                     "PREFERRED_SENSOR_NOT_FOUND",
@@ -781,7 +781,7 @@ public sealed partial class LhmSensorProvider
             if (!manual.Value.HasValue || !float.IsFinite(manual.Value.Value) ||
                 manual.Value.Value <= 0f || manual.Value.Value > ManualMotherboardHardMaxC)
             {
-                return CreateUnavailableSample(
+                return LhmSensorClassifier.CreateUnavailableSample(
                     SensorMetricCatalog.MotherboardTemperaturePrimary,
                     monotonicTimestampMs,
                     "SENSOR_VALUE_OUT_OF_RANGE",
@@ -790,7 +790,7 @@ public sealed partial class LhmSensorProvider
                     MetricAvailability.Unavailable);
             }
 
-            return MapReading(
+            return LhmSensorClassifier.MapReading(
                 SensorMetricCatalog.MotherboardTemperaturePrimary,
                 "motherboard:0",
                 "C",
@@ -813,7 +813,7 @@ public sealed partial class LhmSensorProvider
 
         if (autoCandidates.Count == 0)
         {
-            return MapReading(
+            return LhmSensorClassifier.MapReading(
                 SensorMetricCatalog.MotherboardTemperaturePrimary,
                 "motherboard:0",
                 "C",
@@ -834,7 +834,7 @@ public sealed partial class LhmSensorProvider
 
         if (named is not null)
         {
-            return MapReading(
+            return LhmSensorClassifier.MapReading(
                 SensorMetricCatalog.MotherboardTemperaturePrimary,
                 "motherboard:0",
                 "C",
@@ -866,7 +866,7 @@ public sealed partial class LhmSensorProvider
             }
         }
 
-        return MapReading(
+        return LhmSensorClassifier.MapReading(
             SensorMetricCatalog.MotherboardTemperaturePrimary,
             "motherboard:0",
             "C",
@@ -1050,7 +1050,7 @@ public sealed partial class LhmSensorProvider
         {
             if (!string.IsNullOrWhiteSpace(explicitMissingReason))
             {
-                return CreateUnavailableSample(
+                return LhmSensorClassifier.CreateUnavailableSample(
                     metricId,
                     monotonicTimestampMs,
                     explicitMissingReason,
@@ -1065,7 +1065,7 @@ public sealed partial class LhmSensorProvider
             string reason = hasElevatedPrivilege
                 ? "SENSOR_NOT_FOUND"
                 : "ELEVATION_REQUIRED_FOR_PAWNIO_SENSORS";
-            return CreateUnavailableSample(metricId, monotonicTimestampMs, reason, deviceId, "RPM", avail);
+            return LhmSensorClassifier.CreateUnavailableSample(metricId, monotonicTimestampMs, reason, deviceId, "RPM", avail);
         }
 
         return new MetricSample(
@@ -1220,7 +1220,7 @@ public sealed partial class LhmSensorProvider
         return false;
     }
 
-    private static bool IsExplicitPreferredSensor(string? raw)
+    internal static bool IsExplicitPreferredSensor(string? raw)
     {
         if (string.IsNullOrWhiteSpace(raw))
         {
