@@ -1,7 +1,7 @@
 # Third-Party Software Notices
 
 `NeonCat.SensorHost` original source code and `NeonCat.SensorHost.Installer.exe` are licensed under the MIT License (see [LICENSE](LICENSE)).
-The following third-party libraries, embedded resources, distributed runtime/native helpers, optional helpers, and external prerequisites are used or referenced by `NeonCat.SensorHost`. This document is synchronized with [compliance/third-party-ledger.json](compliance/third-party-ledger.json).
+The following third-party libraries, embedded resources, distributed runtime/native helpers, and external prerequisites are used or referenced by `NeonCat.SensorHost`. This document is synchronized with [compliance/third-party-ledger.json](compliance/third-party-ledger.json).
 
 ---
 
@@ -86,18 +86,7 @@ Dual-licensed upstream under `GPL-2.0-or-later OR BSD-3-Clause`; redistributed u
 
 ---
 
-## 5. Optional ETW FPS Helper Sidecar
-
-| Component | Version | License (SPDX) | Copyright | Upstream Repository |
-| --- | --- | --- | --- | --- |
-| `PresentMon` | `v1.9.2` | `MIT` | Copyright (C) 2017-2023 Intel Corporation | https://github.com/GameTechDev/PresentMon |
-
-- **License Text**: [licenses/MIT-PresentMon.txt](licenses/MIT-PresentMon.txt)
-- `NeonCat.SensorHost` invokes official upstream `PresentMon.exe` only when `GameFpsEtw` is explicitly authorized by host policy. ETW capture operates read-only with zero game DLL injection and is completely independent of PawnIO.
-
----
-
-## 6. External Optional Kernel Driver Prerequisite (NOT Bundled)
+## 5. External Optional Kernel Driver Prerequisite (NOT Bundled)
 
 | Component | License (SPDX) | Official Site | Upstream Source | Bundled in `NeonCat.SensorHost`? |
 | --- | --- | --- | --- | --- |

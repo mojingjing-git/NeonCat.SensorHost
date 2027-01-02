@@ -10,7 +10,7 @@
     "activeWinX64Net10NuGetPackages": 11,
     "embeddedPawnIoModulesCount": 12,
     "otherEmbeddedDataResourcesCount": 2,
-    "bundledThirdPartyExecutablesAudited": 1,
+    "bundledThirdPartyExecutablesAudited": 0,
     "externalOptionalKernelDriverPrerequisites": 1
   },
   "nugetDependencies": [
@@ -1288,23 +1288,7 @@
       "complianceNote": "Verified from decompressed header inside DiskInfoToolkit.dll (Linux USB IDs database)."
     }
   ],
-  "optionalExternalHelpers": [
-    {
-      "name": "PresentMon",
-      "componentRole": "Optional ETW frame-time and FPS telemetry helper (not bundled by default)",
-      "version": "1.9.2",
-      "architecture": "x64",
-      "sizeBytes": 377856,
-      "sha256": "ee4eba300a521b16291b7ace14d95efb9fa149b0ef1d31b15df4ee345c4e002b",
-      "embeddedPdbFingerprint": "PresentMon\\build\\Release\\PresentMon-1.9.2-x64.pdb",
-      "authenticodeStatus": "NotSigned",
-      "licenseSpdx": "MIT",
-      "upstreamRepositoryUrl": "https://github.com/GameTechDev/PresentMon",
-      "upstreamReleaseTag": "v1.9.2",
-      "copyright": "Copyright (C) 2017-2023 Intel Corporation",
-      "redistributionPolicy": "Obtain or build official upstream Intel GameTechDev/PresentMon release with MIT LICENSE notice and sign under release certificate when redistributed."
-    }
-  ],
+  "optionalExternalHelpers": [],
   "externalOptionalPrerequisites": [
     {
       "name": "PawnIO Kernel Driver Installer",
@@ -1349,7 +1333,6 @@
     {
       "licenseSpdx": "MIT",
       "components": [
-        "PresentMon@1.9.2",
         "System.Management@10.0.2",
         "System.CodeDom@10.0.2",
         "System.IO.Ports@10.0.3",

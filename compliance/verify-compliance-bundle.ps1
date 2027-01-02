@@ -128,7 +128,6 @@ $requiredFiles = @(
     'licenses\Apache-2.0.txt',
     'licenses\BSD-3-Clause.txt',
     'licenses\MIT.txt',
-    'licenses\MIT-PresentMon.txt',
     'licenses\Zlib.txt',
     'licenses\DotNet-10-THIRD-PARTY-NOTICES.txt'
 )
@@ -322,14 +321,11 @@ foreach ($check in $dllChecks) {
     })
 }
 
-# Verify all active NuGet dependencies + PresentMon are referenced in THIRD-PARTY-NOTICES.md
+# Verify all active NuGet dependencies are referenced in THIRD-PARTY-NOTICES.md
 foreach ($dep in ($ledger.nugetDependencies | Where-Object { $_.activeOnWinX64Net10 -eq $true })) {
     if ($noticesContent -notmatch [regex]::Escape($dep.id)) {
         $failures.Add("THIRD-PARTY-NOTICES.md missing active NuGet dependency: $($dep.id)")
     }
-}
-if ($noticesContent -notmatch 'PresentMon' -or $noticesContent -notmatch '1\.9\.2') {
-    $failures.Add('THIRD-PARTY-NOTICES.md missing PresentMon 1.9.2 MIT attribution.')
 }
 if ($noticesContent -notmatch [regex]::Escape('licenses/DotNet-10-THIRD-PARTY-NOTICES.txt') -or
     $noticesContent -notmatch 'Brotli' -or
@@ -573,15 +569,7 @@ $sbom = [ordered]@{
     nativeRuntimeHelpers     = $verifiedNativeHelpers
     embeddedPawnIoModules    = $verifiedPawnModules
     embeddedHardwareDatasets = $verifiedDataResources
-    optionalExternalHelpers  = @(
-        [ordered]@{
-            name               = 'PresentMon'
-            version            = '1.9.2'
-            licenseSpdx        = 'MIT'
-            upstreamRepository = 'https://github.com/GameTechDev/PresentMon'
-            bundledByDefault   = $false
-        }
-    )
+    optionalExternalHelpers  = @()
     externalPrerequisites    = @(
         [ordered]@{
             name               = 'PawnIO'

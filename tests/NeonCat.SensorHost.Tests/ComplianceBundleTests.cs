@@ -54,6 +54,9 @@ public sealed class ComplianceBundleTests
             Assert.Equal(2, summary.GetProperty("verifiedEmbeddedDatasetsCount").GetInt32());
             Assert.Equal(0, summary.GetProperty("bundledKernelDriversCount").GetInt32());
             Assert.Equal(0, summary.GetProperty("failureCount").GetInt32());
+            JsonElement optionalHelpers = root.GetProperty("optionalExternalHelpers");
+            Assert.Equal(JsonValueKind.Array, optionalHelpers.ValueKind);
+            Assert.Equal(0, optionalHelpers.GetArrayLength());
         }
         finally
         {
